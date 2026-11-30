@@ -19,6 +19,12 @@ and listed with their assets on the
   toast now name `devstack ui --print` and `--browser <name>`; the console no
   longer prints the spent link. `--help` names the installed app among the
   defaults.
+- **A service's fixed port taken only for a moment no longer fails its
+  start** (#639). The proxy in front of a service checked that the port was
+  free and then bound it; something that held it in between, even for a
+  moment (another program's check that binds it), failed the service with
+  "Address already in use". It now binds as the front of a dev server
+  already did: tried again for up to 10 s, then the port's holder is named.
 
 ## [0.54.0] - 2026-11-26
 
