@@ -79,7 +79,7 @@ const mismatch = computed(() => {
       </button>
       <RouterLink to="/" class="brand" aria-label="devstack home">
         <BrandMark />
-        <span class="brand-name hide-xs">devstack</span>
+        <span class="brand-name hide-xs"><span class="brand-dev">dev</span>stack</span>
       </RouterLink>
       <span class="sep hide-xs switcher-narrow" aria-hidden="true">/</span>
       <StackSwitcher class="switcher-narrow" />
@@ -214,7 +214,7 @@ const mismatch = computed(() => {
   gap: 8px;
   color: var(--text);
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
   text-decoration: none;
   flex: none;
 }
@@ -223,6 +223,10 @@ const mismatch = computed(() => {
 }
 .brand-name {
   font-size: 15px;
+}
+/* The wordmark: `dev` at 55 % opacity (docs/brand/README.md). */
+.brand-dev {
+  opacity: 0.55;
 }
 .sep {
   color: var(--text-faint);
