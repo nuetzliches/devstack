@@ -59,6 +59,13 @@ pub struct Group {
 }
 
 impl Group {
+    /// Whether `up` starts `service` of the group's files: one its
+    /// `services` names, or any when it names none (`up` runs `--no-deps`).
+    /// Only its host ports are the group's (#641).
+    pub fn starts(&self, service: &str) -> bool {
+        self.services.is_empty() || self.services.iter().any(|s| s == service)
+    }
+
     /// The group as the main tree runs it: its announced ports' variables
     /// are the files' ports, its lane is `main`.
     pub fn from_config(name: &str, g: &ComposeGroup, repo: &Path) -> Self {

@@ -19,6 +19,12 @@ and listed with their assets on the
   toast now name `devstack ui --print` and `--browser <name>`; the console no
   longer prints the spent link. `--help` names the installed app among the
   defaults.
+- **A Compose group claims only the ports of the services it starts** (#641).
+  The port check of `up` and `doctor`, and the claims in the stack registry,
+  counted the host ports of every service in the group's files, also of one
+  the group's `services` leaves out or the tree's profile skips: a reverse
+  proxy on 80/443 in a deployment file blocked the start beside another stack
+  on 80/443. A stale claim goes with the next start.
 
 ## [0.54.0] - 2026-11-26
 

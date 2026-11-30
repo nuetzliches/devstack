@@ -758,7 +758,10 @@ impl Supervisor {
             match self.docker.config(&group) {
                 Ok(model) => {
                     for (svc, m) in model.services {
-                        for p in &m.ports {
+                        // A service the group never starts publishes nothing
+                        // of the tree's, nor will it (#641).
+                        let starts = group.starts(&svc) && !self.stack().skips(&g, &svc);
+                        for p in m.ports.iter().filter(|_| starts) {
                             match &p.published {
                                 Some(pubd) => self.publish(
                                     &mut cache.published,
