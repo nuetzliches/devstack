@@ -9,6 +9,18 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-11-30
+
+Real secrets of development no longer go into env files: a service's `env`
+names where a value is (`{ secret = "partner/sandbox/api-key" }`), and devstack
+sets it in that process only, from this machine's keychain
+(`devstack secret set`), the environment, or a helper of your secret manager.
+A dev server whose first build fails says so at once, with the compiler's
+line, and what waits for it says why. devstack has a new mark. Fixed: a second
+browser can be paired when the dashboard app is installed; a Compose group no
+longer claims the ports of services it does not start; a port held only for a
+moment no longer fails a service's start.
+
 ### Added
 
 - **Secret references in a service's `env`** (#517, ADR-0121). `KEY = {
@@ -34,6 +46,17 @@ and listed with their assets on the
   stream event `waiting`), and a start that times out names the build error
   instead of "Connection refused". `tsc --watch` is recognised from its first
   line, so its error lines show for the first build too.
+
+### Changed
+
+- **A new mark: a plate over two layers** (#647). The favicon, the app
+  icons, the dashboard's top bar, the tray icon (its plate in the state's
+  colour) and the macOS menu bar template; `docs/brand/` holds the mark and
+  the wordmark.
+- **Dependencies:** `notify` 9 and `jiff` 1.0 among this release's updates.
+- **Stack file breaks** are allowed again when they give the lasting
+  solution (ADR-0023, amended 2026-11-26): named in the changelog with what
+  to do, without `version = 2`.
 
 ### Fixed
 
@@ -4187,7 +4210,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.54.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.55.0...HEAD
+[0.55.0]: https://github.com/nuetzliches/devstack/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/nuetzliches/devstack/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/nuetzliches/devstack/compare/v0.52.0...v0.53.0
 [0.52.0]: https://github.com/nuetzliches/devstack/compare/v0.51.0...v0.52.0
