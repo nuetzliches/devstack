@@ -25,6 +25,12 @@ and listed with their assets on the
   the group's `services` leaves out or the tree's profile skips: a reverse
   proxy on 80/443 in a deployment file blocked the start beside another stack
   on 80/443. A stale claim goes with the next start.
+- **A service's fixed port taken only for a moment no longer fails its
+  start** (#639). The proxy in front of a service checked that the port was
+  free and then bound it; something that held it in between, even for a
+  moment (another program's check that binds it), failed the service with
+  "Address already in use". It now binds as the front of a dev server
+  already did: tried again for up to 10 s, then the port's holder is named.
 
 ## [0.54.0] - 2026-11-26
 

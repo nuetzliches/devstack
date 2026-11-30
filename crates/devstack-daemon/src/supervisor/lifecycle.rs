@@ -676,11 +676,15 @@ impl Supervisor {
             return Ok(p.clone());
         }
         let port = svc.port.expect("proxied services have a port");
-        if !port_freed(port) {
-            return Err(super::port_taken(port));
-        }
-        let p =
-            Proxy::bind(name, port, &self.rt).map_err(|e| format!("proxy on port {port}: {e}"))?;
+        let p = match bind_when_free(port, Duration::from_secs(10), || {
+            Proxy::bind(name, port, &self.rt)
+        }) {
+            (Ok(p), _) => p,
+            (Err(e), _) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                return Err(super::port_taken(port));
+            }
+            (Err(e), _) => return Err(format!("proxy on port {port}: {e}")),
+        };
         proxies.insert(name.into(), p.clone());
         Ok(p)
     }
@@ -697,31 +701,15 @@ impl Supervisor {
             return Ok(());
         }
         let port = svc.port.expect("a fronted dev server has a port");
-        // Held a moment longer by something on its way out (the instance of
-        // a daemon that just restarted, ADR-0052): tried again for a while;
-        // a port that stays taken names its holder as before.
-        let t0 = std::time::Instant::now();
-        let bound = loop {
-            let r = if port_in_use(port) {
-                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
-            } else {
-                crate::tcpfwd::Front::bind(port, &self.rt)
-            };
-            match r {
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::AddrInUse
-                        && t0.elapsed() < Duration::from_secs(10) =>
-                {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                r => break r,
-            }
-        };
-        if t0.elapsed() >= Duration::from_millis(250) {
+        // A port that stays taken names its holder as before.
+        let (bound, waited) = bind_when_free(port, Duration::from_secs(10), || {
+            crate::tcpfwd::Front::bind(port, &self.rt)
+        });
+        if waited >= Duration::from_millis(250) {
             crate::diag::info(
                 "front_port_waited",
                 serde_json::json!({ "lane": self.lane, "service": name, "port": port,
-                    "ms": t0.elapsed().as_millis() as u64, "bound": bound.is_ok() }),
+                    "ms": waited.as_millis() as u64, "bound": bound.is_ok() }),
             );
         }
         let f = match bound {
@@ -1612,6 +1600,33 @@ impl Supervisor {
     }
 }
 
+/// `bind` the fixed `port` once it is free, tried again while it is taken
+/// for up to `within`: held a moment longer by something on its way out
+/// (the instance of a daemon that just restarted, ADR-0052), or only for a
+/// moment by a check that binds it (another devstack's, #639). Checked and
+/// bound in one go each time: a port free at a check alone can be taken by
+/// the bind. With how long it waited.
+fn bind_when_free<T>(
+    port: u16,
+    within: Duration,
+    mut bind: impl FnMut() -> std::io::Result<T>,
+) -> (std::io::Result<T>, Duration) {
+    let t0 = Instant::now();
+    loop {
+        let r = if port_in_use(port) {
+            Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+        } else {
+            bind()
+        };
+        match r {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && t0.elapsed() < within => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            r => return (r, t0.elapsed()),
+        }
+    }
+}
+
 /// Whether `port` is free, or becomes free within a while: held a moment
 /// longer by something on its way out (the instance of a daemon that just
 /// restarted, ADR-0052), as for a front.
@@ -1624,6 +1639,60 @@ fn port_freed(port: u16) -> bool {
         std::thread::sleep(Duration::from_millis(250));
     }
     true
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn a_port_taken_for_a_moment_is_bound_once_it_is_free() {
+        // #639: something held the port between the check and the bind.
+        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(holder);
+        });
+        let (r, waited) = bind_when_free(port, Duration::from_secs(5), || {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+        });
+        release.join().unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    }
+
+    #[test]
+    fn a_bind_that_loses_the_race_after_the_check_is_tried_again() {
+        // The CI run of #639: free at the check, taken at the bind.
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut tries = 0;
+        let (r, _) = bind_when_free(port, Duration::from_secs(5), || {
+            tries += 1;
+            if tries == 1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+            }
+            std::net::TcpListener::bind(("127.0.0.1", port))
+        });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(tries, 2);
+    }
+
+    #[test]
+    fn a_port_that_stays_taken_is_given_up_after_a_while() {
+        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (r, waited) = bind_when_free(port, Duration::from_millis(500), || {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+        });
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        assert!(waited >= Duration::from_millis(500), "{waited:?}");
+        drop(holder);
+    }
 }
 
 #[cfg(test)]
