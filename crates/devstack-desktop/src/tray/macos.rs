@@ -259,7 +259,7 @@ pub(super) fn run(
             status_bar.removeStatusItem(&status_item);
             return Err("macOS could not create the devstack menu bar item.".into());
         };
-        // The dashboard favicon's three strokes and dot, with no background.
+        // The dashboard favicon's plate and layers, with no background.
         // A vector PDF stays sharp at every display scale; template rendering
         // follows macOS's light/dark menu bar and selected-item appearance.
         let icon_data = NSData::with_bytes(include_bytes!("assets/devstack-template.pdf"));

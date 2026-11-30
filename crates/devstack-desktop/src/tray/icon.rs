@@ -1,8 +1,8 @@
 //! The tray's icon on Windows and Linux: the dashboard's mark (`ui/public/
-//! favicon.svg`, three strokes and a dot on a dark rounded square), drawn
-//! at the size the platform asks for, with the middle stroke and the dot in
-//! the state's colour and both larger than in the favicon, so the state
-//! shows at 16 pixels. macOS takes a template image instead (`macos.rs`).
+//! favicon.svg`, a plate over two layers on a dark rounded square), drawn
+//! at the size the platform asks for, with the plate in the state's colour
+//! and every part bolder than in the favicon, so the state shows at 16
+//! pixels. macOS takes a template image instead (`macos.rs`).
 
 use super::Tone;
 
@@ -23,11 +23,14 @@ fn colour(tone: Tone) -> [u8; 3] {
 enum Shape {
     /// A rounded square over the whole icon, corner radius.
     Square(f32),
-    /// A line from `x0` to `x1` at `y`, with round caps of radius `r`.
-    Stroke {
-        x0: f32,
-        x1: f32,
-        y: f32,
+    /// A filled four-cornered plate, its edge widened by `r` and rounded.
+    Plate {
+        corners: [(f32, f32); 4],
+        r: f32,
+    },
+    /// A line through three points, with round caps and joins of radius `r`.
+    Chevron {
+        points: [(f32, f32); 3],
         r: f32,
     },
     Dot {
@@ -45,13 +48,30 @@ impl Shape {
                 let cy = y.clamp(r, 512.0 - r);
                 (x - cx).powi(2) + (y - cy).powi(2) <= r * r
             }
-            Shape::Stroke { x0, x1, y: sy, r } => {
-                let cx = x.clamp(x0, x1);
-                (x - cx).powi(2) + (y - sy).powi(2) <= r * r
+            Shape::Plate { corners, r } => {
+                let edges: [_; 4] = std::array::from_fn(|i| (corners[i], corners[(i + 1) % 4]));
+                // Even-odd crossings for the inside, the distance for the edge.
+                let mut inside = false;
+                for &((x0, y0), (x1, y1)) in &edges {
+                    if (y0 > y) != (y1 > y) && x < x0 + (y - y0) / (y1 - y0) * (x1 - x0) {
+                        inside = !inside;
+                    }
+                }
+                inside || edges.iter().any(|&(a, b)| near(a, b, x, y, r))
+            }
+            Shape::Chevron { points, r } => {
+                near(points[0], points[1], x, y, r) || near(points[1], points[2], x, y, r)
             }
             Shape::Dot { x: dx, y: dy, r } => (x - dx).powi(2) + (y - dy).powi(2) <= r * r,
         }
     }
+}
+
+/// Whether `(x, y)` is within `r` of the segment from `a` to `b`.
+fn near(a: (f32, f32), b: (f32, f32), x: f32, y: f32, r: f32) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (x - a.0 - t * dx).powi(2) + (y - a.1 - t * dy).powi(2) <= r * r
 }
 
 /// The icon as `size`×`size` pixels, RGBA with straight alpha, rows from
@@ -62,43 +82,28 @@ pub fn rgba(size: u32, tone: Tone) -> Vec<u8> {
     let shapes = [
         (Shape::Square(112.0), BACKGROUND, 1.0),
         (
-            Shape::Stroke {
-                x0: 120.0,
-                x1: 392.0,
-                y: 150.0,
-                r: 30.0,
-            },
-            BLUE,
-            1.0,
-        ),
-        (
-            Shape::Stroke {
-                x0: 120.0,
-                x1: 248.0,
-                y: 256.0,
-                r: 30.0,
+            Shape::Plate {
+                corners: [(256.0, 92.0), (416.0, 172.0), (256.0, 252.0), (96.0, 172.0)],
+                r: 16.0,
             },
             state,
             1.0,
         ),
         (
-            Shape::Stroke {
-                x0: 120.0,
-                x1: 392.0,
-                y: 362.0,
-                r: 30.0,
+            Shape::Chevron {
+                points: [(96.0, 252.0), (256.0, 332.0), (416.0, 252.0)],
+                r: 26.0,
+            },
+            BLUE,
+            1.0,
+        ),
+        (
+            Shape::Chevron {
+                points: [(96.0, 332.0), (256.0, 412.0), (416.0, 332.0)],
+                r: 26.0,
             },
             BLUE,
             0.55,
-        ),
-        (
-            Shape::Dot {
-                x: 352.0,
-                y: 256.0,
-                r: 62.0,
-            },
-            state,
-            1.0,
         ),
     ];
     paint(size, &shapes)
@@ -185,14 +190,14 @@ mod tests {
     }
 
     #[test]
-    fn the_dot_has_the_states_colour_and_the_corners_are_clear() {
+    fn the_plate_has_the_states_colour_and_the_corners_are_clear() {
         for size in [16, 22, 32, 48] {
             for tone in [Tone::Idle, Tone::Ok, Tone::Busy, Tone::Attention] {
                 let img = rgba(size, tone);
                 assert_eq!(img.len(), (size * size * 4) as usize);
                 assert_eq!(pixel(&img, size, 0, 0)[3], 0, "corner at {size}");
-                // The dot's centre, (352, 256) of 512.
-                let p = pixel(&img, size, size * 352 / 512, size / 2);
+                // The plate's centre, (256, 172) of 512.
+                let p = pixel(&img, size, size / 2, size * 172 / 512);
                 assert_eq!(p[..3], colour(tone), "{tone:?} at {size}");
                 assert_eq!(p[3], 255);
             }

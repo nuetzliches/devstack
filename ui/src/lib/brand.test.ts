@@ -20,7 +20,7 @@ describe('attentionTone', () => {
 
 describe('favicon', () => {
   it('shows the mark or the nut, with the dot only when there is one', () => {
-    expect(faviconSvg('mark', null)).toContain('M136 176h240');
+    expect(faviconSvg('mark', null)).toContain('M256 92L416 172');
     expect(faviconSvg('mark', null)).not.toContain('cx="400"');
     expect(faviconSvg('nut', null)).toContain('M4.93 4.93');
     expect(faviconSvg('mark', 'error')).toContain('fill="#f2667a"');

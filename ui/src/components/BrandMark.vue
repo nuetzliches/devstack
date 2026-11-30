@@ -19,12 +19,12 @@ const tone = useAttentionTone();
     <span class="mark-inner">
       <svg class="face" viewBox="0 0 512 512" aria-hidden="true">
         <rect width="512" height="512" rx="112" fill="#0f1115" stroke="var(--border-strong)" stroke-width="16" />
-        <g fill="none" stroke-linecap="round" stroke-width="40">
-          <path d="M136 176h240" stroke="#5b8cff" />
-          <path d="M136 256h168" stroke="#3ecf8e" />
-          <path d="M136 336h240" stroke="#5b8cff" opacity=".55" />
+        <!-- The favicon's plate and layers (lib/brand.ts), the layers a little bolder at this size. -->
+        <path d="M256 92L416 172 256 252 96 172Z" fill="#3ecf8e" stroke="#3ecf8e" stroke-width="28" stroke-linejoin="round" />
+        <g fill="none" stroke="#5b8cff" stroke-width="46" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M96 252l160 80 160-80" />
+          <path d="M96 332l160 80 160-80" opacity=".55" />
         </g>
-        <circle cx="364" cy="256" r="32" fill="#3ecf8e" />
       </svg>
       <!-- The nut: the favicon's (lib/brand.ts), drawn a little bolder at this size. -->
       <svg class="face back" viewBox="0 0 512 512" aria-hidden="true">

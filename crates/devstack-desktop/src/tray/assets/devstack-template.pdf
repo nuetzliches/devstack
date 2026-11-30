@@ -6,20 +6,18 @@ endobj
 << /Type /Pages /Kids [3 0 R] /Count 1 >>
 endobj
 3 0 obj
-<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 18] /Resources << >> /Contents 4 0 R >>
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 18] /Resources << /ExtGState << /GS1 << /CA 0.55 /ca 0.55 >> >> >> /Contents 4 0 R >>
 endobj
 4 0 obj
-<< /Length 231 >>
+<< /Length 131 >>
 stream
-0 G 0 g 2.4 w 1 J
-2 14.333 m 18 14.333 l S
-2 9 m 13.2 9 l S
-2 3.667 m 18 3.667 l S
-19.2 9 m
-19.2 10.10457 18.30457 11 17.2 11 c
-16.09543 11 15.2 10.10457 15.2 9 c
-15.2 7.89543 16.09543 7 17.2 7 c
-18.30457 7 19.2 7.89543 19.2 9 c f
+0 G 0 g 1 J 1 j
+1.2 w
+10 17.2 m 18 13.2 l 10 9.2 l 2 13.2 l h B
+2 w
+2 9.2 m 10 5.2 l 18 9.2 l S
+/GS1 gs
+2 5.2 m 10 1.2 l 18 5.2 l S
 endstream
 endobj
 5 0 obj
@@ -31,10 +29,10 @@ xref
 0000000009 00000 n 
 0000000058 00000 n 
 0000000115 00000 n 
-0000000217 00000 n 
-0000000498 00000 n 
+0000000263 00000 n 
+0000000445 00000 n 
 trailer
 << /Size 6 /Root 1 0 R /Info 5 0 R >>
 startxref
-575
+522
 %%EOF
