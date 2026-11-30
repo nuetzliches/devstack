@@ -310,7 +310,7 @@ pub fn rotated(path: &Path) -> PathBuf {
 
 /// The local time as a line's `at` writes it.
 pub(crate) fn now() -> String {
-    jiff::Zoned::now()
+    jiff::ZonedDateTime::now()
         .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
         .to_string()
 }

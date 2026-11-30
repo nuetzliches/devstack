@@ -174,7 +174,7 @@ pub fn last_lines_at(path: &Path, n: usize, grep: Option<&str>) -> (Vec<String>,
 pub fn header(f: &LogFile) -> String {
     let at = jiff::Timestamp::from_millisecond(f.started_ms as i64)
         .map(|t| {
-            t.to_zoned(jiff::tz::TimeZone::system())
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })

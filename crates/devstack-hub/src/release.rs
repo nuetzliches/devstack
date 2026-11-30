@@ -61,7 +61,12 @@ fn refused(
         .or_else(|| num(reset).map(|s| UNIX_EPOCH + Duration::from_secs(s)));
     let when = retry_at
         .and_then(|t| jiff::Timestamp::try_from(t).ok())
-        .map(|t| format!(" until {}", t.to_zoned(tz.clone()).strftime("%H:%M")))
+        .map(|t| {
+            format!(
+                " until {}",
+                t.to_zoned_datetime(tz.clone()).strftime("%H:%M")
+            )
+        })
         .unwrap_or_default();
     CheckError {
         message: format!(
