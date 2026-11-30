@@ -9,6 +9,17 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- **A second browser can be paired when the dashboard app is installed.**
+  `devstack ui` pairs the installed app before the default browser, and every
+  hint said to run `devstack ui` again, which paired the app again; the
+  console printed the link the app had already spent. The page of a browser
+  that is not paired, the hub's answer to a spent link and a "not paired"
+  toast now name `devstack ui --print` and `--browser <name>`; the console no
+  longer prints the spent link. `--help` names the installed app among the
+  defaults.
+
 ## [0.54.0] - 2026-11-26
 
 A service's memory is what its processes own: shared pages such as the .NET

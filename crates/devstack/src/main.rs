@@ -303,7 +303,8 @@ enum Cmd {
         print: bool,
         /// The browser to pair: `chrome`, `edge`, `firefox`, `brave`, or the
         /// path of a browser executable. Default: `DEVSTACK_BROWSER`, then
-        /// `BROWSER`, then the system's default browser.
+        /// `BROWSER`, then the dashboard's installed app, then the system's
+        /// default browser.
         #[arg(long, value_name = "NAME|PATH")]
         browser: Option<String>,
     },

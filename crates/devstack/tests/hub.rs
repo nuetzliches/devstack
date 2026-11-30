@@ -228,8 +228,11 @@ fn pairing_cookie_and_checks() {
         head.contains("httponly") && head.contains("samesite=strict"),
         "{head}"
     );
-    let (s, _, _) = get(p, &format!("/auth?code={code}"), "");
+    let (s, _, body) = get(p, &format!("/auth?code={code}"), "");
     assert_eq!(s, 401, "a code works once");
+    // `devstack ui` may have opened the link elsewhere (the installed app),
+    // so running it again pairs that one: name the way for this browser.
+    assert!(body.contains("devstack ui --print"), "{body}");
 
     // H-1: the cookie alone is not enough, a page on another loopback port
     // sends it too (same-site); the request must come from the hub's page.

@@ -939,7 +939,10 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
             cookie_sessions(h).any(|c| sessions.contains(c))
         };
         if !paired {
-            return err(StatusCode::UNAUTHORIZED, "not paired: run `devstack ui`");
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "not paired: run `devstack ui` (`--print` for another browser than the one it opens)",
+            );
         }
         if !from_own_page(h, req.method(), path, &allowed) {
             return err(StatusCode::FORBIDDEN, "foreign or missing Origin");
@@ -1032,7 +1035,12 @@ async fn auth(
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "This pairing link is used up or expired. Run `devstack ui` again.",
+            // `devstack ui` pairs the browser it opens, its installed app
+            // first (ADR-0061): run again, it pairs that one again.
+            "This pairing link is used up or expired. It works once, for 60 s: \
+             if devstack opened it in another browser or in its installed app, that one is paired now.\n\n\
+             To pair this browser, run `devstack ui --print` and open the link here, \
+             or `devstack ui --browser <name>` (chrome, edge, firefox, brave).",
         )
             .into_response();
     }

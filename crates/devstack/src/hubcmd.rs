@@ -565,7 +565,12 @@ pub fn ui(
         None if open_dashboard_page(&url)? => " in its installed app".into(),
         None => String::new(),
     };
-    println!("dashboard opened{place} (the link works once, for 60 s): {url}");
+    // The link is spent once that browser opened it: printing it would offer
+    // a link that no other browser can use.
+    println!("dashboard opened{place}");
+    println!(
+        "another browser: `devstack ui --browser <name>`, or `devstack ui --print` and open the link there"
+    );
     Ok(())
 }
 
