@@ -361,6 +361,13 @@ export type Rebuild = {
   errors?: string[];
 };
 
+/** What a service waits for before it starts (#635). */
+export type WaitingFor = {
+  service: string;
+  /** `its first build failed`, `starting`, … */
+  reason: string;
+};
+
 export type ProxyView = {
   port: number;
   upstream: number | null;
@@ -466,8 +473,10 @@ export type ServiceView = {
   instance_port: number | null;
   proxy: ProxyView | null;
   candidate: Candidate | null;
-  /** A dev server's last rebuild (ADR-0042); older daemons omit it. */
+  /** A dev server's last rebuild (ADR-0042), also its first build that failed while it starts (#635); older daemons omit it. */
   rebuild?: Rebuild | null;
+  /** While it waits to start for a service it comes `after`: which, and why that one is not ready (#635). Older daemons omit it. */
+  waiting_for?: WaitingFor | null;
   /** Runs the toolchain's watcher from the source tree instead of a build (older daemons omit it). */
   hot_reload?: boolean;
   /** The stack file gives the service a hot-reload mode. */
@@ -726,6 +735,7 @@ export type StackEventBody =
   | { type: 'service'; service: string; status: Status; build_id: string | null }
   | { type: 'candidate'; service: string; candidate: Candidate | null }
   | { type: 'devserver_rebuild'; service: string; rebuild: Rebuild | null }
+  | { type: 'waiting'; service: string; waiting_for: WaitingFor | null }
   | { type: 'public_link'; service: string; link: PublicLink | null }
   /** The running instance's own link is known, or gone (`null`). */
   | { type: 'service_link'; service: string; link: string | null }

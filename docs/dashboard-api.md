@@ -272,7 +272,8 @@ type ServiceView = {
   instance_port: number | null;          // internal port behind the proxy
   proxy: ProxyView | null;               // a dev server's forward too (ADR-0043): port, upstream (its instance's port), active, served
   candidate: Candidate | null;           // a newer build on its way, or why it did not arrive
-  rebuild?: Rebuild;                     // a dev server's last rebuild, from its output (ADR-0042): {state: rebuilding|ok|failed, since, ms?, tool, errors?}; an ok one for a minute, a failed one until the next
+  rebuild?: Rebuild;                     // a dev server's last rebuild, from its output (ADR-0042): {state: rebuilding|ok|failed, since, ms?, tool, errors?}; an ok one for a minute, a failed one until the next. While it starts (`status` starting): its first build, when that failed, and what follows it until it builds (ADR-0120)
+  waiting_for?: { service: string; reason: string }; // while it waits to start for a service it comes `after`: which, and why that one is not ready (`its first build failed`, `starting`, `building`, …; ADR-0120)
   hot_reload: boolean;                   // the toolchain's watcher runs it now
   hot_reload_available: boolean;         // the stack file has `hot_reload` for it
   public_link?: { state: "starting" | "open" | "failed"; url?: string; since: number; error?: string };
@@ -356,6 +357,7 @@ type Event = { seq: number; at: number } & (
   | { type: "service"; service: string; status: Status; build_id: string | null }
   | { type: "candidate"; service: string; candidate: Candidate | null }
   | { type: "devserver_rebuild"; service: string; rebuild: Rebuild | null } // started, over, or gone from the view (ADR-0042)
+  | { type: "waiting"; service: string; waiting_for: ServiceView["waiting_for"] | null } // waits to start for another, its reason changed, or waits no longer (null, ADR-0120)
   | { type: "public_link"; service: string; link: ServiceView["public_link"] | null } // opened, registered, failed, or closed (null)
   | { type: "service_link"; service: string; link: string | null } // the running instance's own link, or gone (null); never in the diagnostic log
   | { type: "infra"; group: string; message: string }        // a container changed: fetch /v1/stack once

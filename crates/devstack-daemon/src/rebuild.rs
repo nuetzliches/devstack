@@ -107,7 +107,11 @@ fn known() -> &'static [Rules] {
             },
             Rules {
                 name: "tsc",
-                start: vec![re(r"File change detected\. Starting incremental compilation")],
+                // Its first build starts with a line of its own (#635).
+                start: vec![
+                    re(r"File change detected\. Starting incremental compilation"),
+                    re(r"Starting compilation in watch mode"),
+                ],
                 ok: vec![re(r"Found 0 errors\. Watching for file changes")],
                 failed: vec![re(r"Found [1-9]\d* errors?\. Watching for file changes")],
                 error: Some(re(r"error TS\d+")),
@@ -512,6 +516,24 @@ src/a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
                 ("rebuilding", None),
                 ("ok", Some(1000))
             ]
+        );
+    }
+
+    #[test]
+    fn a_tsc_first_build_keeps_its_error_lines() {
+        // #635: tsc prints its errors above "Found 1 error"; at its start
+        // only its own first line says which tool it is.
+        let out = "\
+[10:20:58 AM] Starting compilation in watch mode...
+src/a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
+[10:21:02 AM] Found 1 error. Watching for file changes.
+";
+        let v = run(None, out);
+        let last = v.last().unwrap();
+        assert_eq!(last.state, "failed");
+        assert_eq!(
+            last.errors,
+            ["src/a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'."]
         );
     }
 

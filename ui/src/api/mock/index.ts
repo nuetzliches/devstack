@@ -11,6 +11,7 @@
 //   ?mock=strays     the stopped docs stack's containers run (Docker started them again, ADR-0096)
 //   ?mock=longjob    shop's migrate job runs for hours; crm's main tree is stopped while a lane runs a job (#611)
 //   ?mock=heldhere   something else holds shop's api and db ports here, as for a lane on a node (#615)
+//   ?mock=firstbuild shop's web starts with a failed first build; its api waits for it (#635)
 //   Add a stack with a path containing "broken": a stack file that does not load
 //   ?mock=nodocker   the Docker engine is stopped; "Start Docker" brings it up after 4 s
 //   ?mock=nopool     this machine is in no pool; ?mock=poolmember: a member, not an admin
@@ -280,6 +281,19 @@ class MockHub {
       for (const v of crm.view.services) v.status = { state: 'stopped' };
       crm.startedLanes.add('run-8');
       crm.laneFigures = { ready: 1, total: 4, jobs: 1 };
+    }
+    // `?mock=firstbuild`: shop's web starts, its first build failed; api waits for it (#635).
+    if (q.includes('firstbuild')) {
+      const web = shop.view.services.find((v) => v.name === 'web');
+      if (web) {
+        web.status = { state: 'starting' };
+        web.rebuild = { state: 'failed', since: Date.now() - 40_000, ms: 4180, tool: 'angular', errors: ["✘ [ERROR] TS2322: Type 'string' is not assignable to type 'number'. [plugin angular-compiler]", '    src/app/app.component.ts:12:2:'] };
+      }
+      const api = shop.view.services.find((v) => v.name === 'api');
+      if (api) {
+        api.status = { state: 'stopped' };
+        api.waiting_for = { service: 'web', reason: 'its first build failed' };
+      }
     }
     // `?mock=heldhere`: something else holds two of shop's ports here, as for a lane on a node (#615).
     if (q.includes('heldhere')) {

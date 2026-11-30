@@ -9,6 +9,18 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- **A dev server's failed first build shows while it starts** (#635,
+  ADR-0120). `devstack status`, the dashboard and the MCP say `starting:
+  first build failed: <the compiler's line>` instead of a plain `starting`
+  for the whole health timeout; the dev server keeps waiting for a save that
+  fixes it. A service that comes `after` it says what it waits for
+  (`waiting for web: its first build failed`; `ServiceView.waiting_for`, the
+  stream event `waiting`), and a start that times out names the build error
+  instead of "Connection refused". `tsc --watch` is recognised from its first
+  line, so its error lines show for the first build too.
+
 ### Fixed
 
 - **A second browser can be paired when the dashboard app is installed.**

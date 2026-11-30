@@ -129,6 +129,18 @@ pub struct ServiceView {
     /// The stack file says `shortcut = true`: the dashboard shows it as a
     /// shortcut card of its own (several may). Older daemons omit it.
     pub shortcut: bool,
+    /// While it waits to start for a service it comes `after`: which, and
+    /// why that one is not ready (#635). Older daemons omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<WaitingFor>,
+}
+
+/// What a service waits for before it starts (#635).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitingFor {
+    pub service: String,
+    /// `its first build failed`, `starting`, …
+    pub reason: String,
 }
 
 /// A service's public link (`POST /v1/services/{name}/public-link`).
@@ -431,6 +443,12 @@ pub enum EventBody {
     DevserverRebuild {
         service: String,
         rebuild: Option<crate::rebuild::RebuildView>,
+    },
+    /// A service waits to start for one it comes `after`, for a reason that
+    /// changed, or no longer waits (`None`, #635).
+    Waiting {
+        service: String,
+        waiting_for: Option<WaitingFor>,
     },
     /// The running instance's link from its output is known, or gone
     /// (`None`: another instance runs, or none). Never recorded: it may hold

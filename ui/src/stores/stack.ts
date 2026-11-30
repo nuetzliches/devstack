@@ -1003,8 +1003,17 @@ export const useStack = defineStore('stack', () => {
         if (s) {
           const before = s.rebuild;
           s.rebuild = ev.rebuild;
-          if (ev.rebuild?.state === 'failed' && before?.state !== 'failed') ui.toast('error', `${ev.service}: rebuild failed`, ev.rebuild.errors?.[0] ?? 'See the service for the output.');
+          // While it starts it is its first build (#635).
+          const what = s.status.state === 'starting' ? 'first build failed' : 'rebuild failed';
+          if (ev.rebuild?.state === 'failed' && before?.state !== 'failed') ui.toast('error', `${ev.service}: ${what}`, ev.rebuild.errors?.[0] ?? 'See the service for the output.');
         } else scheduleRefetch();
+        save();
+        break;
+      }
+      case 'waiting': {
+        const s = svc(ev.service);
+        if (s) s.waiting_for = ev.waiting_for;
+        else scheduleRefetch();
         save();
         break;
       }

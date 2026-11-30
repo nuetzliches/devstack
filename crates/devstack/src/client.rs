@@ -738,6 +738,17 @@ pub fn state_of(s: &Value) -> String {
             Some(id) => format!("building {id}"),
             None => "building".into(),
         },
+        // A dev server whose first build failed, and what waits for it (#635).
+        "starting" if s["rebuild"]["state"] == "failed" => match s["rebuild"]["errors"][0].as_str()
+        {
+            Some(e) => format!("starting: first build failed: {e}"),
+            None => "starting: first build failed".into(),
+        },
+        "stopped" if s["waiting_for"].is_object() => format!(
+            "waiting for {}: {}",
+            s["waiting_for"]["service"].as_str().unwrap_or("?"),
+            s["waiting_for"]["reason"].as_str().unwrap_or("not ready")
+        ),
         other => other.to_string(),
     }
 }
@@ -3139,6 +3150,25 @@ pub fn print_placement(stack_file: &Path, lane: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_state_says_a_failed_first_build_and_what_a_service_waits_for() {
+        // #635: `starting` for minutes said nothing of either.
+        use super::state_of;
+        use serde_json::json;
+        let web = json!({ "status": { "state": "starting" },
+            "rebuild": { "state": "failed", "errors": ["error TS2322: Type 'x' is not assignable"] } });
+        assert_eq!(
+            state_of(&web),
+            "starting: first build failed: error TS2322: Type 'x' is not assignable"
+        );
+        let api = json!({ "status": { "state": "stopped" },
+            "waiting_for": { "service": "web", "reason": "its first build failed" } });
+        assert_eq!(state_of(&api), "waiting for web: its first build failed");
+        // A rebuild of a running one is not its first build.
+        let up = json!({ "status": { "state": "healthy" }, "rebuild": { "state": "failed", "errors": ["x"] } });
+        assert_eq!(state_of(&up), "healthy");
+    }
+
     #[test]
     fn up_waits_for_the_containers_a_group_starts() {
         use super::{container_ready, container_states};
