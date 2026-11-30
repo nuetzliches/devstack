@@ -78,5 +78,6 @@ invented service names (`api`, `web`, `worker`, `db`).
 | `docs/dashboard-api.md` | The hub's and the daemon's HTTP API |
 | `docs/releasing.md` | The release checklist: the release pull request, the tag, what follows |
 | `skills/` | The agent skills `devstack skills install` writes (keep in step with the CLI) |
+| `docs/brand/` | The mark and the wordmark: files, construction, colours |
 | `docs/problem-statement.md` | The failure modes this project removes, and the requirements derived from them |
 | `docs/adr/` | Decision log |

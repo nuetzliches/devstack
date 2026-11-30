@@ -1,4 +1,9 @@
-# devstack
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/devstack-dark.svg">
+    <img src="docs/brand/devstack-light.svg" alt="devstack" height="48">
+  </picture>
+</h1>
 
 **Your whole stack, always running the code you saved, never a broken build.**
 Native services, their containers, every git worktree beside it, and when your

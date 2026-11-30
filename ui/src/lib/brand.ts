@@ -31,9 +31,9 @@ export function attentionTone(a: {
 /** The dot's colours: those of the dark theme, which the tile has. */
 export const DOT: Record<AttentionTone, string> = { error: '#f2667a', warn: '#f0b043' };
 
-/** The front's three lines and the point, on a 512 tile (as `favicon.svg`). */
+/** The front's plate over two layers, on a 512 tile (as `favicon.svg`). */
 const MARK_PATHS =
-  '<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="36"><path d="M136 176h240" stroke="#5b8cff"/><path d="M136 256h168" stroke="#3ecf8e"/><path d="M136 336h240" stroke="#5b8cff" opacity=".55"/></g><circle cx="364" cy="256" r="30" fill="#3ecf8e"/>';
+  '<path d="M256 92L416 172 256 252 96 172Z" fill="#3ecf8e" stroke="#3ecf8e" stroke-width="24" stroke-linejoin="round"/><g fill="none" stroke="#5b8cff" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"><path d="M96 252l160 80 160-80"/><path d="M96 332l160 80 160-80" opacity=".55"/></g>';
 
 /** The nut (Lucide's `nut`, ISC), on a 512 tile; `BrandMark` draws it too. */
 const NUT_PATHS =
