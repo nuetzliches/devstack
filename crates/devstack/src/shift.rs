@@ -66,12 +66,26 @@ fn compose_published(stack: &devstack_config::Stack, repo: &Path) -> BTreeSet<u1
         .compose
         .iter()
         .filter_map(|(name, cfg)| {
-            docker
-                .config(&devstack_compose::Group::from_config(name, cfg, repo))
-                .ok()
+            let g = devstack_compose::Group::from_config(name, cfg, repo);
+            let model = docker.config(&g).ok()?;
+            Some(group_published(stack, &g, model))
         })
-        .flat_map(|m| m.services.into_values())
-        .flat_map(|s| s.ports)
+        .flatten()
+        .collect()
+}
+
+/// The host ports `model`, the files of group `g`, publishes: of the
+/// services the group starts and the tree's profile keeps (#641).
+fn group_published(
+    stack: &devstack_config::Stack,
+    g: &devstack_compose::Group,
+    model: devstack_compose::Model,
+) -> Vec<u16> {
+    model
+        .services
+        .into_iter()
+        .filter(|(name, _)| g.starts(name) && !stack.skips(&g.name, name))
+        .flat_map(|(_, s)| s.ports)
         .filter_map(|p| published_first(p.published.as_deref()?))
         .collect()
 }
@@ -620,6 +634,46 @@ mod tests {
             },
             running,
         }
+    }
+
+    #[test]
+    fn a_groups_ports_are_those_of_the_services_it_starts() {
+        // #641: the files define a proxy on 80/443 the group never starts.
+        let model = devstack_compose::parse_config(
+            r#"{"services": {
+                "db":  {"ports": [{"target": 5432, "published": "5434"}]},
+                "web": {"ports": [{"target": 80, "published": "80"}, {"target": 443, "published": "443"}]},
+                "cache": {"ports": [{"target": 6379, "published": "6379"}]}
+            }}"#,
+        )
+        .unwrap();
+        let text = |services: &str, profile: &str| {
+            format!(
+                "version = 1\n[stack]\nname = \"t\"\n[compose.app]\nproject = \"t\"\nfiles = [\"c.yml\"]\n{services}\n{profile}"
+            )
+        };
+        let ports = |toml: &str, profile: Option<&str>| {
+            let mut stack = devstack_config::from_str(toml, Path::new("/r/devstack.toml")).unwrap();
+            if let Some(p) = profile {
+                stack = stack.with_profile(p).unwrap();
+            }
+            let g =
+                devstack_compose::Group::from_config("app", &stack.compose["app"], Path::new("/r"));
+            let mut p = group_published(&stack, &g, model.clone());
+            p.sort();
+            p
+        };
+        assert_eq!(ports(&text("services = [\"db\"]", ""), None), [5434]);
+        assert_eq!(
+            ports(&text("services = [\"db\", \"web\", \"cache\"]", ""), None),
+            [80, 443, 5434, 6379]
+        );
+        // Nor does a container the tree's profile leaves out (ADR-0058).
+        let lean = "[profiles.lean]\nskip = [\"compose.app.cache\"]\n";
+        assert_eq!(
+            ports(&text("services = [\"db\", \"cache\"]", lean), Some("lean")),
+            [5434]
+        );
     }
 
     #[test]
