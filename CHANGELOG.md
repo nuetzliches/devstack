@@ -9,6 +9,13 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.55.1] - 2026-11-30
+
+Fixed: an MCP upstream whose server rotates its refresh tokens (each works
+once) no longer logs out on its own when several agent sessions call it at
+the same moment; the hub refreshes one at a time and logs a real logout with
+its reason.
+
 ### Fixed
 
 - **An MCP upstream that rotates its refresh tokens no longer logs out on
@@ -4223,7 +4230,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.55.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.55.1...HEAD
+[0.55.1]: https://github.com/nuetzliches/devstack/compare/v0.55.0...v0.55.1
 [0.55.0]: https://github.com/nuetzliches/devstack/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/nuetzliches/devstack/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/nuetzliches/devstack/compare/v0.52.0...v0.53.0
