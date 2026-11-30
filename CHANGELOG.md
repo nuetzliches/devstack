@@ -11,6 +11,18 @@ and listed with their assets on the
 
 ### Added
 
+- **Secret references in a service's `env`** (#517, ADR-0121). `KEY = {
+  secret = "partner/sandbox/api-key" }` names where a value is; the daemon
+  resolves it when it starts the service and sets it in that process's
+  environment only, never in a file, a log, `status`, `devstack env`, the API,
+  the MCP or the dashboard. Providers: this machine's keychain (the default;
+  `devstack secret set|rm|list`), the environment (`env`,
+  `DEVSTACK_SECRET_<PATH>`), or a helper `devstack-secret-<name>` on `PATH`
+  (`exec:<name>`, JSON on stdin and stdout); `[stack] secrets` sets the
+  default. A secret that does not resolve fails the start with the reference
+  and the provider. A stack with references runs its lanes on this machine
+  only. Needs `requires = "0.55.0"`.
+
 - **A dev server's failed first build shows while it starts** (#635,
   ADR-0120). `devstack status`, the dashboard and the MCP say `starting:
   first build failed: <the compiler's line>` instead of a plain `starting`

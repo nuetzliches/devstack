@@ -144,6 +144,10 @@ pub struct Supervisor {
     slots: Mutex<BTreeMap<String, Slot>>,
     /// One operation per service at a time.
     op_locks: BTreeMap<String, Mutex<()>>,
+    /// Per service, per variable with a secret reference: how its last
+    /// start resolved it (`resolved (keychain)`, or why not). Never a value
+    /// (ADR-0121).
+    secret_states: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
     /// Per job: one run before a take-over at a time, so two services after
     /// the same job do not run it twice for one change.
     reruns: BTreeMap<String, Mutex<()>>,
@@ -551,6 +555,7 @@ impl Supervisor {
             health: Checker::default(),
             slots: Mutex::new(slots),
             op_locks,
+            secret_states: Mutex::default(),
             reruns,
             snapshot: Mutex::new(snapshot),
             infra: Mutex::new(InfraCache::default()),

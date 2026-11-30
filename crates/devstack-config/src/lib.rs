@@ -5,6 +5,7 @@ pub mod compat;
 pub mod forward;
 pub mod interpolate;
 pub mod model;
+pub mod secret;
 pub mod validate;
 
 pub use model::Stack;
@@ -83,6 +84,11 @@ pub const SHORTCUT_SINCE: &str = "0.48.0";
 /// The first devstack that knows a static service's `forward` (ADR-0110): a
 /// file that sets it wants `requires` at least this.
 pub const FORWARD_SINCE: &str = "0.49.0";
+
+/// The first devstack that knows a secret reference in a service's `env`
+/// and `[stack] secrets` (ADR-0121): a file that uses them wants `requires`
+/// at least this.
+pub const SECRETS_SINCE: &str = "0.55.0";
 
 /// `"1.2.3"`, `"v1.2"`, `"1"` as numbers; `None` when malformed. A
 /// pre-release or build suffix (`1.2.3-rc1`, `1.2.3+abc`) is ignored here;

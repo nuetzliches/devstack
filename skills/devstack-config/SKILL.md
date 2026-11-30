@@ -53,6 +53,12 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   command opens text files in the ANSI code page unless the code passes
   `encoding=`, so UTF-8 fixtures turn into mojibake only under devstack. Set
   `PYTHONUTF8 = "1"` in its `env`.
+- **A real secret is a reference, never a value.** An API key of a partner's
+  sandbox, a mail password: `KEY = { secret = "partner/sandbox/api-key" }` in
+  the service's `env` (`provider = "env"` or `"exec:<name>"` when not the
+  keychain), with `requires = "0.55.0"`. The user fills it once with
+  `devstack secret set <path>`; never write a value into the stack file or an
+  env file, never ask for it. Such a stack's lanes run on this machine only.
 - **Lanes have their own containers.** A worktree runs as a lane with its
   ports moved (`[lanes] port_step`) and its own Compose project, so its
   database is its own and needs no `{lane_suffix}`. Every lane starts all of

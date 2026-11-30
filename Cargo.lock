@@ -825,6 +825,7 @@ dependencies = [
  "ignore",
  "jiff",
  "junction",
+ "keyring",
  "notify",
  "rand 0.10.4",
  "regex",

@@ -1484,10 +1484,20 @@ async fn service_env(
     Query(q): Query<EnvQuery>,
 ) -> Response {
     let sup = s.sup.clone();
+    let states = s.sup.secret_states(&name);
     match tokio::task::spawn_blocking(move || sup.env_of(&name, !q.export)).await {
         Ok(Ok(env)) => Json(
             env.into_iter()
-                .map(|(k, v)| serde_json::json!({ "name": k, "value": v.value, "origin": v.origin.to_string() }))
+                .map(|(k, v)| {
+                    // A secret shows where it is and whether it resolved,
+                    // never its value (ADR-0121).
+                    if v.origin.is_secret() {
+                        let state = states.get(&k).cloned().unwrap_or_else(|| "not started yet".into());
+                        serde_json::json!({ "name": k, "value": "", "origin": v.origin.to_string(), "secret": state })
+                    } else {
+                        serde_json::json!({ "name": k, "value": v.value, "origin": v.origin.to_string() })
+                    }
+                })
                 .collect::<Vec<_>>(),
         )
         .into_response(),

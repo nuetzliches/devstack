@@ -3631,6 +3631,7 @@ impl Lanes {
         if same_tree(&path, &self.main.repo) {
             return Err("that is the main working tree: it runs on this machine".into());
         }
+        self.secrets_stay_here()?;
         self.sync();
         let entry = self
             .known
@@ -3962,6 +3963,23 @@ impl Lanes {
             .collect()
     }
 
+    /// A lane whose services use secret references runs on this machine
+    /// only (ADR-0121 point 6): its values would have to travel to the node.
+    fn secrets_stay_here(&self) -> Result<(), String> {
+        let with = devstack_config::secret::services_with_secrets(&self.main.stack());
+        if with.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "this stack's lanes run on this machine only: {} use{} secret references, whose values do not go to another machine",
+            with.iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if with.len() == 1 { "s" } else { "" }
+        ))
+    }
+
     /// `devstack lane move <lane> --to <node|local>` (ADR-0025 point 10): a
     /// cold start at the target, made before the old placement is broken.
     /// The target is leased, synced and started, and only once its services
@@ -3976,6 +3994,9 @@ impl Lanes {
         need: crate::remote::Expected,
     ) -> Result<(), String> {
         let here = matches!(to, "local" | "here" | "this-machine");
+        if !here {
+            self.secrets_stay_here()?;
+        }
         let entry = self
             .known
             .lock()

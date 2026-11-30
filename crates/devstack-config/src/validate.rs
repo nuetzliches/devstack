@@ -159,6 +159,35 @@ impl Check<'_> {
     /// Syntax and references of every `{…}` placeholder in a string, and
     /// whether each has a value where the string is used.
     fn text(&mut self, path: &str, s: &str, scope: Scope) {
+        // A secret reference (ADR-0121): only a service's `env` holds one.
+        if let Some(r) = crate::secret::SecretRef::of(s) {
+            if !matches!(scope, Scope::Service { .. }) {
+                return self.err(path, "a secret reference goes into a service's `env` only");
+            }
+            if !crate::secret::valid_path(&r.path) {
+                self.err(
+                    path,
+                    format!(
+                        "`{}`: a secret's path uses letters, digits, `/`, `_`, `.` and `-`",
+                        r.path
+                    ),
+                );
+            }
+            if let Some(p) = r
+                .provider
+                .as_deref()
+                .filter(|p| !crate::secret::known_provider(p))
+            {
+                self.err(
+                    path,
+                    format!("`{p}`: the provider is `keychain`, `env` or `exec:<name>` (lowercase letters, digits, `-`)"),
+                );
+            }
+            return;
+        }
+        if s.contains('\0') {
+            return self.err(path, "a value cannot hold a NUL byte");
+        }
         let segs = match interpolate::parse(s) {
             Ok(segs) => segs,
             Err(e) => return self.err(path, e.to_string()),
@@ -407,6 +436,17 @@ pub fn validate(stack: &Stack) -> Vec<Issue> {
         c.err(
             "prepare.warm",
             "no service's `prepare` names `outputs`: nothing would be kept to warm",
+        );
+    }
+    if let Some(p) = stack
+        .stack
+        .secrets
+        .as_deref()
+        .filter(|p| !crate::secret::known_provider(p))
+    {
+        c.err(
+            "stack.secrets",
+            format!("`{p}`: the provider is `keychain`, `env` or `exec:<name>` (lowercase letters, digits, `-`)"),
         );
     }
     if let Some(r) = &stack.stack.requires
@@ -1421,6 +1461,44 @@ pub fn warnings(stack: &Stack) -> Vec<Issue> {
                 message: format!(
                     "a devstack before {v} does not know this key and fails on it with \"unknown field\": `requires = \"{v}\"` makes it ask to be updated instead",
                     v = crate::FORWARD_SINCE
+                ),
+            });
+        }
+    }
+    // Secret references (ADR-0121): an older devstack fails on the table.
+    let secrets = crate::version_order(crate::SECRETS_SINCE);
+    if stack
+        .stack
+        .requires
+        .as_deref()
+        .is_none_or(|r| crate::version_order(r) < secrets)
+    {
+        let refs = |p: String, env: &BTreeMap<String, String>| {
+            env.iter()
+                .filter(|(_, v)| crate::secret::SecretRef::of(v).is_some())
+                .map(move |(k, _)| format!("{p}.env.{k}"))
+                .collect::<Vec<_>>()
+        };
+        let mut paths: Vec<String> = stack
+            .stack
+            .secrets
+            .iter()
+            .map(|_| "stack.secrets".to_string())
+            .collect();
+        for (n, s) in &stack.services {
+            paths.extend(refs(format!("services.{n}"), &s.env));
+        }
+        for (p, prof) in &stack.profiles {
+            for (n, s) in &prof.services {
+                paths.extend(refs(format!("profiles.{p}.services.{n}"), &s.env));
+            }
+        }
+        for path in paths {
+            out.push(Issue {
+                path,
+                message: format!(
+                    "a devstack before {v} does not know secret references and fails on them: `requires = \"{v}\"` makes it ask to be updated instead",
+                    v = crate::SECRETS_SINCE
                 ),
             });
         }

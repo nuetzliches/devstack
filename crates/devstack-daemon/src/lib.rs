@@ -20,6 +20,7 @@ pub mod proxy;
 pub mod rebuild;
 pub mod registry;
 pub mod remote;
+pub mod secrets;
 pub mod state;
 pub mod staticsrv;
 pub mod supervisor;

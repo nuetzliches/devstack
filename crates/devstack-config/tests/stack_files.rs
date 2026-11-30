@@ -1380,3 +1380,53 @@ fn singleton_and_the_older_lanes_false_mean_the_same() {
     assert!(!svc("lanes = true\n"));
     assert!(!svc("singleton = false\n"));
 }
+
+#[test]
+fn a_service_env_takes_secret_references() {
+    // ADR-0121: the file names where a value is, never the value.
+    use devstack_config::secret::SecretRef;
+    let text = format!(
+        "{MINIMAL}[services.api.env]\nPLAIN = \"x\"\nKEY = {{ secret = \"partner/sandbox/api-key\" }}\nMAIL = {{ secret = \"dev/mail\", provider = \"exec:ciphr\" }}\n"
+    );
+    let stack = from_str(&text, Path::new("test.toml")).unwrap_or_else(|e| panic!("{e}"));
+    let env = &stack.services["api"].env;
+    assert_eq!(env["PLAIN"], "x");
+    assert_eq!(
+        SecretRef::of(&env["KEY"]),
+        Some(SecretRef {
+            path: "partner/sandbox/api-key".into(),
+            provider: None
+        })
+    );
+    assert_eq!(
+        SecretRef::of(&env["MAIL"]).unwrap().provider.as_deref(),
+        Some("exec:ciphr")
+    );
+    // Without `requires` new enough, an older devstack is warned about.
+    let w = devstack_config::validate::warnings(&stack);
+    assert!(w.iter().any(|i| i.path == "services.api.env.KEY"), "{w:?}");
+    // What keeps its lanes on this machine (point 6).
+    assert_eq!(
+        devstack_config::secret::services_with_secrets(&stack),
+        ["api"]
+    );
+    let plain = from_str(MINIMAL, Path::new("test.toml")).unwrap();
+    assert!(devstack_config::secret::services_with_secrets(&plain).is_empty());
+}
+
+#[test]
+fn a_secret_reference_names_a_known_provider_and_a_plain_path() {
+    let issues = invalid(&format!(
+        "{MINIMAL}[services.api.env]\nKEY = {{ secret = \"a b\", provider = \"vault\" }}\n"
+    ));
+    assert!(
+        issues.iter().any(|i| i.contains("secret's path")),
+        "{issues:?}"
+    );
+    assert!(issues.iter().any(|i| i.contains("`vault`")), "{issues:?}");
+    let issues = invalid(&MINIMAL.replace("name = \"t\"", "name = \"t\"\nsecrets = \"exec:\""));
+    assert!(
+        issues.iter().any(|i| i.starts_with("stack.secrets")),
+        "{issues:?}"
+    );
+}

@@ -72,30 +72,7 @@ impl Drop for Process {
 /// `program` on PATH, with the extensions of PATHEXT on Windows (`npx` is
 /// `npx.cmd` there); a path is taken as it is.
 pub(crate) fn resolve(program: &str) -> PathBuf {
-    let p = Path::new(program);
-    if p.components().count() > 1 || p.is_absolute() {
-        return p.to_path_buf();
-    }
-    let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
-            .split(';')
-            .map(str::to_lowercase)
-            .chain([String::new()])
-            .collect()
-    } else {
-        vec![String::new()]
-    };
-    devstack_proc::path_var()
-        .and_then(|path| {
-            std::env::split_paths(&path).find_map(|dir| {
-                exts.iter().find_map(|e| {
-                    let c = dir.join(format!("{program}{e}"));
-                    c.is_file().then_some(c)
-                })
-            })
-        })
-        .unwrap_or_else(|| p.to_path_buf())
+    devstack_proc::find_program(program)
 }
 
 impl Process {
