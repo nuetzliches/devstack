@@ -244,9 +244,15 @@ impl Supervisor {
         // rest of the stack down). Services whose `after` is done start at
         // once, side by side.
         let mut failed: BTreeSet<String> = BTreeSet::new();
-        for level in super::levels(&self.service_deps()) {
+        let levels = super::levels(&self.service_deps());
+        for (i, level) in levels.iter().cloned().enumerate() {
+            // What comes later says what it waits for (#635).
+            for name in levels[i + 1..].iter().flatten() {
+                self.set_waiting(name, self.not_ready_after(name).as_deref());
+            }
             let mut go = Vec::new();
             for name in level {
+                self.set_waiting(&name, None);
                 let svc = self.service(&name)?;
                 if !svc.autostart || !self.runs_here(&svc) {
                     continue;
@@ -622,7 +628,7 @@ impl Supervisor {
                 "`{name}` runs in the main working tree only (`singleton`); its instance there serves this lane too"
             ));
         }
-        if let Err(e) = self.ensure_after(&svc) {
+        if let Err(e) = self.ensure_after(name, &svc) {
             self.set_status(name, Status::Failed { reason: e.clone() });
             return Err(e);
         }
@@ -1172,10 +1178,14 @@ impl Supervisor {
                         }
                         std::thread::sleep(Duration::from_millis(300));
                     }
-                    Err(format!(
-                        "not healthy after {} s: {last}",
-                        h.timeout.as_secs()
-                    ))
+                    // A failed first build is why it never answered (#635).
+                    Err(match record.and_then(|n| self.first_build_error(n)) {
+                        Some(e) => format!(
+                            "not healthy after {} s: its first build failed: {e}",
+                            h.timeout.as_secs()
+                        ),
+                        None => format!("not healthy after {} s: {last}", h.timeout.as_secs()),
+                    })
                 }
                 _ => {
                     // Give it a moment to fail fast, e.g. on a wrong command line.
@@ -1569,9 +1579,25 @@ impl Supervisor {
         self.refresh_containers();
     }
 
+    /// The first service `name` comes `after` that is not ready yet, among
+    /// those that start with the tree here: what it waits for in `up`.
+    fn not_ready_after(&self, name: &str) -> Option<String> {
+        let stack = self.stack();
+        let svc = stack.services.get(name)?;
+        if !svc.autostart || !self.runs_here(svc) {
+            return None;
+        }
+        let slots = self.slots.lock().unwrap();
+        svc.after
+            .iter()
+            .filter(|d| stack.services.get(*d).is_some_and(|d| self.runs_here(d)))
+            .find(|d| slots.get(*d).is_some_and(|s| !s.view.status.is_ready()))
+            .cloned()
+    }
+
     /// Start what `svc` comes after and is not ready yet (services, jobs that
     /// have not completed). Compose services are the infra plane's job (`up`).
-    fn ensure_after(self: &Arc<Self>, svc: &Service) -> Result<(), String> {
+    fn ensure_after(self: &Arc<Self>, name: &str, svc: &Service) -> Result<(), String> {
         for dep in &svc.after {
             if let Some(rest) = dep.strip_prefix("compose.")
                 && let Some((group, service)) = rest.split_once('.')
@@ -1592,8 +1618,11 @@ impl Supervisor {
                 _ => status.is_ready(),
             };
             if !ready {
-                self.start(dep)
-                    .map_err(|e| format!("`{dep}` (needed first) failed: {e}"))?;
+                // It says what it waits for meanwhile (#635).
+                self.set_waiting(name, Some(dep));
+                let r = self.start(dep);
+                self.set_waiting(name, None);
+                r.map_err(|e| format!("`{dep}` (needed first) failed: {e}"))?;
             }
         }
         Ok(())

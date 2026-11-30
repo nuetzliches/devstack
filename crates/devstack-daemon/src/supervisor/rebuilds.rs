@@ -127,8 +127,26 @@ impl Supervisor {
             run.live |= up;
             for line in new_lines(&run.log, &mut run.pos, &mut run.partial) {
                 let now = now_ms();
-                if let Some(v) = tracker.feed(&line, now)
-                    && was_live
+                let Some(v) = tracker.feed(&line, now) else {
+                    continue;
+                };
+                if !was_live {
+                    // Its first build failed while it starts (#635): that
+                    // shows, with its error lines, and so does what follows
+                    // (a save that fixes it) until it builds; a first build
+                    // that went well does not.
+                    let shown = self
+                        .slots
+                        .lock()
+                        .unwrap()
+                        .get(name)
+                        .is_some_and(|s| s.view.rebuild.is_some());
+                    if v.state == "failed" || shown {
+                        let ok = v.state == "ok";
+                        self.set_rebuild(name, (!ok).then_some(v), None);
+                    }
+                    continue;
+                }
                 {
                     if run
                         .held
@@ -235,6 +253,7 @@ impl Supervisor {
             // hears it, the log has the finished ones.
             None => self.emit_quiet(body),
         }
+        self.refresh_waiting(name);
     }
 }
 

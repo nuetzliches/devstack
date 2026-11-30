@@ -31,6 +31,28 @@ export function statusLook(s: Status): StatusLook {
   return { label: cap(state), tone: 'neutral', busy: false, detail: null };
 }
 
+/** Whether the service's rebuild is its first build, failed while it starts (#635). */
+export function firstBuildFailed(s: Pick<ServiceView, 'status' | 'rebuild'>): boolean {
+  return s.status.state === 'starting' && s.rebuild?.state === 'failed';
+}
+
+/**
+ * A service's status as its row shows it: the status, and what it says more
+ * (#635): a dev server whose first build failed while it starts, a service
+ * that waits for one it comes after.
+ */
+export function serviceLook(s: Pick<ServiceView, 'status' | 'rebuild' | 'waiting_for'>): StatusLook {
+  const look = statusLook(s.status);
+  if (firstBuildFailed(s)) {
+    const e = s.rebuild?.errors?.[0];
+    return { ...look, tone: 'danger', detail: e ? `first build failed: ${e}` : 'first build failed' };
+  }
+  if (s.status.state === 'stopped' && s.waiting_for) {
+    return { label: 'Waiting', tone: 'neutral', busy: true, detail: `waiting for ${s.waiting_for.service}: ${s.waiting_for.reason}` };
+  }
+  return look;
+}
+
 export type Bucket = 'healthy' | 'starting' | 'job' | 'failed' | 'idle';
 
 /**
@@ -165,22 +187,24 @@ export function parseComposeMember(m: string): [string, string] | null {
   return [rest.slice(0, dot), rest.slice(dot + 1)];
 }
 
-/** How a dev server's rebuild looks (ADR-0042), like a candidate's. */
-export function rebuildLook(r: Rebuild): CandidateLook {
+/** How a dev server's rebuild looks (ADR-0042), like a candidate's; `first`: its first build, while it starts (#635). */
+export function rebuildLook(r: Rebuild, first = false): CandidateLook {
   switch (r.state) {
     case 'rebuilding':
       return { label: 'Rebuilding', tone: 'accent', busy: true, icon: 'wrench', explain: 'The dev server saw a change and rebuilds. It keeps serving the last build meanwhile.' };
     case 'ok':
       return { label: 'Rebuilt', tone: 'ok', busy: false, icon: 'checkCircle', explain: 'The dev server rebuilt; the browser gets the change by hot reload or a reload.' };
     case 'failed':
+      if (first)
+        return { label: 'First build failed', tone: 'danger', busy: false, icon: 'xCircle', explain: 'The dev server could not build at its start and does not answer yet. It keeps watching: a save that fixes the error lets it start.' };
       return { label: 'Rebuild failed', tone: 'danger', busy: false, icon: 'xCircle', explain: 'The dev server could not build the change. It still serves its last build, and stays "healthy".' };
     default:
       return { label: cap(r.state || 'unknown'), tone: 'neutral', busy: false, icon: 'history', explain: `The daemon reports "${r.state}", which this dashboard does not know yet.` };
   }
 }
 
-/** One line: "rebuilding", "rebuilt in 11.9 s", "rebuild failed". */
-export function rebuildSummary(r: Rebuild): string {
+/** One line: "rebuilding", "rebuilt in 11.9 s", "rebuild failed"; `first`: "first build failed". */
+export function rebuildSummary(r: Rebuild, first = false): string {
   const took = r.ms !== undefined ? ` in ${r.ms >= 1000 ? `${(r.ms / 1000).toFixed(1)} s` : `${r.ms} ms`}` : '';
   switch (r.state) {
     case 'rebuilding':
@@ -188,7 +212,7 @@ export function rebuildSummary(r: Rebuild): string {
     case 'ok':
       return `rebuilt${took}`;
     case 'failed':
-      return `rebuild failed${took}`;
+      return `${first ? 'first build' : 'rebuild'} failed${took}`;
     default:
       return r.state || 'unknown';
   }

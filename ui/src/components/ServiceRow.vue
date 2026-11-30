@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import type { ServiceView } from '@/api/types';
 import { ago, linkLabel, serviceUrl, shortBuild, useNow } from '@/lib/format';
-import { candidateLook, candidateSummary, kindIcon, kindLabel, rebuildLook, rebuildSummary, statusLook } from '@/lib/status';
+import { candidateLook, candidateSummary, firstBuildFailed, kindIcon, kindLabel, rebuildLook, rebuildSummary, serviceLook } from '@/lib/status';
 import { useStack } from '@/stores/stack';
 import { useUi } from '@/stores/ui';
 import StatusPill from './StatusPill.vue';
@@ -22,12 +22,14 @@ const pinned = computed(() => pins.has(stack.id, props.service.name));
 const load = computed(() => stack.usage?.services.find((u) => u.name === props.service.name) ?? null);
 const now = useNow();
 
-const look = computed(() => statusLook(props.service.status));
+const look = computed(() => serviceLook(props.service));
 const cand = computed(() => props.service.candidate);
 const candLook = computed(() => (cand.value ? candidateLook(cand.value) : null));
-// A dev server's own rebuild (ADR-0042), where a built service shows its candidate.
+// A dev server's own rebuild (ADR-0042), where a built service shows its candidate;
+// while it starts, its first build (#635).
 const reb = computed(() => (cand.value ? null : (props.service.rebuild ?? null)));
-const rebLook = computed(() => (reb.value ? rebuildLook(reb.value) : null));
+const first = computed(() => firstBuildFailed(props.service));
+const rebLook = computed(() => (reb.value ? rebuildLook(reb.value, first.value) : null));
 const busy = computed(() => stack.busy[`svc:${props.service.name}`]);
 /** Its tree or one of its groups is busy: its own actions wait. */
 const blocked = computed(() => stack.serviceBlocked(props.service.name));
@@ -170,7 +172,7 @@ function open(e: MouseEvent) {
         <span v-if="busy === 'public-link'" class="spinner sm" /><Icon v-else name="x" :size="13" />
       </button>
     </div>
-    <ErrorLine v-if="look.detail && !cand" class="detail" :text="look.detail" :tone="look.tone === 'danger' ? 'danger' : 'warn'" />
+    <ErrorLine v-if="look.detail && (!cand || service.waiting_for)" class="detail" :text="look.detail" :tone="look.tone === 'danger' ? 'danger' : 'warn'" />
     <RouterLink v-if="cand && candLook" :to="to" class="cand-line" :class="`tone-${candLook.tone}`" data-testid="candidate-line" :data-state="cand.state">
       <span v-if="candLook.busy" class="spinner sm" aria-hidden="true" />
       <Icon v-else :name="candLook.icon" :size="14" />
@@ -185,7 +187,7 @@ function open(e: MouseEvent) {
       <span v-if="rebLook.busy" class="spinner sm" aria-hidden="true" />
       <Icon v-else :name="rebLook.icon" :size="14" />
       <span class="cl-label">Dev server:</span>
-      <span class="cl-state">{{ rebuildSummary(reb) }}</span>
+      <span class="cl-state">{{ rebuildSummary(reb, first) }}</span>
       <span v-if="reb.state === 'failed' && reb.errors?.length" class="cl-err" :title="reb.errors.join('\n')">{{ reb.errors[0] }}</span>
       <span class="grow" />
       <span class="cl-ago">{{ ago(reb.since, now) }}</span>

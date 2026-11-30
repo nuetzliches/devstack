@@ -26,6 +26,7 @@ const live: { v: Live; label: string }[] = [
   { v: 'service', label: 'Service' },
   { v: 'candidate', label: 'Candidate' },
   { v: 'devserver_rebuild', label: 'Rebuild' },
+  { v: 'waiting', label: 'Waiting' },
   { v: 'public_link', label: 'Public link' },
   { v: 'infra', label: 'Infra' },
   { v: 'command', label: 'Command' },
@@ -35,7 +36,7 @@ const live: { v: Live; label: string }[] = [
 ];
 /** The journal's changes (who changed the lane, through which client). */
 const changes = ref(true);
-const enabled = ref<Record<Live, boolean>>({ service: true, candidate: true, devserver_rebuild: true, public_link: true, infra: true, command: true, config: true, watcher: true, notice: true });
+const enabled = ref<Record<Live, boolean>>({ service: true, candidate: true, devserver_rebuild: true, waiting: true, public_link: true, infra: true, command: true, config: true, watcher: true, notice: true });
 const subject = ref('');
 /** Changes through this client only; events stay. */
 const client = ref<Client | ''>('');
@@ -51,6 +52,7 @@ function subjectOf(r: Row): string {
     case 'service':
     case 'candidate':
     case 'devserver_rebuild':
+    case 'waiting':
     case 'public_link':
       return e.service;
     case 'infra':
@@ -140,6 +142,10 @@ function describe(r: Row): Desc {
       const l = rebuildLook(e.rebuild);
       return { icon: l.icon, tone: l.tone, title: rebuildSummary(e.rebuild), text: e.rebuild.tool, detail: e.rebuild.errors?.join('\n') ?? null };
     }
+    case 'waiting':
+      // #635: what a service waits for before it starts.
+      if (!e.waiting_for) return { icon: 'history', tone: 'neutral', title: 'Waits no longer', text: '' };
+      return { icon: 'history', tone: 'neutral', title: `Waiting for ${e.waiting_for.service}`, text: e.waiting_for.reason };
     case 'public_link': {
       if (!e.link) return { icon: 'globe', tone: 'neutral', title: 'Public link closed', text: '' };
       if (e.link.state === 'open') return { icon: 'globe', tone: 'warn', title: 'Public link open', text: e.link.url ?? '' };

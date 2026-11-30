@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Candidate, ContainerView, ServiceView, Status } from '@/api/types';
-import { candidateLook, candidateSummary, containerBucket, containerLook, containerRefuses,kindIcon, kindLabel, parseComposeMember, rebuildLook, rebuildSummary, statusBucket, statusLook } from './status';
+import { candidateLook, candidateSummary, containerBucket, containerLook, containerRefuses,kindIcon, kindLabel, parseComposeMember, rebuildLook, rebuildSummary, serviceLook, statusBucket, statusLook } from './status';
 
 const cand = (state: string): Candidate => ({ state, build_id: null, since: 0, reason: null });
 const svc = (kind: string): ServiceView => ({ kind }) as unknown as ServiceView;
@@ -95,6 +95,17 @@ describe('rebuild (ADR-0042)', () => {
     expect(rebuildSummary(r('ok', 412))).toBe('rebuilt in 412 ms');
     expect(rebuildSummary(r('ok'))).toBe('rebuilt');
     expect(rebuildSummary(r('failed', 523))).toBe('rebuild failed in 523 ms');
+  });
+  it('names a first build that failed while the dev server starts (#635)', () => {
+    expect(rebuildSummary(r('failed', 523), true)).toBe('first build failed in 523 ms');
+    expect(rebuildLook(r('failed'), true)).toMatchObject({ tone: 'danger', label: 'First build failed' });
+    const web = { status: { state: 'starting' }, rebuild: { ...r('failed'), errors: ["error TS2322: Type 'x'"] } } as unknown as ServiceView;
+    expect(serviceLook(web)).toMatchObject({ label: 'Starting', tone: 'danger', detail: "first build failed: error TS2322: Type 'x'" });
+    const api = { status: { state: 'stopped' }, waiting_for: { service: 'web', reason: 'its first build failed' } } as unknown as ServiceView;
+    expect(serviceLook(api)).toMatchObject({ label: 'Waiting', detail: 'waiting for web: its first build failed' });
+    // A rebuild of one that runs is no first build: its status as it is.
+    const up = { status: { state: 'healthy' }, rebuild: r('failed') } as unknown as ServiceView;
+    expect(serviceLook(up)).toEqual(statusLook({ state: 'healthy' }));
   });
   it('looks like a build', () => {
     expect(rebuildLook(r('rebuilding'))).toMatchObject({ tone: 'accent', busy: true });

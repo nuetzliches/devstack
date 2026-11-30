@@ -479,6 +479,7 @@ impl Supervisor {
                         public_link_available: svc.port.is_some() && svc.tunnel != Some(false),
                         link: None,
                         shortcut: svc.shortcut == Some(true),
+                        waiting_for: None,
                     },
                     main: None,
                     previous: None,
@@ -857,6 +858,82 @@ impl Supervisor {
         if !failed {
             self.clear_notice(&format!("waits.{name}"));
         }
+        self.refresh_waiting(name);
+    }
+
+    /// Why `dep` is not ready yet, as a service that waits for it says
+    /// (#635): a failed first build first, it says more than `starting`.
+    fn not_ready_reason(&self, dep: &str) -> String {
+        let slots = self.slots.lock().unwrap();
+        let Some(v) = slots.get(dep).map(|s| &s.view) else {
+            return "not ready".into();
+        };
+        if v.rebuild.as_ref().is_some_and(|r| r.state == "failed") {
+            return "its first build failed".into();
+        }
+        match &v.status {
+            Status::Building { .. } => "building",
+            Status::Starting => "starting",
+            Status::Unhealthy { .. } => "unhealthy",
+            Status::Failed { .. } => "it failed",
+            _ => "not ready",
+        }
+        .into()
+    }
+
+    /// `name` waits to start for `dep` (`None`: no longer), on its view and
+    /// to the dashboard (#635).
+    pub(super) fn set_waiting(&self, name: &str, dep: Option<&str>) {
+        let waiting_for = dep.map(|d| crate::state::WaitingFor {
+            service: d.into(),
+            reason: self.not_ready_reason(d),
+        });
+        {
+            let mut slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.get_mut(name) else {
+                return;
+            };
+            if slot.view.waiting_for == waiting_for {
+                return;
+            }
+            slot.view.waiting_for = waiting_for.clone();
+        }
+        self.emit_quiet(EventBody::Waiting {
+            service: name.into(),
+            waiting_for,
+        });
+    }
+
+    /// The reason of each service that waits for `dep`, again: its state or
+    /// its first build changed.
+    pub(super) fn refresh_waiting(&self, dep: &str) {
+        let waiting: Vec<String> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| {
+                s.view
+                    .waiting_for
+                    .as_ref()
+                    .is_some_and(|w| w.service == dep)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in waiting {
+            self.set_waiting(&name, Some(dep));
+        }
+    }
+
+    /// The first error line of `name`'s failed first build, while it starts
+    /// (#635): what a start that times out names instead of the refused
+    /// connection.
+    pub(super) fn first_build_error(&self, name: &str) -> Option<String> {
+        let slots = self.slots.lock().unwrap();
+        let r = slots.get(name)?.view.rebuild.as_ref()?;
+        (r.state == "failed")
+            .then(|| r.errors.first().cloned())
+            .flatten()
     }
 
     fn set_candidate(&self, name: &str, candidate: Option<Candidate>) {
