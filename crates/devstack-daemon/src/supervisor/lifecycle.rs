@@ -955,8 +955,14 @@ impl Supervisor {
             (None, Some(c)) => self.run_root().join(c),
             (None, None) => self.run_root(),
         };
+        // Secret references get their values now, into this process's
+        // environment only (ADR-0121); a missing one fails the start.
+        let wanted = self.wanted_secrets(&env);
         let mut env_map: BTreeMap<String, String> =
             env.into_iter().map(|(k, v)| (k, v.value)).collect();
+        if !wanted.is_empty() {
+            env_map.extend(self.resolve_secrets(name, &wanted)?);
+        }
         if let Some((id, _)) = artifact {
             env_map.insert("DEVSTACK_BUILD_ID".into(), id.clone());
         }
@@ -1372,6 +1378,78 @@ impl Supervisor {
     /// now: in a lane with the lane's ports, its own containers and
     /// `{lane}` (`devstack env` in a worktree). `include_devstack`: also
     /// devstack's own variables (build id, lane, slot).
+    /// The secret references of a composed environment, each with its
+    /// provider (the stack's `[stack] secrets`, else the keychain).
+    fn wanted_secrets(&self, env: &devstack_env::Env) -> Vec<crate::secrets::Wanted> {
+        let default = self
+            .stack()
+            .stack
+            .secrets
+            .clone()
+            .unwrap_or_else(|| crate::secrets::DEFAULT_PROVIDER.into());
+        env.iter()
+            .filter_map(|(k, v)| match &v.origin {
+                devstack_env::Origin::Secret { path, provider } => Some(crate::secrets::Wanted {
+                    var: k.clone(),
+                    path: path.clone(),
+                    provider: provider.clone().unwrap_or_else(|| default.clone()),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Resolve `wanted` for a start of `name`, and keep how each went (not
+    /// the values) for its `env` view.
+    fn resolve_secrets(
+        &self,
+        name: &str,
+        wanted: &[crate::secrets::Wanted],
+    ) -> Result<BTreeMap<String, String>, String> {
+        // What a helper is told the project is: the repository's origin,
+        // else the stack's name.
+        let project = {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C")
+                .arg(&self.repo)
+                .args(["remote", "get-url", "origin"]);
+            devstack_compose::no_window(&mut c);
+            devstack_compose::output_within(c, Duration::from_secs(3))
+                .ok()
+                .flatten()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.stack().stack.name.clone())
+        };
+        let r = crate::secrets::resolve(wanted, &project);
+        let states = wanted
+            .iter()
+            .map(|w| {
+                let state = match &r {
+                    Ok(v) if v.contains_key(&w.var) => format!("resolved ({})", w.provider),
+                    _ => format!("missing ({})", w.provider),
+                };
+                (w.var.clone(), state)
+            })
+            .collect();
+        self.secret_states
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), states);
+        r.map_err(|e| format!("secrets: {e}"))
+    }
+
+    /// How the last start of `name` resolved each of its secret references.
+    pub fn secret_states(&self, name: &str) -> BTreeMap<String, String> {
+        self.secret_states
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn env_of(&self, name: &str, include_devstack: bool) -> Result<devstack_env::Env, String> {
         let svc = self.effective(name, &self.service(name)?.clone());
         let (build, port) = {

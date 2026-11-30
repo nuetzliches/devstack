@@ -155,8 +155,10 @@ pub struct ServiceProfile {
     pub forward: BTreeMap<String, String>,
     pub cwd: Option<String>,
     pub health: Option<Health>,
-    /// Added to the service's `env`, over the profile's.
-    #[serde(default)]
+    /// Added to the service's `env`, over the profile's; may hold secret
+    /// references (ADR-0121).
+    #[serde(default, deserialize_with = "crate::secret::env_with_secrets")]
+    #[schemars(with = "BTreeMap<String, crate::secret::EnvValue>")]
     pub env: BTreeMap<String, String>,
 }
 
@@ -663,6 +665,9 @@ pub struct StackMeta {
     /// the process environment win over them.
     #[serde(default)]
     pub env_files: Vec<String>,
+    /// The provider of a secret reference that names none (ADR-0121):
+    /// `keychain` (the default), `env` or `exec:<name>`.
+    pub secrets: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -973,8 +978,11 @@ pub struct Service {
     /// `<group>.<service>` in another one.
     #[serde(default)]
     pub rewrite_hosts: Vec<String>,
-    /// Environment; wins over the Compose environment.
-    #[serde(default)]
+    /// Environment; wins over the Compose environment. A value may be a
+    /// secret reference, `{ secret = "<path>", provider? = "<name>" }`
+    /// (ADR-0121), held as its marker (`secret::SecretRef`).
+    #[serde(default, deserialize_with = "crate::secret::env_with_secrets")]
+    #[schemars(with = "BTreeMap<String, crate::secret::EnvValue>")]
     pub env: BTreeMap<String, String>,
     /// Worker switches (ADR-0008).
     pub workers: Option<Workers>,

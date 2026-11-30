@@ -50,6 +50,7 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Mcp => mcp::serve(file),
+        Cmd::Secret { action } => secret(file, action),
         Cmd::Init { dir, print, json } => {
             let repo = match dir {
                 Some(d) => d,
@@ -90,6 +91,91 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
             Ok(())
         }
         _ => super::misrouted(),
+    }
+}
+
+/// `devstack secret set|rm|list` (ADR-0121): the keychain's secrets, and
+/// the stack's references to them. A value is read from stdin and never
+/// printed.
+fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
+    use devstack_config::secret::{SecretRef, valid_path};
+    use devstack_daemon::secrets;
+    match action {
+        crate::SecretAction::Set { path } => {
+            if !valid_path(&path) {
+                anyhow::bail!(
+                    "`{path}`: a secret's path uses letters, digits, `/`, `_`, `.` and `-`"
+                );
+            }
+            use std::io::{IsTerminal as _, Read as _};
+            let mut value = String::new();
+            if std::io::stdin().is_terminal() {
+                eprint!(
+                    "value of `{path}` (one line; it shows as you type, pipe it in to avoid that): "
+                );
+                std::io::stdin().read_line(&mut value)?;
+            } else {
+                std::io::stdin().read_to_string(&mut value)?;
+            }
+            let value = value.trim_end_matches(['\r', '\n']);
+            if value.is_empty() {
+                anyhow::bail!("no value given for `{path}`");
+            }
+            secrets::keychain_set(&path, value).map_err(anyhow::Error::msg)?;
+            println!("kept `{path}` in this machine's keychain");
+            Ok(())
+        }
+        crate::SecretAction::Rm { path } => {
+            if secrets::keychain_remove(&path).map_err(anyhow::Error::msg)? {
+                println!("forgot `{path}`");
+            } else {
+                println!("`{path}` was not in this machine's keychain");
+            }
+            Ok(())
+        }
+        crate::SecretAction::List => {
+            let stack = load(file);
+            let default = stack
+                .stack
+                .secrets
+                .clone()
+                .unwrap_or_else(|| secrets::DEFAULT_PROVIDER.into());
+            let mut rows = Vec::new();
+            let mut add = |at: String, env: &std::collections::BTreeMap<String, String>| {
+                for (var, v) in env {
+                    if let Some(r) = SecretRef::of(v) {
+                        let provider = r.provider.unwrap_or_else(|| default.clone());
+                        let state = match provider.as_str() {
+                            "keychain" if secrets::keychain_has(&r.path) => "set here".to_string(),
+                            "keychain" => format!("not set: `devstack secret set {}`", r.path),
+                            "env" if std::env::var(secrets::env_name(&r.path)).is_ok() => {
+                                "set in this shell".to_string()
+                            }
+                            "env" => {
+                                format!("`{}` not set in this shell", secrets::env_name(&r.path))
+                            }
+                            _ => "asked at the start".to_string(),
+                        };
+                        rows.push(format!("{at}.{var}  {}  ({provider})  {state}", r.path));
+                    }
+                }
+            };
+            for (n, s) in &stack.services {
+                add(n.clone(), &s.env);
+            }
+            for (p, prof) in &stack.profiles {
+                for (n, s) in &prof.services {
+                    add(format!("profile {p}: {n}"), &s.env);
+                }
+            }
+            if rows.is_empty() {
+                println!("this stack's `env` refers to no secret");
+            }
+            for r in rows {
+                println!("{r}");
+            }
+            Ok(())
+        }
     }
 }
 

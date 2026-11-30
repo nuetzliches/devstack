@@ -281,6 +281,12 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// The secrets a stack's `env` refers to (ADR-0121): kept in this
+    /// machine's keychain, never in a file of the repository.
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     /// MCP server on stdio for coding agents; a client of the daemon like the CLI.
     Mcp,
     /// The tray icon: the stacks' state, the dashboard, start and stop
@@ -865,6 +871,18 @@ enum MembersAction {
 }
 
 #[derive(Subcommand)]
+enum SecretAction {
+    /// Keep a secret in this machine's keychain; its value is read from
+    /// stdin (one line, or all of a pipe), never from the command line.
+    Set { path: String },
+    /// Forget a secret of this machine's keychain.
+    Rm { path: String },
+    /// The secret references of this stack: where each is, and whether it
+    /// resolves here. Never a value.
+    List,
+}
+
+#[derive(Subcommand)]
 enum HubAction {
     /// Is the hub running, and where.
     Status,
@@ -1099,6 +1117,7 @@ fn main() -> Result<()> {
         | Cmd::Schema
         | Cmd::Doctor
         | Cmd::Init { .. }
+        | Cmd::Secret { .. }
         | Cmd::Mcp) => dispatch::stack::run(&file, cmd),
         cmd @ (Cmd::Start { .. }
         | Cmd::Stop { .. }

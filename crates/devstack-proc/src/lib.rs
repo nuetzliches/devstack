@@ -101,6 +101,36 @@ pub fn path_var() -> Option<std::ffi::OsString> {
     current
 }
 
+/// `program` on [`path_var`], with the extensions of PATHEXT on Windows
+/// (`npx` is `npx.cmd` there, a helper script is a `.cmd`); a path is taken
+/// as it is, and so is a name not found (the start then says it is missing).
+pub fn find_program(program: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(program);
+    if p.components().count() > 1 || p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+            .split(';')
+            .map(str::to_lowercase)
+            .chain([String::new()])
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    path_var()
+        .and_then(|path| {
+            std::env::split_paths(&path).find_map(|dir| {
+                exts.iter().find_map(|e| {
+                    let c = dir.join(format!("{program}{e}"));
+                    c.is_file().then_some(c)
+                })
+            })
+        })
+        .unwrap_or_else(|| p.to_path_buf())
+}
+
 /// Is a process with this id running? For processes devstack did not start
 /// itself (no handle to wait on); a reused id answers yes.
 pub fn pid_alive(pid: u32) -> bool {

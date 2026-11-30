@@ -33,6 +33,21 @@ pub enum Origin {
     StackFile,
     /// devstack's own variable or a worker switch.
     Devstack,
+    /// A secret reference of the stack file's `env` (ADR-0121): its value
+    /// stays empty here and is set only in the process's environment, by
+    /// the daemon when it starts the service. `provider`: as the file names
+    /// it, `None` for the stack's default.
+    Secret {
+        path: String,
+        provider: Option<String>,
+    },
+}
+
+impl Origin {
+    /// Whether the variable is a secret, whose value nothing shows.
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Origin::Secret { .. })
+    }
 }
 
 impl fmt::Display for Origin {
@@ -46,6 +61,10 @@ impl fmt::Display for Origin {
             } => write!(f, "compose {group}/{service}, rewritten from `{original}`"),
             Origin::StackFile => write!(f, "stack file"),
             Origin::Devstack => write!(f, "devstack"),
+            Origin::Secret { path, provider } => match provider {
+                Some(p) => write!(f, "secret {path} ({p})"),
+                None => write!(f, "secret {path}"),
+            },
         }
     }
 }
@@ -292,6 +311,21 @@ pub fn compose(
     // 3: stack file.
     let lookup = |k: &str| ctx.var(k);
     for (k, v) in &svc.env {
+        // A secret reference keeps its value out of here (ADR-0121).
+        if let Some(r) = devstack_config::secret::SecretRef::of(v) {
+            insert(
+                &mut env,
+                k.clone(),
+                Var {
+                    value: String::new(),
+                    origin: Origin::Secret {
+                        path: r.path,
+                        provider: r.provider,
+                    },
+                },
+            );
+            continue;
+        }
         let value =
             interpolate::expand(v, ctx, &lookup).map_err(|source| EnvError::Interpolation {
                 var: k.clone(),
@@ -711,6 +745,14 @@ pub fn to_dotenv(env: &Env) -> String {
         "# Written by `devstack env --export dotenv`. Contains development secrets: keep it git-ignored.\n",
     );
     for (k, v) in env {
+        // A secret is never written to a file (ADR-0121).
+        if v.origin.is_secret() {
+            s.push_str(&format!(
+                "# {k}: {}, set only in the service's process\n",
+                v.origin
+            ));
+            continue;
+        }
         let escaped = v
             .value
             .replace('\\', "\\\\")
@@ -750,6 +792,30 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         s
+    }
+
+    #[test]
+    fn a_secret_reference_has_no_value_here_and_no_dotenv_line() {
+        // ADR-0121: the daemon sets the value in the process only.
+        let marker = devstack_config::secret::SecretRef {
+            path: "partner/api-key".into(),
+            provider: Some("env".into()),
+        }
+        .marker();
+        let mut s = svc(&[], &[("KEY", &marker), ("PLAIN", "x")]);
+        s.compose = None;
+        let env = compose("api", &s, &ctx(), &ComposeEnvs::new(), false).unwrap();
+        assert_eq!(env["KEY"].value, "");
+        assert_eq!(
+            env["KEY"].origin.to_string(),
+            "secret partner/api-key (env)"
+        );
+        assert!(env["KEY"].origin.is_secret() && !env["PLAIN"].origin.is_secret());
+        let dotenv = to_dotenv(&env);
+        assert!(
+            !dotenv.contains("KEY=") && dotenv.contains("PLAIN=\"x\""),
+            "{dotenv}"
+        );
     }
 
     #[test]
