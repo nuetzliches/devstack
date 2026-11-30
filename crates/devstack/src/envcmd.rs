@@ -127,19 +127,7 @@ pub fn run(
         }
     };
     if export {
-        let text = devstack_env::to_dotenv(
-            &env.iter()
-                .map(|(k, v, _)| {
-                    (
-                        k.clone(),
-                        devstack_env::Var {
-                            value: v.clone(),
-                            origin: devstack_env::Origin::StackFile,
-                        },
-                    )
-                })
-                .collect(),
-        );
+        let text = dotenv_of(&env);
         match out {
             Some(p) => {
                 std::fs::write(p, text).with_context(|| format!("write {}", p.display()))?;
@@ -176,6 +164,32 @@ pub fn run(
     Ok(())
 }
 
+/// The dotenv export of `(name, value, origin)` rows: a secret reference
+/// (origin `secret …`, ADR-0121) as a comment, never as `NAME=""`.
+fn dotenv_of(rows: &[(String, String, String)]) -> String {
+    devstack_env::to_dotenv(
+        &rows
+            .iter()
+            .map(|(k, v, origin)| {
+                let origin = match origin.strip_prefix("secret ") {
+                    Some(rest) => devstack_env::Origin::Secret {
+                        path: rest.to_string(),
+                        provider: None,
+                    },
+                    None => devstack_env::Origin::StackFile,
+                };
+                (
+                    k.clone(),
+                    devstack_env::Var {
+                        value: v.clone(),
+                        origin,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
 /// The environment from the running daemon (in a worktree: its lane's);
 /// `None` without a daemon. A worktree whose lane is not started has no
 /// environment of its own yet: saying the main tree's would mislead.
@@ -208,4 +222,28 @@ fn from_daemon(
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_export_comments_a_secret_instead_of_writing_it_empty() {
+        // Review of 0.55.0: `devstack env --export dotenv` wrote `KEY=""`.
+        let rows = vec![
+            (
+                "KEY".to_string(),
+                String::new(),
+                "secret partner/api-key".to_string(),
+            ),
+            (
+                "PLAIN".to_string(),
+                "x".to_string(),
+                "stack file".to_string(),
+            ),
+        ];
+        let text = super::dotenv_of(&rows);
+        assert!(!text.contains("KEY="), "{text}");
+        assert!(text.contains("# KEY: secret partner/api-key"), "{text}");
+        assert!(text.contains("PLAIN=\"x\""), "{text}");
+    }
 }

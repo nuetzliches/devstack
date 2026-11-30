@@ -20,8 +20,10 @@ and listed with their assets on the
   `DEVSTACK_SECRET_<PATH>`), or a helper `devstack-secret-<name>` on `PATH`
   (`exec:<name>`, JSON on stdin and stdout); `[stack] secrets` sets the
   default. A secret that does not resolve fails the start with the reference
-  and the provider. A stack with references runs its lanes on this machine
-  only. Needs `requires = "0.55.0"`.
+  and the provider. A lane whose stack file has references runs on this
+  machine only. The `env` provider's variables leave the daemon's environment
+  when it starts, so no service inherits them; `devstack secret set` reads
+  the value without echo. Needs `requires = "0.55.0"`.
 
 - **A dev server's failed first build shows while it starts** (#635,
   ADR-0120). `devstack status`, the dashboard and the MCP say `starting:
@@ -41,8 +43,9 @@ and listed with their assets on the
   console printed the link the app had already spent. The page of a browser
   that is not paired, the hub's answer to a spent link and a "not paired"
   toast now name `devstack ui --print` and `--browser <name>`; the console no
-  longer prints the spent link. `--help` names the installed app among the
-  defaults.
+  longer prints a link a browser or the app has spent, only one handed to the
+  default browser, which may not have come up. `--help` names the installed
+  app among the defaults.
 - **A Compose group claims only the ports of the services it starts** (#641).
   The port check of `up` and `doctor`, and the claims in the stack registry,
   counted the host ports of every service in the group's files, also of one

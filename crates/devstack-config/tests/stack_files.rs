@@ -1415,6 +1415,35 @@ fn a_service_env_takes_secret_references() {
 }
 
 #[test]
+fn an_env_providers_secret_is_not_read_as_a_variable() {
+    // Review of 0.55.0: `${DEVSTACK_SECRET_X}` turned a secret into a plain
+    // variable that `devstack env` and the API show.
+    let issues = invalid(&format!(
+        "{MINIMAL}[services.api.env]\nKEY = \"${{DEVSTACK_SECRET_PARTNER_KEY}}\"\n"
+    ));
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.contains("services.api.env.KEY") && i.contains("secret")),
+        "{issues:?}"
+    );
+}
+
+#[test]
+fn a_non_string_env_value_names_both_forms() {
+    // Review of 0.55.0: "did not match any variant of untagged enum".
+    match from_str(
+        &format!("{MINIMAL}[services.api.env]\nPORT = 5432\n"),
+        Path::new("t"),
+    ) {
+        Err(LoadError::Parse { message, .. }) => {
+            assert!(message.contains("a string or { secret = "), "{message}")
+        }
+        other => panic!("expected a parse error, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_secret_reference_names_a_known_provider_and_a_plain_path() {
     let issues = invalid(&format!(
         "{MINIMAL}[services.api.env]\nKEY = {{ secret = \"a b\", provider = \"vault\" }}\n"

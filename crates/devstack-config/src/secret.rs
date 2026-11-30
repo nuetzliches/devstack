@@ -44,11 +44,33 @@ impl SecretRef {
 }
 
 /// A value of `env` as the file has it: text, or a secret reference.
-#[derive(Deserialize, JsonSchema)]
+/// Read by hand, so a wrong value names both forms instead of serde's
+/// "did not match any variant".
+#[derive(JsonSchema)]
 #[serde(untagged)]
 pub enum EnvValue {
     Text(String),
     Secret(SecretTable),
+}
+
+impl<'de> Deserialize<'de> for EnvValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = EnvValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or { secret = \"<path>\", provider = \"<name>\" }")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<EnvValue, E> {
+                Ok(EnvValue::Text(s.to_string()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> Result<EnvValue, A::Error> {
+                SecretTable::deserialize(serde::de::value::MapAccessDeserializer::new(m))
+                    .map(EnvValue::Secret)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// `{ secret = "<path>", provider = "<name>" }`.

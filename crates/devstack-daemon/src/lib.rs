@@ -262,6 +262,9 @@ fn acquire_state_lock(
 /// Run the daemon in the foreground until it is told to shut down. Services
 /// are stopped on the way out; infrastructure stays up (ADR-0004).
 pub fn serve(stack_file: &Path) -> Result<(), String> {
+    // Before any thread: the `env` provider's secrets leave the environment
+    // every child would inherit (ADR-0121).
+    secrets::take_env_secrets();
     let abs = std::path::absolute(stack_file).map_err(|e| e.to_string())?;
     let abs_file = devstack_proc::long_path(&abs);
     let repo = abs.parent().map(Path::to_path_buf).unwrap_or(abs);

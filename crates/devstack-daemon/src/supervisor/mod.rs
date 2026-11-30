@@ -868,8 +868,7 @@ impl Supervisor {
 
     /// Why `dep` is not ready yet, as a service that waits for it says
     /// (#635): a failed first build first, it says more than `starting`.
-    fn not_ready_reason(&self, dep: &str) -> String {
-        let slots = self.slots.lock().unwrap();
+    fn not_ready_reason(slots: &BTreeMap<String, Slot>, dep: &str) -> String {
         let Some(v) = slots.get(dep).map(|s| &s.view) else {
             return "not ready".into();
         };
@@ -889,12 +888,14 @@ impl Supervisor {
     /// `name` waits to start for `dep` (`None`: no longer), on its view and
     /// to the dashboard (#635).
     pub(super) fn set_waiting(&self, name: &str, dep: Option<&str>) {
-        let waiting_for = dep.map(|d| crate::state::WaitingFor {
-            service: d.into(),
-            reason: self.not_ready_reason(d),
-        });
-        {
+        // The reason read under the lock it is set under: two calls at once
+        // cannot leave the older reason behind.
+        let waiting_for = {
             let mut slots = self.slots.lock().unwrap();
+            let waiting_for = dep.map(|d| crate::state::WaitingFor {
+                service: d.into(),
+                reason: Self::not_ready_reason(&slots, d),
+            });
             let Some(slot) = slots.get_mut(name) else {
                 return;
             };
@@ -902,15 +903,17 @@ impl Supervisor {
                 return;
             }
             slot.view.waiting_for = waiting_for.clone();
-        }
+            waiting_for
+        };
         self.emit_quiet(EventBody::Waiting {
             service: name.into(),
             waiting_for,
         });
     }
 
-    /// The reason of each service that waits for `dep`, again: its state or
-    /// its first build changed.
+    /// What each service that waits for `dep` waits for, again: `dep`'s
+    /// state or first build changed, so the reason may have, or `dep` is
+    /// ready and another of its `after` (or none) is what it waits for.
     pub(super) fn refresh_waiting(&self, dep: &str) {
         let waiting: Vec<String> = self
             .slots
@@ -926,8 +929,21 @@ impl Supervisor {
             .map(|(n, _)| n.clone())
             .collect();
         for name in waiting {
-            self.set_waiting(&name, Some(dep));
+            self.set_waiting(&name, self.first_unready_after(&name).as_deref());
         }
+    }
+
+    /// The first service `name` comes `after` that runs here and is not
+    /// ready yet.
+    pub(super) fn first_unready_after(&self, name: &str) -> Option<String> {
+        let stack = self.stack();
+        let svc = stack.services.get(name)?;
+        let slots = self.slots.lock().unwrap();
+        svc.after
+            .iter()
+            .filter(|d| stack.services.get(*d).is_some_and(|d| self.runs_here(d)))
+            .find(|d| slots.get(*d).is_some_and(|s| !s.view.status.is_ready()))
+            .cloned()
     }
 
     /// The first error line of `name`'s failed first build, while it starts
@@ -1713,6 +1729,49 @@ mod level_tests {
                 vec!["spa"]
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+
+    #[test]
+    fn a_service_waits_for_what_is_not_ready_yet() {
+        // Review of 0.55.0: `api` healthy, `worker` still building, and
+        // `web` said "waiting for api: not ready".
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("devstack.toml");
+        let text = "version = 1\n[stack]\nname = \"s\"\n[services.api]\nrun = \"x\"\n[services.worker]\nrun = \"x\"\n[services.web]\nrun = \"x\"\nafter = [\"api\", \"worker\"]\n";
+        let stack = devstack_config::from_str(text, &file).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sup = Supervisor::new(
+            stack,
+            file,
+            d.path().to_path_buf(),
+            d.path().join(".devstack"),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let waits = |sup: &Supervisor| sup.slots.lock().unwrap()["web"].view.waiting_for.clone();
+        sup.set_status("api", Status::Starting);
+        sup.set_status("worker", Status::Building { build_id: None });
+        sup.set_waiting("web", Some("api"));
+        assert_eq!(
+            waits(&sup).map(|w| (w.service, w.reason)),
+            Some(("api".into(), "starting".into()))
+        );
+        sup.set_status("api", Status::Healthy);
+        assert_eq!(
+            waits(&sup).map(|w| (w.service, w.reason)),
+            Some(("worker".into(), "building".into()))
+        );
+        sup.set_status("worker", Status::Running);
+        assert_eq!(waits(&sup), None);
     }
 }
 

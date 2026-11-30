@@ -524,28 +524,41 @@ MAIL_PASSWORD   = { secret = "dev/mail/password", provider = "exec:vault" }
   `# secret <path>`), the API, the MCP or the dashboard.
 - A reference that does not resolve fails the start, naming the variable,
   the path and the provider: never an empty variable.
-- Providers: `keychain`, this machine's keychain (Windows Credential
-  Manager, macOS Keychain, the Secret Service on Linux; a Linux without one
-  keeps them in a file only the user may read), filled with
-  `devstack secret set <path>` (the value from stdin) and emptied with
-  `devstack secret rm <path>`; `env`, the daemon's environment as
-  `DEVSTACK_SECRET_<PATH>` (upper case, `/ - .` as `_`; for CI); and
-  `exec:<name>`, a helper `devstack-secret-<name>` on `PATH` (a `.cmd` on
-  Windows too) that devstack runs as `devstack-secret-<name> get` with
-  `{"refs": ["<path>", …], "project": "<origin of the repository>"}` on
-  stdin, and that answers `{"values": {"<path>": "<value>"}, "errors":
-  {"<path>": "<why>"}}` on stdout within 10 s; a nonzero exit is the
-  provider not available. The helper signs in by itself; devstack never
-  sees its credentials.
+- Providers:
+  - `keychain`: this machine's keychain (Windows Credential Manager, at
+    most 1280 characters a secret; macOS Keychain; the Secret Service on
+    Linux, and a Linux without one keeps them in a file in devstack's
+    profile directory only the user may read). Filled with
+    `devstack secret set <path>` (typed without echo, or piped in) and
+    emptied with `devstack secret rm <path>`.
+  - `env`: `DEVSTACK_SECRET_<PATH>` (upper case, every character other
+    than a letter or a digit as `_`, so `a/b` and `a-b` read the same
+    variable) in the environment the daemon started with; for CI. The
+    daemon takes these out of its own environment at once: no service,
+    build or command inherits one, and `${DEVSTACK_SECRET_…}` in the stack
+    file is an error.
+  - `exec:<name>`: a helper `devstack-secret-<name>` on `PATH` (a `.cmd`
+    on Windows too) that devstack runs as `devstack-secret-<name> get`
+    with `{"refs": ["<path>", …], "project": "<origin of the repository,
+    without credentials>"}` on stdin, and that answers `{"values":
+    {"<path>": "<value>"}, "errors": {"<path>": "<why>"}}` on stdout
+    within 10 s; a nonzero exit is the provider not available, and after
+    10 s the helper and what it started end. A failure shows the first
+    line of its message, cut short. The helper signs in by itself;
+    devstack never sees its credentials.
 - `devstack secret list` names each reference of the stack, its provider
   and whether it is set here; `GET /v1/services/{name}/env` gives a secret
-  as `{"value": "", "secret": "resolved (keychain)"}`.
+  as `{"value": "", "secret": "resolved (keychain)"}`, and
+  `devstack env --export dotenv` writes it as a comment.
 - A secret reference goes into a service's `env`, or a profile's
   `[profiles.<name>.services.<service>.env]`; not into a profile's `env`
   for every service and command, a command's or `workers.env`.
-- A stack with a secret reference runs its lanes on this machine only:
-  `devstack up --on` and `lane move` to a node refuse, so no value leaves
-  it.
+- A lane whose stack file (its worktree's own, else the main tree's) has a
+  secret reference runs on this machine only: `devstack up --on`, `lane
+  move` and a restart on a node refuse, so no value leaves it.
+- A stack file of a repository you do not trust can name any secret path
+  of this machine, as `devstack up` runs its commands anyway: run only
+  stacks you trust.
 - A devstack before 0.55.0 does not know secret references: `devstack
   check` warns while `requires` is lower.
 

@@ -566,8 +566,16 @@ pub fn ui(
         None => String::new(),
     };
     // The link is spent once that browser opened it: printing it would offer
-    // a link that no other browser can use.
-    println!("dashboard opened{place}");
+    // a link that no other browser can use. Handed to the system's default
+    // browser, nothing says it opened (a machine over SSH, no desktop): there
+    // the link is printed, it may be unused still.
+    if place.is_empty() {
+        println!(
+            "asked the default browser to open the dashboard; if none came up, open (once, within 60 s): {url}"
+        );
+    } else {
+        println!("dashboard opened{place}");
+    }
     println!(
         "another browser: `devstack ui --browser <name>`, or `devstack ui --print` and open the link there"
     );

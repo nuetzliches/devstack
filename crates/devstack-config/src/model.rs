@@ -448,6 +448,10 @@ pub struct Lanes {
 
 /// Why a lane of a stack without `[lanes] image` or `dockerfile` cannot
 /// run on a node of the pool (ADR-0028).
+/// Why a stack whose services use secret references does not run a lane on
+/// another machine (ADR-0121): the values would have to go there.
+pub const SECRETS_STAY_HERE: &str = "its services use secret references, whose values do not leave this machine: its lanes run here";
+
 pub const NO_LANE_IMAGE: &str =
     "the stack names no lane image: set `[lanes] image` or `[lanes] dockerfile`";
 

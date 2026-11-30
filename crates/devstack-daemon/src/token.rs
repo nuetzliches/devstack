@@ -21,6 +21,12 @@ fn profile_base() -> Option<PathBuf> {
     base.filter(|b| !b.as_os_str().is_empty())
 }
 
+/// devstack's directory in the user's profile; `None` without a profile
+/// directory (never a shared temporary one).
+pub fn profile_dir() -> Option<PathBuf> {
+    profile_base().map(|b| b.join("devstack"))
+}
+
 pub fn token_path() -> PathBuf {
     profile_base()
         .unwrap_or_else(std::env::temp_dir)
