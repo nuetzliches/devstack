@@ -9,6 +9,11 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- **The dashboard's top bar shows the wordmark as drawn.** `dev` is at 55 %
+  opacity there now, as in the logo files, and the tracking matches them.
+
 ## [0.55.1] - 2026-11-30
 
 Fixed: an MCP upstream whose server rotates its refresh tokens (each works

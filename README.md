@@ -15,6 +15,11 @@ devstack up        # infrastructure, builds, every service: healthy or it says w
 devstack ui        # every stack, live, in the browser
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
+  <img src="docs/images/dashboard-light.png" alt="The devstack dashboard: a stack's main lane with its services, their health and build, and the lane's CPU, memory, GPU and disk">
+</picture>
+
 - **Save, and it is live, or it says why not.** A change builds as a
   *candidate* beside the running instance and takes over only once it is
   healthy. A compiler error leaves the old build answering; `devstack status`
