@@ -39,6 +39,11 @@ async function retry() {
           </div>
         </li>
       </ol>
+      <!-- `devstack ui` pairs the dashboard's installed app before the default browser (ADR-0061). -->
+      <p class="muted small other">
+        Did it open another browser, or the installed dashboard app? Then run <code>devstack ui --print</code> and open the link in this
+        browser, or name it: <code>devstack ui --browser brave</code> (or chrome, edge, firefox).
+      </p>
       <div class="row foot">
         <button type="button" class="btn btn-primary" :disabled="checking" @click="retry">
           <span v-if="checking" class="spinner" /><Icon v-else name="restart" /> Check again
@@ -67,6 +72,9 @@ async function retry() {
   flex-direction: column;
   gap: 16px;
   box-shadow: var(--shadow-lg);
+}
+.other code {
+  white-space: nowrap;
 }
 @media (max-width: 480px) {
   .box {

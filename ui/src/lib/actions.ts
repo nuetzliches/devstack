@@ -91,7 +91,8 @@ export async function act<T = unknown>(opts: ActOptions<T>): Promise<ActResult<T
       if (msg.startsWith('stack not running')) ui.toast('warning', `${opts.label}: stack not running`, 'Start the stack first.');
       else ui.toast('warning', `${opts.label}: try again in a moment`, msg);
     } else if (res.status === 401) {
-      ui.toast('error', `${opts.label}: not paired`, 'Run `devstack ui` in the project.');
+      // `devstack ui` pairs its installed app first (ADR-0061): name the way for this browser too.
+      ui.toast('error', `${opts.label}: not paired`, 'Run `devstack ui` in the project; for this browser if another one opens: `devstack ui --print`.');
     } else {
       ui.toast('error', `${opts.label} failed`, msg);
     }
