@@ -117,7 +117,7 @@ pub fn tree_of(cwd: &Path) -> String {
 pub fn write(state: &Path, r: &Record) -> Result<(), String> {
     let dir = state.join(DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let day = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+    let day = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
     let path = dir.join(format!("{day}-{}.jsonl", std::process::id()));
     let mut line = serde_json::to_string(r).map_err(|e| e.to_string())?;
     line.push('\n');

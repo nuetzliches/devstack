@@ -1800,7 +1800,7 @@ pub fn builds_text(list: &[Value]) -> String {
         .map(|b| {
             let at = jiff::Timestamp::from_millisecond(b["started_ms"].as_i64().unwrap_or(0))
                 .map(|t| {
-                    t.to_zoned(jiff::tz::TimeZone::system())
+                    t.to_zoned_datetime(jiff::tz::TimeZone::system())
                         .strftime("%Y-%m-%d %H:%M:%S")
                         .to_string()
                 })
@@ -1849,7 +1849,7 @@ pub fn log_files(stack_file: &Path, service: &str) -> Result<()> {
     for f in files {
         let at = jiff::Timestamp::from_millisecond(f["started_ms"].as_i64().unwrap_or(0))
             .map(|t| {
-                t.to_zoned(jiff::tz::TimeZone::system())
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M:%S")
                     .to_string()
             })

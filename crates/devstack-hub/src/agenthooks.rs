@@ -518,7 +518,7 @@ fn end(
     let record = Ended {
         session_id: input.session_id.clone().filter(|s| !s.is_empty()),
         transcript_path: input.transcript_path.clone().filter(|s| !s.is_empty()),
-        at: jiff::Zoned::now()
+        at: jiff::ZonedDateTime::now()
             .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string(),
     };
