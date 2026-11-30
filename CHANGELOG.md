@@ -9,6 +9,19 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- **An MCP upstream that rotates its refresh tokens no longer logs out on
+  its own.** Calls through the hub at the same moment (several agent
+  sessions, a tool list at a session's start) each refreshed an expired
+  login with the same refresh token. A server that takes each refresh token
+  once refused the second, and the hub took that for a dead login: it
+  dropped the login, the new tokens of the first call with it, and the
+  upstream said "not logged in". The hub now refreshes one at a time per
+  upstream, a call that waited takes the token just refreshed, and only a
+  refusal of the token still stored logs out, written to the hub's log as
+  `upstream_logged_out` with the reason.
+
 ## [0.55.0] - 2026-11-30
 
 Real secrets of development no longer go into env files: a service's `env`
