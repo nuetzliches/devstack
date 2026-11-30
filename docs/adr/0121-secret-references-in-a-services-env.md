@@ -73,6 +73,26 @@ Decided by the agent alone (not asked):
 - `crates/devstack`: `devstack secret set|rm|list`.
 - `docs/stack-file.md` ("Secrets"), `docs/dashboard-api.md`, both skills.
 
+After the code and security reviews before 0.55.0, still within the
+approved points:
+
+- The node refusal reads the stack file the lane runs with (its worktree's
+  own), in `not_in_pool`, which every start, move and restart on a node
+  passes; before it read the main tree's.
+- The daemon takes `DEVSTACK_SECRET_*` out of its own environment when it
+  starts (`secrets::take_env_secrets`): no child inherits them, and
+  `${DEVSTACK_SECRET_…}` in the stack file is an error, since it would turn
+  a secret into a plain variable that `devstack env` shows.
+- An `exec:` helper runs as a tree of its own (`devstack_proc::Call`), its
+  output read only within the 10 s; its words in a failure are one line, cut
+  short; the origin it is told has no credentials.
+- Linux: whether there is a keychain is probed once per process with a
+  probe account of its own; the file fallback is in devstack's profile
+  directory and refused without one. `devstack secret set` reads without
+  echo (`rpassword`, Apache-2.0) and says where the value went; Windows
+  refuses a secret over 1280 characters.
+- `devstack env --export dotenv` writes a secret as a comment.
+
 ## Consequences
 
 - A secret is set once per machine and never lands in the repository, in a

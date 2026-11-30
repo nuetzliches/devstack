@@ -192,6 +192,30 @@ impl Check<'_> {
             Ok(segs) => segs,
             Err(e) => return self.err(path, e.to_string()),
         };
+        // The `env` provider's variables stay the daemon's (ADR-0121): read
+        // through `${…}` a secret would become a plain variable that
+        // `devstack env` and the API show.
+        fn env_names(segs: &[interpolate::Segment], out: &mut Vec<String>) {
+            for s in segs {
+                if let interpolate::Segment::Env { name, default } = s {
+                    out.push(name.clone());
+                    if let Some(d) = default {
+                        env_names(d, out);
+                    }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        env_names(&segs, &mut names);
+        if let Some(n) = names
+            .iter()
+            .find(|n| n.to_ascii_uppercase().starts_with("DEVSTACK_SECRET_"))
+        {
+            self.err(
+                path,
+                format!("`${{{n}}}` is a secret of the `env` provider: use `{{ secret = \"<path>\", provider = \"env\" }}`"),
+            );
+        }
         for p in interpolate::placeholders(&segs) {
             let unavailable = match (scope, p) {
                 (Scope::Build, Placeholder::Repo) => None,

@@ -108,21 +108,21 @@ fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
                 );
             }
             use std::io::{IsTerminal as _, Read as _};
-            let mut value = String::new();
-            if std::io::stdin().is_terminal() {
-                eprint!(
-                    "value of `{path}` (one line; it shows as you type, pipe it in to avoid that): "
-                );
-                std::io::stdin().read_line(&mut value)?;
+            // On a terminal without echo: scrollback, a recording or an
+            // agent reading the terminal never sees it.
+            let value = if std::io::stdin().is_terminal() {
+                rpassword::prompt_password(format!("value of `{path}` (not shown): "))?
             } else {
-                std::io::stdin().read_to_string(&mut value)?;
-            }
+                let mut v = String::new();
+                std::io::stdin().read_to_string(&mut v)?;
+                v
+            };
             let value = value.trim_end_matches(['\r', '\n']);
             if value.is_empty() {
                 anyhow::bail!("no value given for `{path}`");
             }
-            secrets::keychain_set(&path, value).map_err(anyhow::Error::msg)?;
-            println!("kept `{path}` in this machine's keychain");
+            let place = secrets::keychain_set(&path, value).map_err(anyhow::Error::msg)?;
+            println!("kept `{path}` in {place}");
             Ok(())
         }
         crate::SecretAction::Rm { path } => {

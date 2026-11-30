@@ -22,6 +22,7 @@ devstack-proc.workspace = true
 devstack-skills.workspace = true
 serde.workspace = true
 jiff.workspace = true
+rpassword.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 sha2.workspace = true

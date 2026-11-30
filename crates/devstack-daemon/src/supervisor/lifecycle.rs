@@ -1374,10 +1374,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// The environment `name` gets from this supervisor, as it would start
-    /// now: in a lane with the lane's ports, its own containers and
-    /// `{lane}` (`devstack env` in a worktree). `include_devstack`: also
-    /// devstack's own variables (build id, lane, slot).
     /// The secret references of a composed environment, each with its
     /// provider (the stack's `[stack] secrets`, else the keychain).
     fn wanted_secrets(&self, env: &devstack_env::Env) -> Vec<crate::secrets::Wanted> {
@@ -1406,8 +1402,8 @@ impl Supervisor {
         name: &str,
         wanted: &[crate::secrets::Wanted],
     ) -> Result<BTreeMap<String, String>, String> {
-        // What a helper is told the project is: the repository's origin,
-        // else the stack's name.
+        // What a helper is told the project is: the repository's origin
+        // without credentials, else the stack's name.
         let project = {
             let mut c = std::process::Command::new("git");
             c.arg("-C")
@@ -1418,7 +1414,9 @@ impl Supervisor {
                 .ok()
                 .flatten()
                 .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .map(|o| {
+                    crate::secrets::without_credentials(String::from_utf8_lossy(&o.stdout).trim())
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| self.stack().stack.name.clone())
         };
@@ -1450,6 +1448,10 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    /// The environment `name` gets from this supervisor, as it would start
+    /// now: in a lane with the lane's ports, its own containers and
+    /// `{lane}` (`devstack env` in a worktree). `include_devstack`: also
+    /// devstack's own variables (build id, lane, slot).
     pub fn env_of(&self, name: &str, include_devstack: bool) -> Result<devstack_env::Env, String> {
         let svc = self.effective(name, &self.service(name)?.clone());
         let (build, port) = {
@@ -1665,12 +1667,7 @@ impl Supervisor {
         if !svc.autostart || !self.runs_here(svc) {
             return None;
         }
-        let slots = self.slots.lock().unwrap();
-        svc.after
-            .iter()
-            .filter(|d| stack.services.get(*d).is_some_and(|d| self.runs_here(d)))
-            .find(|d| slots.get(*d).is_some_and(|s| !s.view.status.is_ready()))
-            .cloned()
+        self.first_unready_after(name)
     }
 
     /// Start what `svc` comes after and is not ready yet (services, jobs that

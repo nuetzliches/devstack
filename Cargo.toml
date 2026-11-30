@@ -30,6 +30,8 @@ include_dir = "0.7"
 indexmap = { version = "2", features = ["serde"] }
 # The hub's secrets of upstream MCP servers in the OS keychain (ADR-0069).
 keyring = "4"
+# `devstack secret set` reads a value without echoing it (ADR-0121).
+rpassword = "7.5"
 junction = { version = "2", default-features = false }
 jiff = "1.0"
 libc = "0.2"

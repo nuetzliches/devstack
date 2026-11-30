@@ -529,7 +529,10 @@ pub fn variables(
             }
         }
     }
-    for (k, v) in std::env::vars() {
+    // The `env` provider's secrets are no `${VAR}` (ADR-0121).
+    for (k, v) in
+        std::env::vars().filter(|(k, _)| !k.to_ascii_uppercase().starts_with("DEVSTACK_SECRET_"))
+    {
         insert(&mut vars, k, v);
     }
     vars

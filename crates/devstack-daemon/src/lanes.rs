@@ -579,6 +579,11 @@ pub fn lane_name(s: &str) -> String {
 /// the file does not load (the start says why).
 pub fn not_in_pool(file: &Path) -> Option<&'static str> {
     let stack = devstack_config::load(file).ok()?;
+    // Secret references keep the lane here (ADR-0121 point 6): checked on
+    // the file the lane runs with, which a branch may have changed.
+    if !devstack_config::secret::services_with_secrets(&stack).is_empty() {
+        return Some(devstack_config::model::SECRETS_STAY_HERE);
+    }
     (!stack.lanes.names_image()).then_some(devstack_config::model::NO_LANE_IMAGE)
 }
 
@@ -3631,7 +3636,7 @@ impl Lanes {
         if same_tree(&path, &self.main.repo) {
             return Err("that is the main working tree: it runs on this machine".into());
         }
-        self.secrets_stay_here()?;
+        self.secrets_stay_here(&path)?;
         self.sync();
         let entry = self
             .known
@@ -3965,13 +3970,18 @@ impl Lanes {
 
     /// A lane whose services use secret references runs on this machine
     /// only (ADR-0121 point 6): its values would have to travel to the node.
-    fn secrets_stay_here(&self) -> Result<(), String> {
-        let with = devstack_config::secret::services_with_secrets(&self.main.stack());
+    /// Checked on the stack file the lane in `repo` runs with, at once,
+    /// before anything is leased; `with_spec` checks again on every start.
+    fn secrets_stay_here(&self, repo: &Path) -> Result<(), String> {
+        let Ok(stack) = devstack_config::load(&self.stack_file_of(repo)) else {
+            return Ok(());
+        };
+        let with = devstack_config::secret::services_with_secrets(&stack);
         if with.is_empty() {
             return Ok(());
         }
         Err(format!(
-            "this stack's lanes run on this machine only: {} use{} secret references, whose values do not go to another machine",
+            "this lane runs on this machine only: {} use{} secret references, whose values do not go to another machine",
             with.iter()
                 .map(|s| format!("`{s}`"))
                 .collect::<Vec<_>>()
@@ -3994,9 +4004,6 @@ impl Lanes {
         need: crate::remote::Expected,
     ) -> Result<(), String> {
         let here = matches!(to, "local" | "here" | "this-machine");
-        if !here {
-            self.secrets_stay_here()?;
-        }
         let entry = self
             .known
             .lock()
@@ -4004,6 +4011,9 @@ impl Lanes {
             .get(name)
             .map(|k| k.entry.clone())
             .ok_or_else(|| format!("no lane `{name}` (see `devstack lane list`)"))?;
+        if !here {
+            self.secrets_stay_here(&entry.path)?;
+        }
         let local = self.map.lock().unwrap().get(name).cloned();
         let remote = self.remote(name);
         if local.is_none() && remote.is_none() {
@@ -4585,6 +4595,25 @@ dockerfile = \"x\"
         assert_eq!(not_in_pool(&file), None);
         std::fs::write(&file, "not toml [").unwrap();
         assert_eq!(not_in_pool(&file), None);
+        // Review of 0.55.0: a lane whose own file uses secret references
+        // stays on this machine, whatever the main tree's file says.
+        std::fs::write(
+            wt.join("devstack.toml"),
+            format!(
+                "{bare}[lanes]
+dockerfile = \"x\"
+[services.api]
+run = \"x\"
+[services.api.env]
+KEY = {{ secret = \"a/b\" }}
+"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            lane_not_in_pool(&main.join("devstack.toml"), "fix"),
+            Some(devstack_config::model::SECRETS_STAY_HERE)
+        );
     }
 
     /// The lanes of an empty repository, as the main tree's daemon loads them.
