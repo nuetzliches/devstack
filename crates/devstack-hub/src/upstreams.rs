@@ -361,6 +361,10 @@ pub struct Upstreams {
     flows: Mutex<HashMap<String, Flow>>,
     /// One configuration change at a time.
     write: Mutex<()>,
+    /// One token refresh at a time per upstream: a server that rotates its
+    /// refresh tokens takes each once, so a second refresh with the same
+    /// one is refused, and was taken for a dead login.
+    refreshing: Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>,
     /// The MCP session with each upstream.
     sessions: Mutex<HashMap<String, crate::mcpclient::Session>>,
     /// The tools each upstream listed last, kept across restarts: a
@@ -447,6 +451,7 @@ impl Upstreams {
             secrets,
             flows: Mutex::new(HashMap::new()),
             write: Mutex::new(()),
+            refreshing: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             procs: Mutex::new(HashMap::new()),
             logs: dir.join("upstreams"),
@@ -1241,54 +1246,96 @@ impl Upstreams {
                         access_token,
                         refresh_token,
                         expires_at,
-                        client_id,
-                        client_secret,
-                        token_endpoint,
-                        resource,
+                        ..
                     } => {
                         let due = expires_at.is_some_and(|at| at <= now_s() + 60);
                         let Some(refresh) = refresh_token.filter(|_| due || stale) else {
                             return Ok(Some(access_token));
                         };
-                        let mut form = vec![
-                            ("grant_type", "refresh_token"),
-                            ("refresh_token", refresh.as_str()),
-                            ("client_id", client_id.as_str()),
-                            ("resource", resource.as_str()),
-                        ];
-                        if let Some(c) = &client_secret {
-                            form.push(("client_secret", c));
-                        }
-                        let t = match token_request(http, &token_endpoint, &form) {
-                            Ok(t) => t,
-                            // The login is dead: dropped, so the dashboard
-                            // says logged out and the agent is sent there.
-                            Err(Refused { gone: true, .. }) => {
-                                self.secrets.delete(name)?;
-                                self.logged_in_anew(name);
-                                return Ok(None);
-                            }
-                            Err(r) => return Err(r.into()),
-                        };
-                        let access = t.access_token.clone();
-                        self.put_secret(
-                            name,
-                            &Secret::Oauth {
-                                access_token: t.access_token,
-                                // A server that rotates sends a new one.
-                                refresh_token: t.refresh_token.or(Some(refresh)),
-                                expires_at: t.expires_in.map(|s| now_s() + s),
-                                client_id,
-                                client_secret,
-                                token_endpoint,
-                                resource,
-                            },
-                        )?;
-                        Ok(Some(access))
+                        self.refresh(http, name, &refresh)
                     }
                 }
             }
         }
+    }
+
+    /// Refresh the login of `name`, whose refresh token was `seen`: one
+    /// refresh at a time per upstream. A call that waited for another finds
+    /// the login refreshed and takes its token, instead of sending a refresh
+    /// token a rotating server has taken already. Only a refusal of the token
+    /// still stored logs out (ADR-0069).
+    fn refresh(
+        &self,
+        http: &ureq::Agent,
+        name: &str,
+        seen: &str,
+    ) -> Result<Option<String>, String> {
+        let one = self
+            .refreshing
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+            .clone();
+        let _one = one.lock().unwrap();
+        let Some(text) = self.secrets.get(name)? else {
+            return Ok(None);
+        };
+        let Secret::Oauth {
+            access_token,
+            refresh_token,
+            client_id,
+            client_secret,
+            token_endpoint,
+            resource,
+            ..
+        } = serde_json::from_str::<Secret>(&text).map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let Some(refresh) = refresh_token.filter(|r| r == seen) else {
+            // Refreshed while this call waited, or logged in anew.
+            return Ok(Some(access_token));
+        };
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", client_id.as_str()),
+            ("resource", resource.as_str()),
+        ];
+        if let Some(c) = &client_secret {
+            form.push(("client_secret", c));
+        }
+        let t = match token_request(http, &token_endpoint, &form) {
+            Ok(t) => t,
+            // The login is dead: dropped, so the dashboard says logged out
+            // and the agent is sent there; said in the log, with why.
+            Err(Refused { gone: true, why }) => {
+                self.secrets.delete(name)?;
+                self.logged_in_anew(name);
+                devstack_daemon::diag::info(
+                    "upstream_logged_out",
+                    json!({ "upstream": name, "why": why }),
+                );
+                return Ok(None);
+            }
+            Err(r) => return Err(r.into()),
+        };
+        let access = t.access_token.clone();
+        self.put_secret(
+            name,
+            &Secret::Oauth {
+                access_token: t.access_token,
+                // A server that rotates sends a new one.
+                refresh_token: t.refresh_token.or(Some(refresh)),
+                expires_at: t.expires_in.map(|s| now_s() + s),
+                client_id,
+                client_secret,
+                token_endpoint,
+                resource,
+            },
+        )?;
+        Ok(Some(access))
     }
 }
 
@@ -2181,6 +2228,111 @@ mod tests {
         assert!(ups.views().unwrap()[0].logged_in);
         ups.logout(&name).unwrap();
         assert_eq!(ups.bearer(&http, &name, false).unwrap(), None);
+        let _ = ups.remove(&name);
+    }
+
+    /// A token endpoint that rotates strictly, as OAuth 2.1 asks: the
+    /// refresh token `rot-N` works once and gives `rot-N+1`; it answers a
+    /// moment late, so calls at the same time meet. How many refreshes it
+    /// granted.
+    fn rotating_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        std::thread::spawn(move || {
+            let mut current = 1;
+            for mut c in l.incoming().flatten() {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                let (status, json) = if body.contains(&format!("refresh_token=rot-{current}&")) {
+                    current += 1;
+                    g.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        200,
+                        serde_json::json!({ "access_token": format!("access-{current}"), "refresh_token": format!("rot-{current}"), "expires_in": 3600 }),
+                    )
+                } else {
+                    (400, serde_json::json!({ "error": "invalid_grant" }))
+                };
+                let text = json.to_string();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        (base, granted)
+    }
+
+    #[test]
+    fn calls_at_once_share_one_refresh_and_stay_logged_in() {
+        // A server that rotates its refresh tokens: two calls refreshing at
+        // once sent the same token, the second got `invalid_grant`, and the
+        // hub dropped the login, the new tokens of the first with it.
+        let (base, granted) = rotating_server();
+        let d = tempfile::tempdir().unwrap();
+        let ups = Upstreams::for_test(d.path().to_path_buf(), Vec::new);
+        let name = format!("rot{}", std::process::id());
+        ups.put(Upstream {
+            name: name.clone(),
+            url: format!("{base}/mcp"),
+            auth: Auth::Oauth {
+                client_id: None,
+                client_secret: None,
+                scopes: Vec::new(),
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        ups.put_secret(
+            &name,
+            &Secret::Oauth {
+                access_token: "access-1".into(),
+                refresh_token: Some("rot-1".into()),
+                expires_at: Some(0),
+                client_id: "hub-client".into(),
+                client_secret: None,
+                token_endpoint: format!("{base}/auth/token"),
+                resource: format!("{base}/mcp"),
+            },
+        )
+        .unwrap();
+        let http = http();
+        let got: Vec<_> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| ups.bearer(&http, &name, false)))
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        for g in &got {
+            assert_eq!(
+                g.as_ref().map(|t| t.as_deref()),
+                Ok(Some("access-2")),
+                "{got:?}"
+            );
+        }
+        assert!(ups.views().unwrap()[0].logged_in, "still logged in");
+        assert_eq!(
+            granted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one refresh"
+        );
         let _ = ups.remove(&name);
     }
 
