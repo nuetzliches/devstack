@@ -9,6 +9,16 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- **Profiles can extend each other** (#661). `[profiles.<name>] extends =
+  "<base>"` (or a list, applied left to right) takes a base's `skip`, `env`,
+  service overrides and the rest, and the profile names only what differs:
+  `env` and service tables merge key by key, single values are the last one
+  given, `skip` is the union. `unskip = [...]` brings back what a base
+  skips. A missing base or a circle is an error of `devstack check`. Needs
+  `requires = "0.56.0"`.
+
 ### Fixed
 
 - **The dashboard's top bar shows the wordmark as drawn.** `dev` is at 55 %

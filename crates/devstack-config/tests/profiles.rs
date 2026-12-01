@@ -426,3 +426,153 @@ forward = { "/api" = "{service.api.url}" }
         "{e}"
     );
 }
+
+/// A light base and domain profiles on top of it (#661).
+const CHAIN: &str = r#"
+[profiles.base]
+description = "light"
+workers     = false
+skip        = ["compose.search", "compose.app.scanner", "mailer"]
+env         = { SEARCH = "off", SCAN = "off" }
+need        = { memory = "4G", cpus = 2 }
+
+[profiles.base.services.api]
+env = { Integrations = "off", Level = "info" }
+
+[profiles.search]
+extends = "base"
+unskip  = ["compose.search"]
+env     = { SEARCH = "on" }
+need    = { memory = "8G" }
+
+[profiles.search.services.api]
+env = { Level = "debug" }
+"#;
+
+#[test]
+fn a_profile_extends_another() {
+    let s = load(&format!("{WITH_COMPOSE}{CHAIN}")).unwrap();
+    let p = &s.profiles["search"];
+    assert_eq!(p.description.as_deref(), Some("light"), "inherited");
+    assert_eq!(p.workers, Some(false));
+    assert_eq!(p.skip, ["compose.app.scanner", "mailer"], "less `unskip`");
+    assert_eq!(p.env["SEARCH"], "on", "its own value wins");
+    assert_eq!(p.env["SCAN"], "off", "the rest is inherited");
+    let api = &p.services["api"].env;
+    assert_eq!(api["Level"], "debug");
+    assert_eq!(api["Integrations"], "off");
+    assert_eq!(p.need.memory, Some(8 * 1024 * 1024 * 1024));
+    assert_eq!(p.need.cpus, Some(2.0));
+    // As the stack it makes.
+    let run = s.with_profile("search").unwrap();
+    assert!(!run.skips("search", "engine"), "taken back");
+    assert!(run.skips("app", "scanner"));
+    assert!(!run.services["mailer"].autostart);
+    assert_eq!(run.services["api"].env["Level"], "debug");
+    assert_eq!(run.services["web"].env["SEARCH"], "on");
+    // The base itself stays as written.
+    assert_eq!(
+        s.profiles["base"].skip,
+        ["compose.search", "compose.app.scanner", "mailer"]
+    );
+}
+
+#[test]
+fn several_bases_apply_left_to_right_and_the_profile_last() {
+    let s = load(
+        r#"
+[profiles.a]
+env       = { X = "a", Y = "a" }
+autostart = ["api"]
+skip      = ["mailer"]
+
+[profiles.b]
+env     = { X = "b" }
+command = "e2e"
+
+[profiles.c]
+extends = ["a", "b"]
+env     = { Y = "c" }
+
+[profiles.d]
+extends = "c"
+"#,
+    )
+    .unwrap();
+    let c = &s.profiles["c"];
+    assert_eq!(c.env["X"], "b", "the later base wins");
+    assert_eq!(c.env["Y"], "c", "the profile's own wins");
+    assert_eq!(c.autostart.as_deref(), Some(&["api".to_string()][..]));
+    assert_eq!(c.skip, ["mailer"]);
+    assert_eq!(c.command.as_deref(), Some("e2e"));
+    // A chain: `d` gets what `c` makes.
+    assert_eq!(s.profiles["d"].env, c.env);
+    assert_eq!(s.profiles["d"].extends, ["c"]);
+}
+
+#[test]
+fn a_broken_chain_is_an_error() {
+    let e = load("[profiles.a]\nextends = \"nope\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("profiles.a.extends: no profile `nope`"), "{e}");
+    let e = load("[profiles.a]\nextends = \"b\"\n[profiles.b]\nextends = [\"a\"]\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("profiles.b.extends: profiles extend each other in a circle: `a` -> `b` -> `a`"),
+        "{e}"
+    );
+    let e = load("[profiles.a]\nextends = \"a\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("in a circle: `a` -> `a`"), "{e}");
+}
+
+#[test]
+fn unskip_takes_back_only_what_is_inherited() {
+    let e = load(&format!(
+        "{WITH_COMPOSE}{CHAIN}\n[profiles.x]\nextends = \"base\"\nunskip = [\"worker\"]\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("profiles.x.unskip[0]: `worker` is not in the `skip` of `base`"),
+        "{e}"
+    );
+    let e = load(&format!(
+        "{WITH_COMPOSE}{CHAIN}\n[profiles.x]\nextends = \"base\"\nskip = [\"mailer\"]\nunskip = [\"mailer\"]\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("profiles.x.unskip[0]") && e.contains("`skip` too"),
+        "{e}"
+    );
+    let e = load("[profiles.x]\nunskip = [\"mailer\"]\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("profiles.x.unskip[0]") && e.contains("extends none"),
+        "{e}"
+    );
+}
+
+#[test]
+fn extends_wants_requires_at_its_first_devstack() {
+    use devstack_config::{EXTENDS_SINCE, validate::warnings};
+    let mut s = load(&format!("{WITH_COMPOSE}{CHAIN}")).unwrap();
+    let paths = |s: &devstack_config::Stack| -> Vec<String> {
+        warnings(s)
+            .into_iter()
+            .filter(|i| i.message.contains(EXTENDS_SINCE))
+            .map(|i| i.path)
+            .collect()
+    };
+    assert_eq!(
+        paths(&s),
+        ["profiles.search.extends", "profiles.search.unskip"]
+    );
+    s.stack.requires = Some(EXTENDS_SINCE.into());
+    assert!(paths(&s).is_empty());
+}
