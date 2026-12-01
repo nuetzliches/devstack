@@ -558,6 +558,52 @@ fn unskip_takes_back_only_what_is_inherited() {
     );
 }
 
+/// A profile that gives a service another kind does not take what only the
+/// base's kind takes: it reads as if written out by hand (#661).
+#[test]
+fn another_kind_does_not_inherit_the_bases_run() {
+    let s = load(
+        r#"
+[profiles.dev.services.web]
+run = "npx ng serve --port {port} --hmr"
+
+[profiles.ship]
+extends = "dev"
+
+[profiles.ship.services.web]
+kind   = "static"
+build  = "npx ng build"
+output = "dist"
+"#,
+    )
+    .unwrap();
+    let web = &s.profiles["ship"].services["web"];
+    assert_eq!(web.kind, Some(Kind::Static));
+    assert!(web.run.is_none(), "the dev server's run stays with `dev`");
+    let run = s.with_profile("ship").unwrap();
+    assert!(run.services["web"].run.is_empty());
+    // The same kind keeps what the base gives.
+    let s = load(
+        "[profiles.dev.services.web]\nrun = \"a\"\n[profiles.x]\nextends = \"dev\"\n[profiles.x.services.web]\nkind = \"devserver\"\n",
+    )
+    .unwrap();
+    assert_eq!(s.profiles["x"].services["web"].run.as_deref(), Some("a"));
+}
+
+/// `unskip` brings back one container of a group the base skips as a whole:
+/// the others of the group stay skipped (#661).
+#[test]
+fn unskip_takes_one_container_out_of_a_skipped_group() {
+    let s = load(&format!(
+        "{WITH_COMPOSE}\n[profiles.lite]\nskip = [\"compose.app\"]\n[profiles.scan]\nextends = \"lite\"\nunskip = [\"compose.app.scanner\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(s.profiles["scan"].skip, ["compose.app.db"]);
+    let run = s.with_profile("scan").unwrap();
+    assert!(run.skips("app", "db"));
+    assert!(!run.skips("app", "scanner"));
+}
+
 #[test]
 fn extends_wants_requires_at_its_first_devstack() {
     use devstack_config::{EXTENDS_SINCE, validate::warnings};

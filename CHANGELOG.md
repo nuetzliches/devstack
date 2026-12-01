@@ -16,8 +16,10 @@ and listed with their assets on the
   service overrides and the rest, and the profile names only what differs:
   `env` and service tables merge key by key, single values are the last one
   given, `skip` is the union. `unskip = [...]` brings back what a base
-  skips. A missing base or a circle is an error of `devstack check`. Needs
-  `requires = "0.56.0"`.
+  skips, also one container of a group the base skips as a whole. A
+  profile that changes a service's `kind` takes nothing of the base's old
+  kind (`run`, `build`, ...). A missing base or a circle is an error of
+  `devstack check`. Needs `requires = "0.56.0"`.
 
 ### Changed
 
@@ -31,8 +33,12 @@ and listed with their assets on the
   build leaves the running container. For an existing stack file: a
   `restart_on` on such a service now builds before it restarts; nothing to
   change. Name the files the image is built from in `restart_on`, devstack
-  does not watch a build context. In a lane on a node the node restarts the
-  container from its image as before and refuses `rebuild`.
+  does not watch a build context. A container that is not there (a profile
+  skips it, `down` removed it) is not brought up by a change. In a lane a
+  service with both `image:` and `build:` builds an image of the lane's own
+  (`<project>-<lane>-<service>`), so its build never tags the main tree's.
+  In a lane on a node the node restarts the container from its image as
+  before and refuses `rebuild`.
 
 ### Fixed
 

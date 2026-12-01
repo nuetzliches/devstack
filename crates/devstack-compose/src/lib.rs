@@ -753,6 +753,8 @@ impl Docker {
     /// touching what it depends on; answers once it runs (and is healthy,
     /// where it has a health check), as [`Docker::up`] does.
     pub fn recreate(&self, g: &Group, service: &str) -> Result<()> {
+        // As `up`: an external network pruned meanwhile is there again.
+        self.ensure_networks(g)?;
         let mut a = g.base_args();
         a.extend([
             "up".into(),
@@ -935,7 +937,20 @@ pub fn lane_overlay(
     own: &[String],
     announced: &[AnnouncedPort],
 ) -> std::result::Result<String, String> {
-    Ok(overlay(model, project, lane, Some(offset), keep, own, announced)?.render(lane))
+    let mut o = overlay(model, project, lane, Some(offset), keep, own, announced)?;
+    // Built under a fixed name (`image:` beside `build:`), the lane's build
+    // would tag the main tree's image; without `image:` Compose names it
+    // after the lane's project already (#662). A node names its own builds
+    // (`node_overlay`).
+    for (name, svc) in model.services.iter().filter(|(n, _)| !keep.contains(n)) {
+        if svc.build.is_some() && svc.image.is_some() {
+            o.services.entry(name.clone()).or_default().push(format!(
+                "    image: {}",
+                quote(&format!("{project}-{name}"))
+            ));
+        }
+    }
+    Ok(o.render(lane))
 }
 
 /// Whether `port` of `service` is one of `announced` (ADR-0057).
@@ -2010,6 +2025,22 @@ mod tests {
         assert!(!y.contains("kept"), "external volumes stay: {y}");
         let over = lane_overlay(&model, "shop-fix", "fix", 65000, &[], &[], &[]);
         assert!(over.is_err());
+        // A service built under a fixed image name builds a lane's own image:
+        // a lane's restart must not tag the main tree's (#662).
+        let model = parse_config(
+            r#"{"services": {
+                 "mock": {"image": "shop/mock:dev", "build": {"context": "."}},
+                 "plain": {"build": {"context": "."}},
+                 "db": {"image": "postgres:17"}
+               }}"#,
+        )
+        .unwrap();
+        let y = lane_overlay(&model, "shop-fix", "fix", 100, &[], &[], &[]).unwrap();
+        assert!(y.contains("\"mock\":\n    image: \"shop-fix-mock\""), "{y}");
+        assert!(
+            !y.contains("\"plain\"") && !y.contains("\"db\""),
+            "Compose names a built image after the project already; a pulled one is shared: {y}"
+        );
     }
 
     fn announced(entries: &[&str]) -> Vec<AnnouncedPort> {

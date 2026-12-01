@@ -112,8 +112,12 @@ a failed build leaves the running container as it is. `devstack restart
 --rebuild` (the dashboard's Rebuild) builds without the cache. Name the
 files its image is built from in `restart_on`, so a change to them reaches
 the running container: devstack does not watch a build context of its own
-accord. In a lane on a node the node restarts containers from the image they
-have; it does not build them again yet.
+accord. Only a container that is there is built and replaced: one the
+profile skips or `down` removed stays away. In a lane, a service with both
+`image:` and `build:` is built as `<project>-<lane>-<service>`, so the lane's
+build does not tag the image the main tree runs. In a lane on a node the
+node restarts containers from the image they have; it does not build them
+again yet.
 
 `main_ports` names the services whose published TCP ports devstack holds in
 the main tree ([ADR-0048](adr/0048-a-containers-main-port-can-move-with-the-main-slot.md)):
@@ -1249,7 +1253,11 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
   each part of `need`, each key of a service in `services`) is the last one
   given; `env`, a service's `env` and its `forward` merge key by key, the
   later value winning; `skip` is the union of all, less `unskip`. An
-  `unskip` entry must be in an inherited `skip`, not in the profile's own.
+  `unskip` entry must be in an inherited `skip`, not in the profile's own;
+  `compose.<group>.<service>` also takes one container out of an inherited
+  `compose.<group>`, the group's others stay skipped. A profile that gives a
+  service another `kind` takes none of the base's `run`, `stop`, `build`,
+  `output`, `spa`, `forward` and `health` for it, only `cwd` and `env`.
   A base is a profile like any other and can be chosen itself; a name that
   is no profile and profiles that extend each other in a circle are errors.
   `devstack check` checks each profile as the stack its whole chain makes.
