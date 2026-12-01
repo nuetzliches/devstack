@@ -226,12 +226,15 @@ function lanesOf(s: StackEntry): LaneView[] {
 const mainActive = ref<Record<string, boolean>>({});
 /** Whether a service of the main working tree fails, as last seen while it was shown. */
 const mainFails = ref<Record<string, boolean>>({});
+// The store's own answer, as the header and the stack page show it: a
+// service the main tree keeps for its lanes (a singleton, ADR-0080) does not
+// make it run. The sidebar counted it, and showed a stopped `main` green.
 watch(
-  () => [stack.id, stack.lane, stack.live, stack.services] as const,
-  ([id, lane, live, services]) => {
-    if (id && lane === null && live && services.length) {
-      mainActive.value[id] = services.some((x) => statusBucket(x) !== 'idle');
-      mainFails.value[id] = services.some((x) => statusBucket(x) === 'failed');
+  () => [stack.id, stack.running, stack.mainView, stack.mainActive] as const,
+  ([id, running, view, active]) => {
+    if (id && running && view) {
+      mainActive.value[id] = active;
+      mainFails.value[id] = view.services.some((x) => statusBucket(x) === 'failed');
     }
   },
   { immediate: true },
@@ -621,7 +624,7 @@ function toggleFavourite(s: StackEntry) {
             >
               <span class="dot" :class="mainDot(s)" aria-hidden="true" />
               <span class="label truncate">main</span>
-              <span v-if="s.running && !servedBy(s)" class="pill sm ok" title="The main working tree serves the main ports" data-testid="sidebar-main-ports">main ports</span>
+              <span v-if="s.running && mainActive[s.id] !== false && !servedBy(s)" class="pill sm ok" title="The main working tree serves the main ports" data-testid="sidebar-main-ports">main ports</span>
             </button>
           </li>
           <li v-for="l in lanesShown(s)" :key="l.name">

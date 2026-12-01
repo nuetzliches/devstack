@@ -101,6 +101,31 @@ describe('the sidebar', () => {
     unmount();
   });
 
+  it('shows main stopped while only what it keeps for a running lane runs', async () => {
+    await router.push('/s/ab12/l/main');
+    const { el, unmount } = await mounted();
+    fake.stream('/hub/events').handlers.onState?.('open');
+    const { useStack } = await import('@/stores/stack');
+    useStack().select('ab12');
+    await settle();
+    const svc = (name: string, state: string, more: object = {}) => ({ name, status: { state }, ...more });
+    const view = (services: unknown[]) => ({ name: 'shop', repo: '/src/shop', version: '0.9.8', services, infra: [], groups: [], commands: [] });
+    const events = fake.stream('/hub/stacks/ab12/api/v1/events');
+    events.handlers.onMessage({ type: 'snapshot', stack: view([svc('api', 'stopped'), svc('tray', 'running', { singleton: true })]) } as never);
+    events.handlers.onMessage({ type: 'lanes', lanes: [feat] });
+    await settle();
+    const main = q(el, '[data-testid="sidebar-lane-main"]');
+    expect(main.querySelector('.dot')!.classList.contains('off')).toBe(true);
+    expect(main.querySelector('[data-testid="sidebar-main-ports"]')).toBeNull();
+
+    // Its own service runs: it is on, and holds the main ports.
+    events.handlers.onMessage({ type: 'snapshot', stack: view([svc('api', 'running'), svc('tray', 'running', { singleton: true })]) } as never);
+    await settle();
+    expect(main.querySelector('.dot')!.classList.contains('on')).toBe(true);
+    expect(main.querySelector('[data-testid="sidebar-main-ports"]')).not.toBeNull();
+    unmount();
+  });
+
   it('opens the stack page from the stack, a lane view from a tree, on the tab shown', async () => {
     await router.push('/s/ab12/l/feat/events');
     const { el, unmount } = await mounted();
