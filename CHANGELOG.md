@@ -9,6 +9,18 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-01
+
+Profiles build on each other: `extends` takes a base's `skip`, `env` and
+service overrides, `unskip` brings back what a base leaves out. A profile
+can cap single containers (`limits`, cores and memory) for comparisons
+under equal conditions, on this machine and on pool nodes, and `devstack
+top` and the dashboard show the cap beside the usage. A Compose service
+built from a Dockerfile is built again before it restarts, so a source
+change reaches its container; Rebuild builds it without the cache. Fixed:
+the dashboard's wordmark, and a stopped `main` that showed green in the
+sidebar while its lanes ran.
+
 ### Added
 
 - **Profiles can extend each other** (#661). `[profiles.<name>] extends =
@@ -4279,7 +4291,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.55.1...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.56.0...HEAD
+[0.56.0]: https://github.com/nuetzliches/devstack/compare/v0.55.1...v0.56.0
 [0.55.1]: https://github.com/nuetzliches/devstack/compare/v0.55.0...v0.55.1
 [0.55.0]: https://github.com/nuetzliches/devstack/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/nuetzliches/devstack/compare/v0.53.0...v0.54.0
