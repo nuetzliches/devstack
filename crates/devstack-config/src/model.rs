@@ -94,6 +94,16 @@ impl Agents {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    /// The profiles this one builds on (#661), one name or a list, applied
+    /// left to right, this profile's own keys last. Resolved when the file
+    /// loads: the other keys then hold what the chain makes.
+    #[serde(default, deserialize_with = "one_or_many")]
+    #[schemars(with = "OneOrMany")]
+    pub extends: Vec<String>,
+    /// What it takes back of the `skip` it inherits: entries of a base's
+    /// `skip` that start with this profile after all (#661).
+    #[serde(default)]
+    pub unskip: Vec<String>,
     /// What it is for, shown where profiles are offered.
     #[serde(default)]
     pub description: Option<String>,
@@ -1272,6 +1282,21 @@ fn opt_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Er
         None => None,
         Some(Size::Bytes(b)) => Some(b),
         Some(Size::Text(t)) => Some(parse_size(&t).map_err(serde::de::Error::custom)?),
+    })
+}
+
+/// One name or a list of them (`extends = "base"`, `extends = ["a", "b"]`).
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
     })
 }
 

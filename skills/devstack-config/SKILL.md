@@ -121,6 +121,11 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   stopped at the start and still starts on demand (`devstack start
   compose.app.scanner`); a service that starts and uses a skipped
   container's address (`{compose.…}`, `rewrite_hosts`) must be skipped too.
+  Profiles that differ from a base by a few entries extend it instead of
+  repeating it: `extends = "lite"` (or a list, applied left to right),
+  `unskip = ["compose.search"]` to bring back one container the base skips,
+  and only the keys that differ; `env` and service tables merge key by key
+  (`requires = "0.56.0"`).
 - **Hot reload is opt-in per session.** `[services.<name>.hot_reload]` with
   the watcher's `run` (`dotnet watch run --non-interactive`) only makes
   `devstack hot-reload <name> on` possible; the service still builds by

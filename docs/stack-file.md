@@ -1219,6 +1219,30 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
   waits for it (`after`) starts without waiting. On a node a skipped
   container is not created, so it cannot be started there later in that
   run. A file with `skip` should say `requires = "0.21.0"` in `[stack]`.
+- **`extends`** (#661) builds a profile on others, so domain profiles do
+  not repeat a base's `skip` list and `env`:
+
+  ```toml
+  [profiles.lite]
+  skip = ["compose.search", "compose.app.scanner", "mailer"]
+  env  = { SEARCH_ENABLED = "false" }
+
+  [profiles.search]
+  extends = "lite"                 # or a list: ["lite", "debug"]
+  unskip  = ["compose.search"]     # takes back what `lite` skips
+  env     = { SEARCH_ENABLED = "true" }
+  ```
+
+  The bases are applied left to right, the profile's own keys last. A
+  single value (`description`, `workers`, `data`, `command`, `autostart`,
+  each part of `need`, each key of a service in `services`) is the last one
+  given; `env`, a service's `env` and its `forward` merge key by key, the
+  later value winning; `skip` is the union of all, less `unskip`. An
+  `unskip` entry must be in an inherited `skip`, not in the profile's own.
+  A base is a profile like any other and can be chosen itself; a name that
+  is no profile and profiles that extend each other in a circle are errors.
+  `devstack check` checks each profile as the stack its whole chain makes.
+  A file with `extends` or `unskip` should say `requires = "0.56.0"`.
 - **Another `kind` drops what only the old one takes:** a dev server made
   `static` loses its `run` and `stop` (unless the profile gives them), `rebuild` and
   `restart_on`; a `devserver` or `tool` loses `build` and `output`; `spa`

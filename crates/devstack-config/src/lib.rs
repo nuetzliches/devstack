@@ -2,6 +2,7 @@
 //! interpolation. See ADR-0017 and plan §4.
 
 pub mod compat;
+mod extends;
 pub mod forward;
 pub mod interpolate;
 pub mod model;
@@ -90,6 +91,10 @@ pub const FORWARD_SINCE: &str = "0.49.0";
 /// at least this.
 pub const SECRETS_SINCE: &str = "0.55.0";
 
+/// The first devstack that knows `[profiles.<name>] extends` and `unskip`
+/// (#661): a file that sets one wants `requires` at least this.
+pub const EXTENDS_SINCE: &str = "0.56.0";
+
 /// `"1.2.3"`, `"v1.2"`, `"1"` as numbers; `None` when malformed. A
 /// pre-release or build suffix (`1.2.3-rc1`, `1.2.3+abc`) is ignored here;
 /// [`version_order`] takes it into account.
@@ -164,11 +169,13 @@ fn check_version(text: &str, path: &Path) -> Result<(), LoadError> {
 pub fn from_str(text: &str, path: &Path) -> Result<Stack, LoadError> {
     check_requires(text, path)?;
     check_version(text, path)?;
-    let stack: Stack = toml::from_str(text).map_err(|e| LoadError::Parse {
+    let mut stack: Stack = toml::from_str(text).map_err(|e| LoadError::Parse {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
-    let issues = validate::validate(&stack);
+    // Profiles that extend others are flattened first (#661).
+    let mut issues = extends::resolve(&mut stack);
+    issues.extend(validate::validate(&stack));
     if issues.is_empty() {
         Ok(stack)
     } else {
