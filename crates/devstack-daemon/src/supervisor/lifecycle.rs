@@ -1548,7 +1548,7 @@ impl Supervisor {
                         .into_iter()
                         .filter_map(|(s, r)| r.err().map(|e| format!("{s}: {e}"))),
                 );
-                self.group_containers(&containers, "restart", node_acted, &mut failed);
+                self.group_containers(&containers, action, node_acted, &mut failed);
             }
             _ => return Err(format!("unknown group action `{action}`")),
         }
@@ -1611,7 +1611,7 @@ impl Supervisor {
         }
     }
 
-    /// `action` (`start`, `stop`, `restart`) on a group's container members,
+    /// `action` (`start`, `stop`, `restart`, `rebuild`) on a group's container members,
     /// what failed added to `failed`. A lane's `shared` ones are left out:
     /// the main tree runs them (ADR-0030). In a lane on a node its agent did
     /// it before the request came (`node_acted`); this daemon never runs
@@ -1649,7 +1649,8 @@ impl Supervisor {
                         self.docker.up(&one, std::time::Duration::from_secs(300))
                     }
                     "stop" => self.docker.stop(&g, svc),
-                    _ => self.docker.restart(&g, svc),
+                    // Built first where it has a `build` section (#662).
+                    _ => self.restart_one(&g, svc, action == "rebuild").map(|_| ()),
                 };
                 if let Err(e) = r {
                     failed.push(format!("{svc}: {e}"));

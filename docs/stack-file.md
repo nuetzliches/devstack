@@ -97,12 +97,23 @@ env_files = ["deploy/dev/.env.defaults", "deploy/dev/.env"]        # later files
 services  = ["db", "cache"]                              # everything else in the files stays down
 networks  = ["shop-shared"]                              # external networks created before `up`
 after     = ["search"]                                   # other groups that must be healthy first
-restart_on = { db = ["deploy/dev/db/init/**"] }          # a change restarts that container
+restart_on = { db = ["deploy/dev/db/init/**"] }          # a change restarts that container (built first if it has `build`)
 urls      = { scheduler = "http://localhost:5100/ui", db = "" }   # dashboard links (below)
 shared    = ["mailbox"]                                  # deprecated: lanes use the main tree's (see [lanes])
 main_ports = ["web"]                                     # their fixed ports move with `promote --lane` (below)
 announced_ports = ["media:7881", "media:7882/udp"]       # ports the server tells its clients (below)
 ```
+
+A service the Compose files build (`build:`) is built again before each
+restart (#662): `restart_on`, `devstack restart compose.<group>.<service>`
+and the dashboard's restart run `docker compose build <service>` with
+Docker's build cache, then replace the container with one from the new image;
+a failed build leaves the running container as it is. `devstack restart
+--rebuild` (the dashboard's Rebuild) builds without the cache. Name the
+files its image is built from in `restart_on`, so a change to them reaches
+the running container: devstack does not watch a build context of its own
+accord. In a lane on a node the node restarts containers from the image they
+have; it does not build them again yet.
 
 `main_ports` names the services whose published TCP ports devstack holds in
 the main tree ([ADR-0048](adr/0048-a-containers-main-port-can-move-with-the-main-slot.md)):

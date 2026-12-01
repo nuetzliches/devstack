@@ -1,5 +1,6 @@
 import type { Candidate, CandidateState, Rebuild, ContainerView, KnownCandidateState, KnownServiceKind, ServiceView, Status } from '@/api/types';
 import type { IconName } from '@/components/icons/icons';
+import type { MenuItem } from '@/lib/laneActions';
 
 export type Tone = 'ok' | 'warn' | 'danger' | 'info' | 'accent' | 'neutral';
 
@@ -151,6 +152,11 @@ export function containerRefuses(c: ContainerView | null): string | null {
   // Older daemons omit `managed`: every container they show is the group's.
   if (!c || c.managed !== false) return null;
   return `${c.name} belongs to the Compose project, but the group does not start it (not in its \`services\` in the stack file): devstack can stop it, not start or restart it.`;
+}
+
+/** The restart menu of a container built from a `build` section: its Rebuild, without the build cache. */
+export function containerRestartItems(service: string): MenuItem[] {
+  return [{ key: 'rebuild', label: 'Rebuild', icon: 'wrench', hint: 'built again', title: `Build the image of ${service} again without the build cache, and restart it` }];
 }
 
 export function containerBucket(c: ContainerView): 'healthy' | 'starting' | 'failed' | 'idle' {

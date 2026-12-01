@@ -255,6 +255,11 @@ pub struct ContainerView {
     /// orphan of an earlier stack file): shown, and it can be stopped, but
     /// devstack neither starts nor restarts it.
     pub managed: bool,
+    /// Built from a `build` section of its Compose file: a restart builds
+    /// its image first, a rebuild without Docker's build cache (#662).
+    /// Never on a lane on a node, whose agent builds nothing again.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub built: bool,
 }
 
 /// Of the containers devstack starts in `infra`, those that run, and all.

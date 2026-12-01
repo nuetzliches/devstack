@@ -210,7 +210,7 @@ export const v1 = {
   /** POST opens a service's public link, DELETE closes it. */
   publicLink: (service: string) => `/v1/services/${enc(service)}/public-link`,
   groupAction: (group: string, action: GroupAction) => `/v1/groups/${enc(group)}/${action}`,
-  infraAction: (group: string, service: string, action: 'start' | 'stop' | 'restart') => `/v1/infra/${enc(group)}/${enc(service)}/${action}`,
+  infraAction: (group: string, service: string, action: 'start' | 'stop' | 'restart' | 'rebuild') => `/v1/infra/${enc(group)}/${enc(service)}/${action}`,
   infraLogs: (group: string, service: string, tail = 1000) => `/v1/infra/${enc(group)}/${enc(service)}/logs?tail=${tail}`,
   infraLogStream: (group: string, service: string, tail = 500) => `/v1/infra/${enc(group)}/${enc(service)}/logs/stream?tail=${tail}`,
   command: (name: string) => `/v1/commands/${enc(name)}`,

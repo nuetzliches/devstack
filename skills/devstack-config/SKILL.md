@@ -41,6 +41,11 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   In `restart_on` a folder (`src/api`) covers the files in it; in `watch`
   write `src/Api/**`, a bare folder matches no file there. A pattern that names only file types (`src/**/*.cs`) misses a folder that is
   moved into place; `src/Api/**` sees it.
+- **A Compose service built from a Dockerfile** (`build:` in the Compose
+  file) gets the files its image is built from in the group's `restart_on`
+  (`restart_on = { mock = ["tools/mock/**"] }`): a change builds the image
+  again (Docker's cache) and replaces the container. Without it the container
+  keeps running its first image; devstack does not watch a build context.
 - **Health should mean ready.** devstack switches traffic to a candidate when
   `health` answers 2xx. Point it at a readiness endpoint that checks what the
   service needs (its database), not at a bare liveness probe; the timeout covers

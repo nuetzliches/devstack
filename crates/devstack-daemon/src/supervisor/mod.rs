@@ -124,6 +124,9 @@ struct InfraCache {
     /// Each group's Compose project as this tree runs it
     /// (`{compose.<group>.project}`).
     projects: BTreeMap<String, String>,
+    /// The containers built from a `build` section, `(group, service)`:
+    /// a restart builds them first (#662).
+    built: BTreeSet<(String, String)>,
 }
 
 pub struct Supervisor {

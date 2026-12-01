@@ -72,3 +72,67 @@ fn up_ps_published_ports_and_parked_services() {
     let addr = ps[0].published(5432).expect("db publishes 5432");
     assert!(addr.starts_with("127.0.0.1:"), "{addr}");
 }
+
+/// A container built from a `build` section runs what its sources say after
+/// `build` and `recreate`, not its first image (#662); a plain `restart`
+/// keeps the first image.
+#[test]
+#[ignore = "needs Docker with Linux containers: DEVSTACK_DOCKER_TESTS=1, --include-ignored"]
+fn a_built_container_runs_its_changed_sources_after_build_and_recreate() {
+    if std::env::var("DEVSTACK_DOCKER_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipped: set DEVSTACK_DOCKER_TESTS=1");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mock.Dockerfile"),
+        "FROM busybox:1.37\nCOPY msg /msg\nCMD [\"sh\", \"-c\", \"cat /msg; trap 'exit 0' TERM; while true; do sleep 1; done\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("compose.yml"),
+        "services:\n  mock:\n    build: { context: ., dockerfile: mock.Dockerfile }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("msg"), "first-answer\n").unwrap();
+    let project = format!("devstack-build-{}", std::process::id());
+    let g = Group {
+        name: "app".into(),
+        project: project.clone(),
+        files: vec![dir.path().join("compose.yml")],
+        env_files: Vec::new(),
+        networks: Vec::new(),
+        services: vec!["mock".into()],
+        dir: dir.path().into(),
+        env: Default::default(),
+    };
+    let docker = Docker::default();
+    assert!(docker.config(&g).unwrap().services["mock"].build.is_some());
+    let says = |docker: &Docker| -> String {
+        // The output of the container that runs now: its first line.
+        std::thread::sleep(Duration::from_secs(2));
+        docker.logs(&g, "mock", 1, None).unwrap_or_default()
+    };
+    let result = (|| {
+        docker.up(&g, Duration::from_secs(60))?;
+        let first = says(&docker);
+        std::fs::write(dir.path().join("msg"), "second-answer\n").unwrap();
+        docker.restart(&g, "mock")?;
+        let restarted = says(&docker);
+        docker.build(&g, "mock", false)?;
+        docker.recreate(&g, "mock")?;
+        let rebuilt = says(&docker);
+        Ok::<_, devstack_compose::ComposeError>((first, restarted, rebuilt))
+    })();
+    let _ = docker.remove(&g);
+    let _ = std::process::Command::new("docker")
+        .args(["image", "rm", &format!("{project}-mock")])
+        .output();
+    let (first, restarted, rebuilt) = result.unwrap();
+    assert!(first.contains("first-answer"), "{first}");
+    assert!(
+        restarted.contains("first-answer"),
+        "a restart keeps the image: {restarted}"
+    );
+    assert!(rebuilt.contains("second-answer"), "{rebuilt}");
+}

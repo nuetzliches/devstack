@@ -16,6 +16,10 @@ const NODE_TOO_OLD: &str = "the node runs this lane's containers, and its devsta
 /// one that could not read the lane's stack file.
 pub(crate) const NODE_DID_NOT_ACT: &str = "the node runs this lane's containers and did not start, stop or restart them: its devstack is too old (update devstack on the node), or it could not read the lane's stack file";
 
+/// A lane on a node: its agent restarts containers, it does not build their
+/// images again yet (#662).
+const NODE_NO_REBUILD: &str = "the node runs this lane's containers and does not build their images again yet (restart restarts the container from its image as it is)";
+
 /// How long a held port keeps a new connection waiting while its container
 /// is created or restarts (ADR-0048).
 const HELD_WAIT: Duration = Duration::from_secs(60);
@@ -660,6 +664,8 @@ impl Supervisor {
             not_forwarded: Vec::new(),
             held,
             bound,
+            // From the group's `config`, set by the caller.
+            built: false,
         }
     }
 
@@ -685,6 +691,7 @@ impl Supervisor {
                 let mut next = Vec::new();
                 for c in containers {
                     let mut c = self.container_view(&g, c, &mut cache.published);
+                    c.built = cache.built.contains(&(g.clone(), c.service.clone()));
                     let state = |s: &str, h: &str| {
                         if h.is_empty() {
                             s.to_string()
@@ -775,6 +782,9 @@ impl Supervisor {
                                 }
                             }
                         }
+                        if m.build.is_some() {
+                            cache.built.insert((g.clone(), svc.clone()));
+                        }
                         cache.envs.insert((g.clone(), svc), m.environment);
                     }
                 }
@@ -783,7 +793,8 @@ impl Supervisor {
             match self.docker.ps(&group) {
                 Ok(containers) => {
                     for c in containers {
-                        let c = self.container_view(&g, c, &mut cache.published);
+                        let mut c = self.container_view(&g, c, &mut cache.published);
+                        c.built = cache.built.contains(&(g.clone(), c.service.clone()));
                         view.containers.push(c);
                     }
                 }
@@ -934,9 +945,10 @@ impl Supervisor {
         Ok(())
     }
 
-    /// `start`, `stop` or `restart` of one container from the dashboard or
-    /// the CLI. A lane acts on its own containers only (ADR-0030); a lane on
-    /// a node has its node's agent act on them (`node_acted`, #128).
+    /// `start`, `stop`, `restart` or `rebuild` of one container from the
+    /// dashboard or the CLI. A lane acts on its own containers only
+    /// (ADR-0030); a lane on a node has its node's agent act on them
+    /// (`node_acted`, #128), which builds no image yet (#662).
     pub fn container_action(
         &self,
         group: &str,
@@ -945,6 +957,9 @@ impl Supervisor {
         node_acted: bool,
     ) -> Result<(), String> {
         if self.external_infra().is_some() {
+            if action == "rebuild" {
+                return Err(NODE_NO_REBUILD.into());
+            }
             return self.acted_on_node(group, service, action, node_acted);
         }
         if self.is_shared(group, service) {
@@ -956,15 +971,17 @@ impl Supervisor {
         let result = match action {
             "start" => {
                 g.services = vec![service.to_string()];
-                self.docker.up(&g, Duration::from_secs(300))
+                self.docker.up(&g, Duration::from_secs(300)).map(|()| false)
             }
-            "stop" => self.docker.stop(&g, service),
-            "restart" => self.docker.restart(&g, service),
+            "stop" => self.docker.stop(&g, service).map(|()| false),
+            "restart" => self.restart_one(&g, service, false),
+            "rebuild" => self.restart_one(&g, service, true),
             _ => return Err(format!("unknown action `{action}`")),
         };
         self.forwards_afresh(group, service);
         let message = match &result {
-            Ok(()) => format!("{service}: {action} done"),
+            Ok(true) => format!("{service}: {action} done (image built)"),
+            Ok(false) => format!("{service}: {action} done"),
             Err(e) => format!("{service}: {action} failed: {e}"),
         };
         self.emit(EventBody::Infra {
@@ -972,18 +989,49 @@ impl Supervisor {
             message,
         });
         self.refresh_containers();
-        result.map_err(|e| e.to_string())
+        result.map(|_| ()).map_err(|e| e.to_string())
     }
 
-    /// `restart_on` of a Compose service: restart the container.
+    /// Restart one container as ADR-0072 says (#662): one with a `build`
+    /// section is built first, with Docker's build cache (the build for the
+    /// same inputs) or, `rebuild`, without it, and then replaced by a
+    /// container from the new image; a failed build leaves the running
+    /// container as it is. One without `build` restarts in place. `true`:
+    /// an image was built.
+    pub(super) fn restart_one(
+        &self,
+        g: &Group,
+        service: &str,
+        rebuild: bool,
+    ) -> devstack_compose::Result<bool> {
+        let built = self
+            .docker
+            .config(g)?
+            .services
+            .get(service)
+            .is_some_and(|s| s.build.is_some());
+        if !built {
+            return self.docker.restart(g, service).map(|()| false);
+        }
+        // Recreated, the container is gone for a moment: in a stack of
+        // containers only, the daemon would end there (ADR-0095), as it did
+        // between a service's stop and start (#481).
+        let _switching = self.switching(&format!("compose.{}.{service}", g.name));
+        self.docker.build(g, service, rebuild)?;
+        self.docker.recreate(g, service).map(|()| true)
+    }
+
+    /// `restart_on` of a Compose service: restart the container, built
+    /// again first when it has a `build` section (#662).
     pub(crate) fn restart_container(&self, group: &str, service: &str) {
         if self.is_shared(group, service) || self.external_infra().is_some() {
             return; // the main tree's container (ADR-0030)
         }
-        let restarted = self.docker.restart(&self.compose_group(group), service);
+        let restarted = self.restart_one(&self.compose_group(group), service, false);
         self.forwards_afresh(group, service);
         let message = match restarted {
-            Ok(()) => format!("{service}: restarted after a change"),
+            Ok(true) => format!("{service}: built and restarted after a change"),
+            Ok(false) => format!("{service}: restarted after a change"),
             Err(e) => format!("{service}: restart after a change failed: {e}"),
         };
         self.emit(EventBody::Infra {
@@ -1388,6 +1436,8 @@ impl Supervisor {
                                 held: Vec::new(),
                                 bound: Vec::new(),
                                 managed: true,
+                                // Its node builds nothing again (#662).
+                                built: false,
                             });
                         }
                     }
@@ -1776,6 +1826,7 @@ mod tests {
             held: Vec::new(),
             bound: Vec::new(),
             managed,
+            built: false,
         }
     }
 

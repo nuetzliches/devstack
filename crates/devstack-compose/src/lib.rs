@@ -735,6 +735,40 @@ impl Docker {
         self.run_group(g, &a, budget::STOP).map(|_| ())
     }
 
+    /// Build the image of `service` from its `build` section (#662): with
+    /// Docker's build cache, which is the build for the same inputs, or
+    /// without it (`no_cache`: built again, ADR-0072).
+    pub fn build(&self, g: &Group, service: &str, no_cache: bool) -> Result<()> {
+        let mut a = g.base_args();
+        a.push("build".into());
+        if no_cache {
+            a.push("--no-cache".into());
+        }
+        a.push(service.into());
+        self.run_group(g, &a, budget::PULL).map(|_| ())
+    }
+
+    /// Replace the container of `service` by a new one from its image as it
+    /// is now, without building (after [`Docker::build`]) and without
+    /// touching what it depends on; answers once it runs (and is healthy,
+    /// where it has a health check), as [`Docker::up`] does.
+    pub fn recreate(&self, g: &Group, service: &str) -> Result<()> {
+        let mut a = g.base_args();
+        a.extend([
+            "up".into(),
+            "-d".into(),
+            "--wait".into(),
+            "--wait-timeout".into(),
+            "300".into(),
+            "--no-deps".into(),
+            "--no-build".into(),
+            "--force-recreate".into(),
+            service.into(),
+        ]);
+        // The health wait on top of the stop and start.
+        self.run_group(g, &a, budget::SLOW * 2).map(|_| ())
+    }
+
     /// `docker compose logs --follow` of one container: the last `tail`
     /// lines, then every new one, timestamped, on the child's stdout and
     /// stderr (the container's two streams). The caller reads and ends it.
