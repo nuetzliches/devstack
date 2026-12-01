@@ -19,6 +19,21 @@ and listed with their assets on the
   skips. A missing base or a circle is an error of `devstack check`. Needs
   `requires = "0.56.0"`.
 
+### Changed
+
+- **A Compose service with a `build:` section is built again before it
+  restarts (#662).** `restart_on`, `devstack restart compose.<group>.<svc>`
+  and the dashboard's restart run `docker compose build` (with Docker's build
+  cache) and replace the container with one from the new image; before, they
+  restarted the container from its first image, and a source change never
+  reached it. `devstack restart --rebuild`, the group's Rebuild and the
+  container's new Rebuild in the dashboard build without the cache. A failed
+  build leaves the running container. For an existing stack file: a
+  `restart_on` on such a service now builds before it restarts; nothing to
+  change. Name the files the image is built from in `restart_on`, devstack
+  does not watch a build context. In a lane on a node the node restarts the
+  container from its image as before and refuses `rebuild`.
+
 ### Fixed
 
 - **The dashboard's top bar shows the wordmark as drawn.** `dev` is at 55 %

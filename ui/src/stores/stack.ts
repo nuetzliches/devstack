@@ -1423,14 +1423,14 @@ export const useStack = defineStore('stack', () => {
     }
   }
 
-  /** Start, stop or restart one container of the stack shown (a lane: its own). */
-  async function containerAction(group: string, service: string, action: 'start' | 'stop' | 'restart') {
+  /** Start, stop, restart or rebuild (one with a `build` section) one container of the stack shown (a lane: its own). */
+  async function containerAction(group: string, service: string, action: 'start' | 'stop' | 'restart' | 'rebuild') {
     if (refuseReadOnly()) return;
     if (!id.value) return;
     const key = `ctr:${group}/${service}`;
     if (busy.value[key] || treeBusy.value) return;
     const unmark = mark(key, action);
-    const label = { start: 'Start', stop: 'Stop', restart: 'Restart' }[action];
+    const label = { start: 'Start', stop: 'Stop', restart: 'Restart', rebuild: 'Rebuild' }[action];
     try {
       await act({ label: `${label} ${service}`, path: daemonPath(id.value, v1.infraAction(group, service, action)), success: `${service}: ${action} done` });
     } finally {

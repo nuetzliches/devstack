@@ -125,14 +125,15 @@ enum Cmd {
         /// (`app.web`, `compose.app.web`, or `web` if one group starts it).
         service: String,
     },
-    /// Rebuild and restart a service; for a group every service (built at the same time) and its containers; restart one Compose container.
+    /// Rebuild and restart a service; for a group every service (built at the same time) and its containers; restart one Compose container (its image built first where it has a `build` section).
     Restart {
         /// A service or a group of the stack file, or a Compose service
         /// (`app.web`, `compose.app.web`, or `web` if one group starts it).
         service: String,
         /// Build again even if an artifact for the same inputs exists (an
         /// input devstack does not see changed: the SDK, a file outside the
-        /// repository). The build gets the id `<inputs>-<n>`.
+        /// repository). The build gets the id `<inputs>-<n>`. A Compose
+        /// container's image is built without Docker's build cache.
         #[arg(long)]
         rebuild: bool,
     },

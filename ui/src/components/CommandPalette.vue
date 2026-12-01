@@ -92,8 +92,10 @@ const items = computed<Item[]>(() => {
       out.push({ id: `grp-stop:${g.name}`, label: `Stop group ${g.label}`, hint: 'group', icon: 'stop', run: () => stack.groupAction(g.name, g.label, 'stop') });
     }
     for (const g of v.infra)
-      for (const c of g.containers.filter((c) => c.managed !== false))
+      for (const c of g.containers.filter((c) => c.managed !== false)) {
         out.push({ id: `ctr:${g.group}/${c.service}`, label: `Restart container ${c.service}`, hint: `container · ${g.group}`, icon: 'box', run: () => stack.restartContainer(g.group, c.service) });
+        if (c.built) out.push({ id: `ctr-rebuild:${g.group}/${c.service}`, label: `Rebuild container ${c.service}`, hint: `container · ${g.group}, image built again`, icon: 'wrench', run: () => stack.containerAction(g.group, c.service, 'rebuild') });
+      }
     for (const c of v.commands)
       out.push({
         id: `cmd:${c.name}`,

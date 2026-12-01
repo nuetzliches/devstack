@@ -108,7 +108,8 @@ export function shopSeed(now: number): MockStackSeed {
     {
       group: 'observability',
       project: 'shop-obs',
-      containers: [container('shop-obs', 'collector', 'running', '', ['4317->127.0.0.1:14317'])],
+      // Built from a Dockerfile of the repository: restart builds it first (#662).
+      containers: [{ ...container('shop-obs', 'collector', 'running', '', ['4317->127.0.0.1:14317']), built: true }],
       error: null,
     },
   ];

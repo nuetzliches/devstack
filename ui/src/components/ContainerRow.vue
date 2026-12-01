@@ -10,6 +10,8 @@ import StatusPill from './StatusPill.vue';
 import Icon from './icons/Icon.vue';
 import RowUsage from './RowUsage.vue';
 import { usePins } from '@/lib/pins';
+import SplitButton from './SplitButton.vue';
+import { containerRestartItems } from '@/lib/status';
 
 const props = withDefaults(defineProps<{ group: string; container: ContainerView | null; service: string; showGroup?: boolean }>(), { showGroup: false });
 const stack = useStack();
@@ -22,6 +24,7 @@ const busy = computed(() => !!stack.busy[`ctr:${props.group}/${props.service}`])
 const running = computed(() => props.container?.state === 'running' || props.container?.state === 'restarting');
 /** Not one the group starts: the daemon stops it, but refuses start and restart. */
 const refuses = computed(() => containerRefuses(props.container));
+const rebuildItems = computed(() => containerRestartItems(props.service));
 const to = computed(() => ({ name: 'container', params: { stack: stack.id ?? '', group: props.group, service: props.service } }));
 const route = useRoute();
 const router = useRouter();
@@ -113,7 +116,21 @@ const extraUrls = computed(() => webUrls.value.filter((u) => !props.container!.p
         <span v-if="busy" class="spinner" /><Icon v-else name="play" />
       </button>
       <template v-else>
+        <SplitButton
+          v-if="container?.built && !refuses"
+          look="ghost"
+          icon="restart"
+          :title="`Restart container ${service}: its image built first (from the build cache)`"
+          :items="rebuildItems"
+          :disabled="busy || !!stack.treeBusy || stack.stale"
+          :busy="busy"
+          :menu-label="`More restarts of ${service}`"
+          testid="action-container-restart"
+          @main="stack.containerAction(group, service, 'restart')"
+          @pick="stack.containerAction(group, service, 'rebuild')"
+        />
         <button
+          v-else
           type="button"
           class="btn btn-ghost btn-sm btn-icon"
           :aria-label="`Restart container ${service}`"

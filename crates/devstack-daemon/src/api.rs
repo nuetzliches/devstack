@@ -592,7 +592,7 @@ async fn service_action(
         // (`app.web`, `compose.app.web`, `web`), so `devstack restart web`
         // works too (#128).
         if let Some((group, service)) = s.sup.stack().compose_service(&name)
-            && matches!(action.as_str(), "start" | "stop" | "restart")
+            && matches!(action.as_str(), "start" | "stop" | "restart" | "rebuild")
         {
             return match act_on_container(&s, group, service, action, node_acted(&headers)).await {
                 Ok(()) => Json(s.sup.view()).into_response(),
@@ -2280,18 +2280,18 @@ fn infra_target(s: &AppState, group: &str, service: &str) -> Result<ContainerTar
     }
 }
 
-/// `POST /v1/infra/{group}/{service}/{start|stop|restart}`: one container.
-/// One the group does not start (`managed: false` in the view) can be
-/// stopped only: `409` for `start` and `restart`.
+/// `POST /v1/infra/{group}/{service}/{start|stop|restart|rebuild}`: one
+/// container. One the group does not start (`managed: false` in the view)
+/// can be stopped only: `409` for the others.
 async fn container_action(
     State(s): State<AppState>,
     Path((group, service, action)): Path<(String, String, String)>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if !matches!(action.as_str(), "start" | "stop" | "restart") {
+    if !matches!(action.as_str(), "start" | "stop" | "restart" | "rebuild") {
         return err(
             StatusCode::BAD_REQUEST,
-            format!("unknown action `{action}`: start, stop or restart"),
+            format!("unknown action `{action}`: start, stop, restart or rebuild"),
         );
     }
     match act_on_container(&s, group, service, action, node_acted(&headers)).await {

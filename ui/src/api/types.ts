@@ -589,6 +589,8 @@ export type ContainerView = {
   urls?: string[];
   /** The group starts it (in its `services`); false: another container of the project, which can only be stopped. Older daemons omit it. */
   managed?: boolean;
+  /** Built from a `build` section: a restart builds its image first, a rebuild without the build cache. Older daemons, and a lane on a node, omit it. */
+  built?: boolean;
   /** Its fixed ports devstack holds (`main_ports`, ADR-0048): `upstream` the instance port, or the lane's while a lane serves the main ports. */
   held?: { port: number; upstream: number | null; active: number; served: number }[];
 };

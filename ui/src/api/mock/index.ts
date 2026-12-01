@@ -1457,7 +1457,7 @@ export class MockTransport implements Transport {
       }
     }
 
-    m = /^\/v1\/infra\/([^/]+)\/([^/]+)\/(start|stop|restart)$/.exec(p);
+    m = /^\/v1\/infra\/([^/]+)\/([^/]+)\/(start|stop|restart|rebuild)$/.exec(p);
     if (m && method === 'POST') {
       const group = decodeURIComponent(m[1]);
       const service = decodeURIComponent(m[2]);
@@ -1465,6 +1465,7 @@ export class MockTransport implements Transport {
         s.infra(group, service, 'exited', '', `${service} stopped`);
         return empty(204);
       }
+      if (m[3] === 'rebuild') await sleep(1800); // the image is built first
       s.infra(group, service, 'restarting', 'starting', `${service} ${m[3] === 'start' ? 'starting' : 'restarting'}`);
       setTimeout(() => s.infra(group, service, 'running', /cache|collector/.test(service) ? '' : 'healthy', `${service} running`), 2600);
       return empty(204);
