@@ -13,6 +13,11 @@ and listed with their assets on the
 
 - **The dashboard's top bar shows the wordmark as drawn.** `dev` is at 55 %
   opacity there now, as in the logo files, and the tracking matches them.
+- **A stopped `main` no longer shows green in the sidebar while its lanes
+  run.** A `singleton` service that the main tree's stop keeps running for
+  its lanes counted there as the main tree running, with its `main ports`
+  pill; the header and the stack page already said "not running". The
+  sidebar now takes the same answer.
 
 ## [0.55.1] - 2026-11-30
 
