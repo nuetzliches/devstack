@@ -1275,16 +1275,22 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
   ```
 
   A key names one container the group starts (`compose.<group>.<service>`);
-  `cpus` is a number of cores above 0, `memory` a size as in `need`, at
-  least one of the two. The tree's start gives the container Compose's
-  `deploy.resources.limits` in an overlay of its own, after the other files
-  (its `mem_limit` and `cpus` from the files go); a lane on a node has the
-  node's limit per container too, and the tighter one holds. A changed limit
-  takes effect at the next start of the tree, which recreates the
-  container. `extends` takes a base's `limits` entry by entry, a profile's
-  own entry for a container replaces the base's. `devstack top` and the
-  dashboard's usage show the limit beside what the container uses. A file
-  with `limits` should say `requires = "0.56.0"`.
+  `cpus` is a number of cores, at least 0.01, `memory` a size as in `need`,
+  at least `6M` (Docker's least), and at least one of the two; more cores
+  than the machine has Docker refuses at the start. The tree's start gives
+  the container Compose's `deploy.resources.limits` in an overlay of its
+  own, after the other files; of the files' own limits only the one the
+  profile replaces goes (`mem_limit` for `memory`, `cpus` for `cpus`). A
+  lane on a node has the node's limit per container too, and the tighter
+  one holds. The overlay follows the profile the tree runs with now, also
+  for a single container's restart; a changed limit takes effect when the
+  container is created again (the tree's next start). `extends` takes a
+  base's `limits` entry by entry, a profile's own entry for a container
+  replaces the base's. A limit on a container the profile skips, or that a
+  lane takes from the main tree (`shared`), caps nothing. `devstack top`
+  and the dashboard's usage show the profile's limit beside what the
+  container uses (a node's tighter one is not shown). A file with `limits`
+  should say `requires = "0.56.0"`.
 - **Another `kind` drops what only the old one takes:** a dev server made
   `static` loses its `run` and `stop` (unless the profile gives them), `rebuild` and
   `restart_on`; a `devserver` or `tool` loses `build` and `output`; `spa`

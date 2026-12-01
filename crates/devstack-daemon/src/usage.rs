@@ -563,6 +563,8 @@ impl Sampler {
             processes: b.processes,
             history: b.history(history),
         };
+        // The profile's limits (#666), once per report.
+        let limits = sup.stack().profile.as_ref().map(|p| p.limits.clone());
         let containers: Vec<ContainerEntry> = inner
             .series
             .iter()
@@ -573,10 +575,9 @@ impl Sampler {
                     service: service.into(),
                     load: s.load(),
                     history: s.history(history),
-                    limit: sup
-                        .stack()
-                        .limits_of(group)
-                        .get(service)
+                    limit: limits
+                        .as_ref()
+                        .and_then(|l| l.get(&(group.to_string(), service.to_string())))
                         .map(|l| LimitEntry {
                             cpus: l.cpus,
                             memory: l.memory,
