@@ -222,6 +222,12 @@ fn merge(lower: Profile, upper: &Profile, kinds: &BTreeMap<String, Kind>) -> Pro
             disk: upper.need.disk.or(lower.need.disk),
             gpus: upper.need.gpus.clone().or(lower.need.gpus),
         },
+        // A container's limit as a whole: its own entry wins (#666).
+        limits: {
+            let mut l = lower.limits;
+            l.extend(upper.limits.iter().map(|(k, v)| (k.clone(), *v)));
+            l
+        },
     }
 }
 

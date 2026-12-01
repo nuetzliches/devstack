@@ -255,11 +255,15 @@ impl Supervisor {
         let cfg = &self.stack().compose[name];
         let mut g = Group::from_config(name, cfg, &self.repo);
         g.env = self.group_variables(name);
+        // The profile's limits come last: they win over every file (#666).
+        let limits = self.limits_overlay_file(name);
+        let limits = limits.is_file().then_some(limits);
         if self.lane.is_empty() {
             let overlay = self.main_overlay_file(name);
             if (!cfg.main_ports.is_empty() || self.shift() > 0) && overlay.is_file() {
                 g.files.push(overlay);
             }
+            g.files.extend(limits);
             return g;
         }
         g.project = devstack_env::lane_project(&cfg.project, &self.lane);
@@ -273,6 +277,7 @@ impl Supervisor {
         if overlay.is_file() {
             g.files.push(overlay);
         }
+        g.files.extend(limits);
         g
     }
 
@@ -373,6 +378,25 @@ impl Supervisor {
 
     fn lane_overlay_file(&self, group: &str) -> PathBuf {
         self.state_dir.join("compose").join(format!("{group}.yml"))
+    }
+
+    fn limits_overlay_file(&self, group: &str) -> PathBuf {
+        self.state_dir
+            .join("compose")
+            .join(format!("{group}.limits.yml"))
+    }
+
+    /// The overlay with the hard limits the tree's profile gives `group`'s
+    /// containers (#666), or none: written at each start of the group, so a
+    /// start with another profile drops what the last one set.
+    fn write_limits_overlay(&self, group: &str) -> Result<(), String> {
+        let file = self.limits_overlay_file(group);
+        let _ = std::fs::remove_file(&file);
+        let Some(text) = devstack_compose::limits_overlay(&self.stack().limits_of(group)) else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&file, text).map_err(|e| e.to_string())
     }
 
     /// The overlay that gives a lane's copy of `group` its own ports, names,
@@ -495,6 +519,13 @@ impl Supervisor {
             } else {
                 Vec::new()
             };
+            if let Err(e) = self.write_limits_overlay(&g) {
+                self.emit(EventBody::Infra {
+                    group: g.clone(),
+                    message: format!("failed: {e}"),
+                });
+                return Err(e);
+            }
             let mut group = self.compose_group(&g);
             // What the tree's profile leaves out (ADR-0058) does not start,
             // and one an earlier start left running is stopped.

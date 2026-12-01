@@ -622,3 +622,58 @@ fn extends_wants_requires_at_its_first_devstack() {
     s.stack.requires = Some(EXTENDS_SINCE.into());
     assert!(paths(&s).is_empty());
 }
+
+/// Two comparison profiles on one base, each container capped (#666).
+#[test]
+fn a_profile_limits_containers() {
+    let s = load(&format!(
+        r#"{WITH_COMPOSE}
+[profiles.load]
+limits = {{ "compose.app.db" = {{ cpus = 4, memory = "8G" }} }}
+
+[profiles.load-b]
+extends = "load"
+limits  = {{ "compose.app.scanner" = {{ memory = "512M" }} }}
+"#
+    ))
+    .unwrap();
+    let run = s.with_profile("load-b").unwrap();
+    let app = run.limits_of("app");
+    assert_eq!(app["db"].cpus, Some(4.0), "inherited");
+    assert_eq!(app["db"].memory, Some(8 << 30));
+    assert_eq!(app["scanner"].memory, Some(512 << 20));
+    assert_eq!(app["scanner"].cpus, None);
+    assert!(run.limits_of("search").is_empty());
+    assert!(s.limits_of("app").is_empty(), "without a profile: none");
+    let w: Vec<String> = devstack_config::validate::warnings(&s)
+        .into_iter()
+        .filter(|i| i.message.contains(devstack_config::LIMITS_SINCE))
+        .map(|i| i.path)
+        .collect();
+    assert!(w.contains(&"profiles.load.limits".to_string()), "{w:?}");
+}
+
+#[test]
+fn a_limit_names_a_started_container_and_a_size() {
+    let e = load(&format!(
+        r#"{WITH_COMPOSE}
+[profiles.bad.limits]
+"api"                 = {{ cpus = 1 }}
+"compose.nope.db"     = {{ cpus = 1 }}
+"compose.app.cache"   = {{ cpus = 1 }}
+"compose.app.db"      = {{ }}
+"compose.app.scanner" = {{ cpus = 0 }}
+"#
+    ))
+    .unwrap_err()
+    .to_string();
+    for want in [
+        "profiles.bad.limits.api: a limit names one container",
+        "profiles.bad.limits.compose.nope.db: no compose group `nope`",
+        "profiles.bad.limits.compose.app.cache: `cache` is not started",
+        "profiles.bad.limits.compose.app.db: names neither",
+        "profiles.bad.limits.compose.app.scanner: `cpus` is a number above 0",
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+}

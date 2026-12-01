@@ -52,11 +52,16 @@ pub fn render(r: &Value) -> String {
     let containers = rows(&r["containers"]);
     if !containers.is_empty() {
         line([String::new(), String::new(), String::new(), String::new()]);
+        let limited = containers.iter().any(|c| c["limit"].is_object());
         line([
             "CONTAINER".into(),
             "CPU".into(),
             "MEMORY".into(),
-            String::new(),
+            if limited {
+                "  LIMIT".into()
+            } else {
+                String::new()
+            },
         ]);
         for c in &containers {
             line([
@@ -67,7 +72,7 @@ pub fn render(r: &Value) -> String {
                 ),
                 cpu(c),
                 mem(c),
-                String::new(),
+                limit(&c["limit"]),
             ]);
         }
     }
@@ -120,6 +125,23 @@ fn mem(v: &Value) -> String {
     bytes(v["memory"].as_u64())
 }
 
+/// A container's hard limit from its profile (#666): `4 cores, 8.0 GiB`;
+/// CPU above is a percentage of one core, so 4 cores is 400 %.
+fn limit(l: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = l["cpus"].as_f64() {
+        parts.push(format!("{c} cores"));
+    }
+    if let Some(m) = l["memory"].as_u64() {
+        parts.push(bytes(Some(m)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", parts.join(", "))
+    }
+}
+
 fn bytes(n: Option<u64>) -> String {
     let Some(n) = n else {
         return "-".into();
@@ -150,7 +172,9 @@ mod tests {
                 {"name": "worker", "cpu": 0.0, "memory": 0}
             ],
             "builds": {"name": "builds", "cpu": 0.0, "memory": 0, "processes": 0},
-            "containers": [{"group": "infra", "service": "db", "cpu": 0.4, "memory": 1024}],
+            "containers": [{"group": "infra", "service": "db", "cpu": 0.4, "memory": 1024},
+                           {"group": "infra", "service": "pg", "cpu": 390.0, "memory": 1024,
+                            "limit": {"cpus": 4.0, "memory": 8_589_934_592u64}}],
             "groups": [{"name": "app", "cpu": 12.34, "memory": 89_128_960u64}],
             "lanes": [{"name": "main", "cpu": 12.74, "memory": 89_129_984u64,
                        "disk": {"snapshot": 2048, "artifacts": 0, "logs": 10, "volumes": null}}]
@@ -174,6 +198,13 @@ mod tests {
         );
         assert!(
             text.contains("snapshot 2.0 KiB") && text.contains("volumes -"),
+            "{text}"
+        );
+        // A capped container shows its limit beside what it uses (#666).
+        assert!(text.contains("LIMIT"), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("infra/pg") && l.ends_with("4 cores, 8.0 GiB")),
             "{text}"
         );
     }

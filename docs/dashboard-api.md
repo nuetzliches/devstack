@@ -393,7 +393,8 @@ type UsageReport = {
   at: number;
   services: ({ name: string; cpu_time_ms?: number; processes?: number; history?: Point[] } & Load)[];
   builds: { name: "builds"; cpu_time_ms?: number; processes?: number; history?: Point[] } & Load;
-  containers: ({ group: string; service: string; history?: Point[] } & Load)[];
+  containers: ({ group: string; service: string; history?: Point[];
+                 limit?: { cpus?: number; memory?: number } } & Load)[];   // limit: the hard limit of the tree's profile (#666), cores and bytes
   groups: ({ name: string } & Load)[];
   lanes: ({
     name: string;

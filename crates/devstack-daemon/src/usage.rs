@@ -70,6 +70,19 @@ pub struct ContainerEntry {
     pub load: Load,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Point>,
+    /// The hard limit the tree's profile gives it (#666): shown beside what
+    /// it uses, so a run that hit its cap is seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitEntry>,
+}
+
+/// A container's hard limit: cores and bytes.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LimitEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -560,6 +573,14 @@ impl Sampler {
                     service: service.into(),
                     load: s.load(),
                     history: s.history(history),
+                    limit: sup
+                        .stack()
+                        .limits_of(group)
+                        .get(service)
+                        .map(|l| LimitEntry {
+                            cpus: l.cpus,
+                            memory: l.memory,
+                        }),
                 })
             })
             .collect();

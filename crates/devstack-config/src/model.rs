@@ -138,6 +138,25 @@ pub struct Profile {
     /// (ADR-0049 point 5).
     #[serde(default)]
     pub need: Need,
+    /// Hard limits of containers with this profile (#666), by
+    /// `compose.<group>.<service>`: what a comparison under equal conditions
+    /// gives each, where `need` is only a floor for placement.
+    #[serde(default)]
+    pub limits: BTreeMap<String, Limit>,
+}
+
+/// `[profiles.<name>.limits]` of one container (#666): Compose's
+/// `deploy.resources.limits`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Limit {
+    /// CPU cores, above 0 (`1.5`).
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    /// Memory (`"8G"`, `"512M"`).
+    #[serde(default, deserialize_with = "opt_size")]
+    #[schemars(with = "Option<String>")]
+    pub memory: Option<u64>,
 }
 
 /// `fresh` or `keep` (the default).
@@ -183,9 +202,26 @@ pub struct Active {
     /// The containers it leaves out, `(group, service)`, a skipped group's
     /// every one (ADR-0058).
     pub skip: BTreeSet<(String, String)>,
+    /// Its hard limits by container, `(group, service)` (#666).
+    pub limits: BTreeMap<(String, String), Limit>,
 }
 
 impl Stack {
+    /// The hard limits the profile the tree runs with gives the containers
+    /// of `group`, by service (#666).
+    pub fn limits_of(&self, group: &str) -> BTreeMap<String, Limit> {
+        self.profile
+            .as_ref()
+            .map(|p| {
+                p.limits
+                    .iter()
+                    .filter(|((g, _), _)| g == group)
+                    .map(|((_, s), l)| (s.clone(), *l))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The tree's start leaves container `service` of `group` out: the
     /// profile it runs with skips it (ADR-0058).
     pub fn skips(&self, group: &str, service: &str) -> bool {
@@ -398,6 +434,39 @@ impl Stack {
                 format!("no command `{c}` in `[commands]`"),
             ));
         }
+        let mut limits = BTreeMap::new();
+        for (e, l) in &p.limits {
+            let at = format!("profiles.{name}.limits.{e}");
+            let Some((group, one)) = e.strip_prefix("compose.").and_then(|r| r.split_once('.'))
+            else {
+                issues.push(issue(
+                    at,
+                    "a limit names one container, `compose.<group>.<service>`".into(),
+                ));
+                continue;
+            };
+            match self.compose.get(group) {
+                None => issues.push(issue(at, format!("no compose group `{group}`"))),
+                Some(g) if !g.services.iter().any(|s| s == one) => issues.push(issue(
+                    at,
+                    format!(
+                        "`{one}` is not started by compose group `{group}` (not in its `services`)"
+                    ),
+                )),
+                Some(_) if l.cpus.is_none() && l.memory.is_none() => {
+                    issues.push(issue(at, "names neither `cpus` nor `memory`".into()))
+                }
+                Some(_) if l.cpus.is_some_and(|c| !(c > 0.0 && c.is_finite())) => {
+                    issues.push(issue(at, "`cpus` is a number above 0".into()))
+                }
+                Some(_) if l.memory == Some(0) => {
+                    issues.push(issue(at, "`memory` is above 0".into()))
+                }
+                Some(_) => {
+                    limits.insert((group.to_string(), one.to_string()), *l);
+                }
+            }
+        }
         if !issues.is_empty() {
             return Err(issues);
         }
@@ -408,6 +477,7 @@ impl Stack {
             env: p.env.clone(),
             command: p.command.clone(),
             skip: self.skipped_containers(name),
+            limits,
         });
         Ok(s)
     }
