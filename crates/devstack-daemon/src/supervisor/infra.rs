@@ -1004,13 +1004,7 @@ impl Supervisor {
         service: &str,
         rebuild: bool,
     ) -> devstack_compose::Result<bool> {
-        let built = self
-            .docker
-            .config(g)?
-            .services
-            .get(service)
-            .is_some_and(|s| s.build.is_some());
-        if !built {
+        if !self.rebuilds_container(&g.name, service) {
             return self.docker.restart(g, service).map(|()| false);
         }
         // Recreated, the container is gone for a moment: in a stack of
@@ -1019,6 +1013,23 @@ impl Supervisor {
         let _switching = self.switching(&format!("compose.{}.{service}", g.name));
         self.docker.build(g, service, rebuild)?;
         self.docker.recreate(g, service).map(|()| true)
+    }
+
+    /// Whether a restart of `service` of `group` builds it and recreates the
+    /// container: it has a `build` section (as `config` said last) and its
+    /// container is there. One a profile skips or `down` removed is not
+    /// brought up by a restart (a plain `restart` of it does nothing either),
+    /// and a restart reads no `config` of its own.
+    pub(super) fn rebuilds_container(&self, group: &str, service: &str) -> bool {
+        let infra = self.infra.lock().unwrap();
+        infra
+            .built
+            .contains(&(group.to_string(), service.to_string()))
+            && infra
+                .views
+                .iter()
+                .filter(|v| v.group == group)
+                .any(|v| v.containers.iter().any(|c| c.service == service))
     }
 
     /// `restart_on` of a Compose service: restart the container, built
@@ -1871,6 +1882,37 @@ mod tests {
         }
         .unwrap();
         (d, sup)
+    }
+
+    /// A restart builds and recreates only a container with a `build`
+    /// section that is there: one a profile skips or `down` removed is not
+    /// brought up by a `restart_on` change, and `config` is not read again
+    /// for it (#662).
+    #[test]
+    fn a_restart_rebuilds_only_a_built_container_that_is_there() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_d, sup) = rtc("", &rt);
+        assert!(!sup.rebuilds_container("app", "media"), "nothing known yet");
+        sup.infra
+            .lock()
+            .unwrap()
+            .built
+            .insert(("app".into(), "media".into()));
+        assert!(
+            !sup.rebuilds_container("app", "media"),
+            "built, but no container"
+        );
+        sup.infra.lock().unwrap().views = vec![InfraView {
+            group: "app".into(),
+            project: "rtc".into(),
+            containers: vec![shown(
+                r#"{"Service":"media","Name":"rtc-media-1","State":"running","Health":"","ExitCode":0,"Publishers":[]}"#,
+                true,
+            )],
+            error: None,
+        }];
+        assert!(sup.rebuilds_container("app", "media"));
+        assert!(!sup.rebuilds_container("app", "mail"), "not built");
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! `unskip`.
 
 use crate::Issue;
-use crate::model::{Need, Profile, ServiceProfile, Stack};
+use crate::model::{Kind, Need, Profile, ServiceProfile, Stack};
 use std::collections::BTreeMap;
 
 /// Resolve every profile's `extends` in place; the problems as issues of
@@ -24,20 +24,44 @@ pub(crate) fn resolve(stack: &mut Stack) -> Vec<Issue> {
         return Vec::new();
     }
     let raw = stack.profiles.clone();
+    let ctx = Ctx {
+        groups: stack
+            .compose
+            .iter()
+            .map(|(g, c)| (g.clone(), c.services.clone()))
+            .collect(),
+        kinds: stack
+            .services
+            .iter()
+            .map(|(n, s)| (n.clone(), s.kind))
+            .collect(),
+    };
     let mut done: BTreeMap<String, Profile> = BTreeMap::new();
     let mut issues = Vec::new();
     for name in raw.keys() {
-        resolve_one(name, &raw, &mut done, &mut Vec::new(), &mut issues);
+        let mut path = Vec::new();
+        resolve_one(name, &raw, &ctx, &mut done, &mut path, &mut issues);
     }
     stack.profiles = done;
     issues
 }
+
+/// What of the stack file a resolution needs.
+struct Ctx {
+    /// Each Compose group's `services`: what `compose.<group>` skips.
+    groups: Groups,
+    /// Each service's own kind: what a profile changes it from.
+    kinds: BTreeMap<String, Kind>,
+}
+
+type Groups = BTreeMap<String, Vec<String>>;
 
 /// `name` resolved into `done` (once); `path` the chain being resolved, to
 /// find a circle.
 fn resolve_one(
     name: &str,
     raw: &BTreeMap<String, Profile>,
+    ctx: &Ctx,
     done: &mut BTreeMap<String, Profile>,
     path: &mut Vec<String>,
     issues: &mut Vec<Issue>,
@@ -89,9 +113,9 @@ fn resolve_one(
             broken = true;
             continue;
         }
-        resolve_one(b, raw, done, path, issues);
+        resolve_one(b, raw, ctx, done, path, issues);
         if let Some(resolved) = done.get(b) {
-            base = merge(base, resolved);
+            base = merge(base, resolved, &ctx.kinds);
         }
     }
     path.pop();
@@ -105,6 +129,9 @@ fn resolve_one(
     let mut skip = base.skip.clone();
     for (i, u) in own.unskip.iter().enumerate() {
         let at = format!("profiles.{name}.unskip[{i}]");
+        if !skip.contains(u) {
+            split_group(&mut skip, u, &ctx.groups);
+        }
         if own.skip.contains(u) {
             issues.push(Issue {
                 path: at,
@@ -130,15 +157,41 @@ fn resolve_one(
         skip.retain(|s| s != u);
     }
     base.skip = skip;
-    let mut out = merge(base, own);
+    let mut out = merge(base, own, &ctx.kinds);
     out.extends = own.extends.clone();
     out.unskip = own.unskip.clone();
     done.insert(name.to_string(), out);
 }
 
+/// `unskip = ["compose.<group>.<service>"]` against an inherited
+/// `compose.<group>`: the group's entry becomes one per container of it, so
+/// `unskip` can take back the one and the others stay skipped.
+fn split_group(skip: &mut Vec<String>, unskip: &str, groups: &Groups) {
+    let Some((group, one)) = unskip
+        .strip_prefix("compose.")
+        .and_then(|r| r.split_once('.'))
+    else {
+        return;
+    };
+    let whole = format!("compose.{group}");
+    let (Some(at), Some(services)) = (skip.iter().position(|s| *s == whole), groups.get(group))
+    else {
+        return;
+    };
+    if !services.iter().any(|s| s == one) {
+        return;
+    }
+    let each: Vec<String> = services
+        .iter()
+        .map(|s| format!("compose.{group}.{s}"))
+        .filter(|e| !skip.contains(e))
+        .collect();
+    skip.splice(at..=at, each);
+}
+
 /// `upper` over `lower`: its single values win where it has them, maps merge
 /// key by key, `skip` is the union in order.
-fn merge(lower: Profile, upper: &Profile) -> Profile {
+fn merge(lower: Profile, upper: &Profile, kinds: &BTreeMap<String, Kind>) -> Profile {
     let mut env = lower.env;
     env.extend(upper.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     let mut skip = lower.skip;
@@ -149,7 +202,7 @@ fn merge(lower: Profile, upper: &Profile) -> Profile {
     }
     let mut services = lower.services;
     for (n, o) in &upper.services {
-        let merged = merge_service(services.remove(n).unwrap_or_default(), o);
+        let merged = merge_service(services.remove(n).unwrap_or_default(), o, kinds.get(n));
         services.insert(n.clone(), merged);
     }
     Profile {
@@ -172,7 +225,26 @@ fn merge(lower: Profile, upper: &Profile) -> Profile {
     }
 }
 
-fn merge_service(lower: ServiceProfile, upper: &ServiceProfile) -> ServiceProfile {
+/// `own`: the service's kind in `[services]`, which a base without `kind`
+/// keeps.
+fn merge_service(
+    lower: ServiceProfile,
+    upper: &ServiceProfile,
+    own: Option<&Kind>,
+) -> ServiceProfile {
+    // Another kind takes nothing that says how the base's kind runs: written
+    // out by hand, the profile would not have it either, and the stack it
+    // makes drops only what the service itself had (`apply_profile`).
+    let was = lower.kind.or(own.copied());
+    let lower = match upper.kind {
+        Some(k) if was != Some(k) => ServiceProfile {
+            kind: lower.kind,
+            cwd: lower.cwd,
+            env: lower.env,
+            ..ServiceProfile::default()
+        },
+        _ => lower,
+    };
     let mut forward = lower.forward;
     forward.extend(upper.forward.iter().map(|(k, v)| (k.clone(), v.clone())));
     let mut env = lower.env;
