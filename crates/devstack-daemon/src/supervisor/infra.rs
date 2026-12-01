@@ -256,8 +256,9 @@ impl Supervisor {
         let mut g = Group::from_config(name, cfg, &self.repo);
         g.env = self.group_variables(name);
         // The profile's limits come last: they win over every file (#666).
-        let limits = self.limits_overlay_file(name);
-        let limits = limits.is_file().then_some(limits);
+        // A file that cannot be written leaves the limits out here; the
+        // group's start reports it (`group_up`).
+        let limits = self.limits_overlay(name).ok().flatten();
         if self.lane.is_empty() {
             let overlay = self.main_overlay_file(name);
             if (!cfg.main_ports.is_empty() || self.shift() > 0) && overlay.is_file() {
@@ -386,17 +387,22 @@ impl Supervisor {
             .join(format!("{group}.limits.yml"))
     }
 
-    /// The overlay with the hard limits the tree's profile gives `group`'s
-    /// containers (#666), or none: written at each start of the group, so a
-    /// start with another profile drops what the last one set.
-    fn write_limits_overlay(&self, group: &str) -> Result<(), String> {
+    /// The overlay with the hard limits the profile the tree runs with now
+    /// gives `group`'s containers (#666), or none. Made from the profile at
+    /// each use, not left from the group's last start: a restart under
+    /// another profile (or none) must not bring back the old caps. Written
+    /// only when its text changed.
+    fn limits_overlay(&self, group: &str) -> Result<Option<PathBuf>, String> {
         let file = self.limits_overlay_file(group);
-        let _ = std::fs::remove_file(&file);
         let Some(text) = devstack_compose::limits_overlay(&self.stack().limits_of(group)) else {
-            return Ok(());
+            let _ = std::fs::remove_file(&file);
+            return Ok(None);
         };
-        std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&file, text).map_err(|e| e.to_string())
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(&file, text).map_err(|e| e.to_string())?;
+        }
+        Ok(Some(file))
     }
 
     /// The overlay that gives a lane's copy of `group` its own ports, names,
@@ -519,7 +525,7 @@ impl Supervisor {
             } else {
                 Vec::new()
             };
-            if let Err(e) = self.write_limits_overlay(&g) {
+            if let Err(e) = self.limits_overlay(&g) {
                 self.emit(EventBody::Infra {
                     group: g.clone(),
                     message: format!("failed: {e}"),
@@ -1944,6 +1950,21 @@ mod tests {
         }];
         assert!(sup.rebuilds_container("app", "media"));
         assert!(!sup.rebuilds_container("app", "mail"), "not built");
+    }
+
+    /// The limits overlay comes from the profile the tree runs with now: one
+    /// a start under another profile left behind is not used, so a restart
+    /// does not bring its caps back (#666).
+    #[test]
+    fn a_left_limits_overlay_is_not_used_without_the_profile() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_d, sup) = rtc("", &rt);
+        let file = sup.limits_overlay_file("app");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "services:\n  media:\n    cpus: 1\n").unwrap();
+        let g = sup.compose_group("app");
+        assert!(!g.files.contains(&file), "{:?}", g.files);
+        assert!(!file.exists(), "removed");
     }
 
     #[test]

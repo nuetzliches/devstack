@@ -667,6 +667,20 @@ fn a_limit_names_a_started_container_and_a_size() {
     ))
     .unwrap_err()
     .to_string();
+    // What Docker refuses or rounds away is refused here already.
+    let small = load(&format!(
+        "{WITH_COMPOSE}\n[profiles.tiny.limits]\n\"compose.app.db\" = {{ memory = \"1M\" }}\n\"compose.app.scanner\" = {{ cpus = 0.004 }}\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        small.contains("compose.app.db: `memory` is at least 6M"),
+        "{small}"
+    );
+    assert!(
+        small.contains("compose.app.scanner: `cpus` is at least 0.01"),
+        "{small}"
+    );
     for want in [
         "profiles.bad.limits.api: a limit names one container",
         "profiles.bad.limits.compose.nope.db: no compose group `nope`",

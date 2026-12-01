@@ -1232,19 +1232,26 @@ fn tighter<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {
 }
 
 /// The lines of a service's overlay that set its limits; none without one.
-/// One place for them: Compose refuses `mem_limit` beside a different
-/// `deploy.resources.limits.memory`, so the files' own go.
+/// One place for each: Compose refuses `mem_limit` beside a different
+/// `deploy.resources.limits.memory`, so the files' own key goes for what is
+/// set here, and only for that: a cap on CPU leaves the files' memory and
+/// process limits as they are (#666).
 fn limit_lines(memory: Option<u64>, cpus: Option<f64>, pids: Option<u32>) -> Vec<String> {
     if memory.is_none() && cpus.is_none() && pids.is_none() {
         return Vec::new();
     }
-    let mut body = vec![
-        "    mem_limit: !reset null".to_string(),
-        "    memswap_limit: !reset null".to_string(),
-        "    cpus: !reset null".to_string(),
-        "    pids_limit: !reset null".to_string(),
-        "    deploy:\n      resources:\n        limits:".to_string(),
-    ];
+    let mut body = Vec::new();
+    if memory.is_some() {
+        body.push("    mem_limit: !reset null".to_string());
+        body.push("    memswap_limit: !reset null".to_string());
+    }
+    if cpus.is_some() {
+        body.push("    cpus: !reset null".to_string());
+    }
+    if pids.is_some() {
+        body.push("    pids_limit: !reset null".to_string());
+    }
+    body.push("    deploy:\n      resources:\n        limits:".to_string());
     if let Some(m) = memory {
         // A string with its unit: Compose takes no bare number here.
         body.push(format!("          memory: \"{m}b\""));
@@ -2377,6 +2384,22 @@ mod tests {
             "{y}"
         );
         assert!(limits_overlay(&BTreeMap::new()).is_none());
+        // Only what the profile sets goes: a cap on CPU leaves the files'
+        // `mem_limit` and `pids_limit` as they are.
+        let cpu_only: BTreeMap<String, Limit> = [(
+            "db".to_string(),
+            Limit {
+                cpus: Some(2.0),
+                memory: None,
+            },
+        )]
+        .into();
+        let y = limits_overlay(&cpu_only).unwrap();
+        assert!(y.contains("    cpus: !reset null"), "{y}");
+        assert!(
+            !y.contains("mem_limit") && !y.contains("memswap_limit") && !y.contains("pids_limit"),
+            "{y}"
+        );
         // On a node: the tighter of the node's limit and the profile's.
         let model = parse_config(r#"{"services":{"db":{},"web":{}}}"#).unwrap();
         let o = NodeOptions {

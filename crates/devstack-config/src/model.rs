@@ -145,6 +145,9 @@ pub struct Profile {
     pub limits: BTreeMap<String, Limit>,
 }
 
+/// The least memory Docker takes as a container's limit.
+const MIN_LIMIT_MEMORY: u64 = 6 << 20;
+
 /// `[profiles.<name>.limits]` of one container (#666): Compose's
 /// `deploy.resources.limits`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
@@ -459,8 +462,16 @@ impl Stack {
                 Some(_) if l.cpus.is_some_and(|c| !(c > 0.0 && c.is_finite())) => {
                     issues.push(issue(at, "`cpus` is a number above 0".into()))
                 }
+                // What Docker refuses at the start, or what the overlay's two
+                // decimals would round to no limit at all.
+                Some(_) if l.cpus.is_some_and(|c| c < 0.01) => {
+                    issues.push(issue(at, "`cpus` is at least 0.01".into()))
+                }
                 Some(_) if l.memory == Some(0) => {
                     issues.push(issue(at, "`memory` is above 0".into()))
+                }
+                Some(_) if l.memory.is_some_and(|m| m < MIN_LIMIT_MEMORY) => {
+                    issues.push(issue(at, "`memory` is at least 6M (Docker's least)".into()))
                 }
                 Some(_) => {
                     limits.insert((group.to_string(), one.to_string()), *l);
