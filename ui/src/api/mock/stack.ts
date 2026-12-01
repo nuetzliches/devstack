@@ -429,7 +429,9 @@ export class MockStack {
       g.containers.map((c) => {
         const [bc, bm] = this.containerBase(c.service);
         const l = this.step(this.walk(`ctr:${g.group}/${c.service}`, bc, bm), c.state === 'running');
-        return { group: g.group, service: c.service, ...l };
+        // The database capped as a profile for a comparison would (#666).
+        const limit = c.service === 'db' ? { cpus: 4, memory: 8 * 1024 ** 3 } : undefined;
+        return { group: g.group, service: c.service, ...l, ...(limit ? { limit } : {}) };
       }),
     );
     // Its build servers stay warm after a build (ADR-0020): memory without CPU.

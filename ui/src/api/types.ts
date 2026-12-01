@@ -711,7 +711,9 @@ export type Point = { at: number; cpu: number; memory: number };
 
 export type ServiceUsage = { name: string; cpu_time_ms?: number; processes?: number; history?: Point[] } & Load;
 export type BuildsUsage = { name: 'builds'; cpu_time_ms?: number; processes?: number; history?: Point[] } & Load;
-export type ContainerUsage = { group: string; service: string; history?: Point[] } & Load;
+/** A container's hard limit from the tree's profile: cores and bytes. */
+export type UsageLimit = { cpus?: number; memory?: number };
+export type ContainerUsage = { group: string; service: string; history?: Point[]; /** Its profile's hard limit; older daemons omit it. */ limit?: UsageLimit } & Load;
 export type GroupUsage = { name: string; history?: Point[] } & Load;
 export type LaneDisk = { snapshot: number; artifacts: number; logs: number; volumes: number | null };
 /** A lane's GPUs together (only a lane on a node holds its own): load in percent of one GPU, summed. */

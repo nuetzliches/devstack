@@ -130,7 +130,10 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   repeating it: `extends = "lite"` (or a list, applied left to right),
   `unskip = ["compose.search"]` to bring back one container the base skips,
   and only the keys that differ; `env` and service tables merge key by key
-  (`requires = "0.56.0"`).
+  (`requires = "0.56.0"`). For a comparison under equal conditions a
+  profile caps containers: `[profiles.load-a.limits] "compose.app.db" =
+  { cpus = 4, memory = "8G" }` (applied at the tree's next start; `need` is
+  only a floor for placement).
 - **Hot reload is opt-in per session.** `[services.<name>.hot_reload]` with
   the watcher's `run` (`dotnet watch run --non-interactive`) only makes
   `devstack hot-reload <name> on` possible; the service still builds by

@@ -1028,6 +1028,22 @@ impl LaneRun {
                         )
                     })
                     .collect(),
+                // The lane's profile caps single containers (#666); the
+                // node's limit above holds where it is tighter.
+                limits: self
+                    .profile
+                    .as_deref()
+                    .and_then(|p| stack.profiles.get(p))
+                    .map(|p| {
+                        let prefix = format!("compose.{name}.");
+                        p.limits
+                            .iter()
+                            .filter_map(|(k, l)| {
+                                k.strip_prefix(&prefix).map(|s| (s.to_string(), *l))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let text = devstack_compose::node_overlay(&ran, &mirror.project, &self.slot, &options)
                 .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;

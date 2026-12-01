@@ -8,7 +8,7 @@
 //! `ps --format json` prints one JSON object per line, with `Publishers`.
 
 pub mod engine;
-use devstack_config::model::{AnnouncedPort, ComposeGroup};
+use devstack_config::model::{AnnouncedPort, ComposeGroup, Limit};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -1218,6 +1218,62 @@ pub struct NodeOptions {
     /// The image name a service with `build` is built as: one the node
     /// chose, so another lane cannot name it.
     pub build_images: BTreeMap<String, String>,
+    /// The hard limits the lane's profile gives single containers, by
+    /// service (#666); with `memory`/`cpus` the tighter one holds.
+    pub limits: BTreeMap<String, Limit>,
+}
+
+/// The smaller of two limits, either may be missing.
+fn tighter<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b < a { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The lines of a service's overlay that set its limits; none without one.
+/// One place for them: Compose refuses `mem_limit` beside a different
+/// `deploy.resources.limits.memory`, so the files' own go.
+fn limit_lines(memory: Option<u64>, cpus: Option<f64>, pids: Option<u32>) -> Vec<String> {
+    if memory.is_none() && cpus.is_none() && pids.is_none() {
+        return Vec::new();
+    }
+    let mut body = vec![
+        "    mem_limit: !reset null".to_string(),
+        "    memswap_limit: !reset null".to_string(),
+        "    cpus: !reset null".to_string(),
+        "    pids_limit: !reset null".to_string(),
+        "    deploy:\n      resources:\n        limits:".to_string(),
+    ];
+    if let Some(m) = memory {
+        // A string with its unit: Compose takes no bare number here.
+        body.push(format!("          memory: \"{m}b\""));
+    }
+    if let Some(c) = cpus {
+        body.push(format!("          cpus: {}", quote(&format!("{c:.2}"))));
+    }
+    if let Some(p) = pids {
+        body.push(format!("          pids: {p}"));
+    }
+    body
+}
+
+/// The overlay that gives a tree's containers the hard limits of its
+/// profile (#666), by service; `None` without one. The tree adds it after
+/// its other Compose files.
+pub fn limits_overlay(limits: &BTreeMap<String, Limit>) -> Option<String> {
+    let mut o = Overlay::default();
+    for (name, l) in limits {
+        let body = limit_lines(l.memory, l.cpus, None);
+        if !body.is_empty() {
+            o.services.insert(name.clone(), body);
+        }
+    }
+    (!o.services.is_empty()).then(|| {
+        o.render_with(
+            "# Written by devstack: the hard limits of the profile this tree runs with.\n# Do not edit; it is written again at every start.\n".into(),
+        )
+    })
 }
 
 /// The overlay for a lane on a node (ADR-0025): as [`lane_overlay`], but
@@ -1234,25 +1290,12 @@ pub fn node_overlay(
     let mut o = overlay(model, project, lane, None, &[], &options.own_networks, &[])?;
     for (name, svc) in &model.services {
         let body = o.services.entry(name.clone()).or_default();
-        if options.memory.is_some() || options.cpus.is_some() || options.pids.is_some() {
-            // One place for the limits: Compose refuses `mem_limit` beside a
-            // different `deploy.resources.limits.memory`.
-            body.push("    mem_limit: !reset null".into());
-            body.push("    memswap_limit: !reset null".into());
-            body.push("    cpus: !reset null".into());
-            body.push("    pids_limit: !reset null".into());
-            body.push("    deploy:\n      resources:\n        limits:".into());
-            if let Some(m) = options.memory {
-                // A string with its unit: Compose takes no bare number here.
-                body.push(format!("          memory: \"{m}b\""));
-            }
-            if let Some(c) = options.cpus {
-                body.push(format!("          cpus: {}", quote(&format!("{c:.2}"))));
-            }
-            if let Some(p) = options.pids {
-                body.push(format!("          pids: {p}"));
-            }
-        }
+        // The node's limit of every container and the profile's of this one
+        // (#666): the tighter of the two.
+        let own = options.limits.get(name).copied().unwrap_or_default();
+        let memory = tighter(options.memory, own.memory);
+        let cpus = tighter(options.cpus, own.cpus);
+        body.extend(limit_lines(memory, cpus, options.pids));
         if svc.build.is_some() {
             if options.build_offline {
                 body.push("    build:\n      network: none".into());
@@ -2313,6 +2356,47 @@ mod tests {
             !y.contains("proxy"),
             "someone else's network stays as it is: {y}"
         );
+    }
+
+    #[test]
+    fn a_profiles_limits_cap_single_containers() {
+        // A tree on this machine: only the limited container gets lines,
+        // and the files' own `mem_limit`/`cpus` go (#666).
+        let limits: BTreeMap<String, Limit> = [(
+            "db".to_string(),
+            Limit {
+                cpus: Some(4.0),
+                memory: Some(8 << 30),
+            },
+        )]
+        .into();
+        let y = limits_overlay(&limits).unwrap();
+        assert!(y.contains("\"db\":\n    mem_limit: !reset null"), "{y}");
+        assert!(
+            y.contains("memory: \"8589934592b\"") && y.contains("cpus: \"4.00\""),
+            "{y}"
+        );
+        assert!(limits_overlay(&BTreeMap::new()).is_none());
+        // On a node: the tighter of the node's limit and the profile's.
+        let model = parse_config(r#"{"services":{"db":{},"web":{}}}"#).unwrap();
+        let o = NodeOptions {
+            memory: Some(4 << 30),
+            cpus: Some(8.0),
+            limits,
+            ..NodeOptions::default()
+        };
+        let y = node_overlay(&model, "shop-ab12", "ab12", &o).unwrap();
+        let db = &y[y.find("\"db\"").unwrap()..y.find("\"web\"").unwrap()];
+        let web = &y[y.find("\"web\"").unwrap()..];
+        assert!(
+            db.contains("memory: \"4294967296b\""),
+            "the node's is tighter: {y}"
+        );
+        assert!(
+            db.contains("cpus: \"4.00\""),
+            "the profile's is tighter: {y}"
+        );
+        assert!(web.contains("cpus: \"8.00\""), "{y}");
     }
 
     #[test]

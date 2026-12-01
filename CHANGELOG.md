@@ -20,6 +20,14 @@ and listed with their assets on the
   profile that changes a service's `kind` takes nothing of the base's old
   kind (`run`, `build`, ...). A missing base or a circle is an error of
   `devstack check`. Needs `requires = "0.56.0"`.
+- **A profile caps single containers** (#666), for a comparison under equal
+  conditions: `[profiles.load-a.limits] "compose.app.db" = { cpus = 4,
+  memory = "8G" }` gives that container Compose's
+  `deploy.resources.limits` when the tree starts with the profile, on this
+  machine and in a lane on a node (where the node's own limit holds if it
+  is tighter). `extends` passes limits on; `devstack top` and the
+  dashboard's usage show the limit beside what the container uses. Needs
+  `requires = "0.56.0"`.
 
 ### Changed
 

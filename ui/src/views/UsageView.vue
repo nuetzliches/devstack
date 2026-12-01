@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { bytes, percent } from '@/lib/format';
 import { useSort } from '@/lib/sort';
 import { useStack } from '@/stores/stack';
+import type { UsageLimit } from '@/api/types';
 import Sparkline from '@/components/Sparkline.vue';
 import LaneUsage from '@/components/LaneUsage.vue';
 import StoreCard from '@/components/StoreCard.vue';
@@ -14,7 +15,7 @@ const u = computed(() => stack.usage);
 type Kind = 'service' | 'container' | 'builds' | 'group';
 const filter = ref<'all' | Kind>('all');
 
-type Row = { key: string; name: string; kind: Kind; sub?: string; cpu: number; memory: number; processes?: number; to?: object };
+type Row = { key: string; name: string; kind: Kind; sub?: string; cpu: number; memory: number; processes?: number; to?: object; limit?: UsageLimit };
 
 const rows = computed<Row[]>(() => {
   const r = u.value;
@@ -23,7 +24,7 @@ const rows = computed<Row[]>(() => {
   for (const s of r.services)
     out.push({ key: `svc:${s.name}`, name: s.name, kind: 'service', cpu: s.cpu, memory: s.memory, processes: s.processes, to: { name: 'service', params: { stack: stack.id ?? '', name: s.name } } });
   out.push({ key: 'builds', name: 'builds', kind: 'builds', sub: 'all build jobs', cpu: r.builds.cpu, memory: r.builds.memory, processes: r.builds.processes });
-  for (const c of r.containers) out.push({ key: `ctr:${c.group}/${c.service}`, name: c.service, kind: 'container', sub: c.group, cpu: c.cpu, memory: c.memory });
+  for (const c of r.containers) out.push({ key: `ctr:${c.group}/${c.service}`, name: c.service, kind: 'container', sub: c.group, cpu: c.cpu, memory: c.memory, limit: c.limit });
   for (const g of r.groups) {
     const label = stack.view?.groups.find((x) => x.name === g.name)?.label;
     out.push({ key: `grp:${g.name}`, name: label ?? g.name, kind: 'group', sub: label ? g.name : undefined, cpu: g.cpu, memory: g.memory });
@@ -113,9 +114,15 @@ const filters: { v: 'all' | Kind; label: string }[] = [
                     <span v-if="r.sub" class="faint rsub">{{ r.sub }}</span>
                   </td>
                   <td class="hide-sm"><span class="pill sm" :class="{ accent: r.kind === 'service', info: r.kind === 'container', warn: r.kind === 'builds' }">{{ kindLabel[r.kind] }}</span></td>
-                  <td class="num">{{ percent(r.cpu) }}</td>
+                  <td class="num">
+                    {{ percent(r.cpu) }}
+                    <span v-if="r.limit?.cpus" class="faint limit" data-testid="usage-limit-cpu" :title="`The profile caps it at ${r.limit.cpus} cores`">of {{ percent(r.limit.cpus * 100) }}</span>
+                  </td>
                   <td class="hide-md spark-cell"><Sparkline :values="cpuSeries(r.key)" :width="120" :height="24" :min-max="r.kind === 'builds' ? 50 : 5" /></td>
-                  <td class="num">{{ bytes(r.memory) }}</td>
+                  <td class="num">
+                    {{ bytes(r.memory) }}
+                    <span v-if="r.limit?.memory" class="faint limit" data-testid="usage-limit-memory" title="The profile caps its memory here">of {{ bytes(r.limit.memory) }}</span>
+                  </td>
                   <td class="hide-md spark-cell"><Sparkline :values="memSeries(r.key)" :width="120" :height="24" :min-max="4 * 1024 * 1024" :zero-based="false" color="var(--ok)" /></td>
                   <td class="num hide-sm">{{ r.processes ?? '—' }}</td>
                 </tr>
@@ -139,6 +146,11 @@ const filters: { v: 'all' | Kind; label: string }[] = [
 </template>
 
 <style scoped>
+/* A container's cap from the profile, under what it uses. */
+.limit {
+  display: block;
+  font-size: 11px;
+}
 /* Two columns: the lanes and the processes on the left, the store on the
    right beside both. One column, in the page's order, where the store is
    not there or no longer fits beside them. */

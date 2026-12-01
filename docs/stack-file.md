@@ -1210,7 +1210,7 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
 - **What it may set:** `workers`, `data` (`keep`, the default, or
   `fresh`), `env` (for every service and every command's `exec` steps, with
   the placeholders a command has: no `{port}`, `{artifact}` or
-  `{is_main}`), `autostart`, `skip` (below), `command` (one of `[commands]`), `need` (as
+  `{is_main}`), `autostart`, `skip` (below), `limits` (below), `command` (one of `[commands]`), `need` (as
   `[lanes.need]`, each part the larger of the two; a lane with the profile
   is measured on its own, its runs are the profile's), and
   per service `kind`, `build`, `output`, `run`, `stop`, `spa`, `forward`,
@@ -1262,6 +1262,29 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
   is no profile and profiles that extend each other in a circle are errors.
   `devstack check` checks each profile as the stack its whole chain makes.
   A file with `extends` or `unskip` should say `requires = "0.56.0"`.
+- **`limits`** (#666) caps single containers, where `need` is only a floor
+  for placement: for a comparison under equal conditions (two engines for
+  the same application, each with the budget of its production host).
+
+  ```toml
+  [profiles.load-a.limits]
+  "compose.app.sql" = { cpus = 4, memory = "8G" }
+
+  [profiles.load-b.limits]
+  "compose.app.pg" = { cpus = 4, memory = "8G" }
+  ```
+
+  A key names one container the group starts (`compose.<group>.<service>`);
+  `cpus` is a number of cores above 0, `memory` a size as in `need`, at
+  least one of the two. The tree's start gives the container Compose's
+  `deploy.resources.limits` in an overlay of its own, after the other files
+  (its `mem_limit` and `cpus` from the files go); a lane on a node has the
+  node's limit per container too, and the tighter one holds. A changed limit
+  takes effect at the next start of the tree, which recreates the
+  container. `extends` takes a base's `limits` entry by entry, a profile's
+  own entry for a container replaces the base's. `devstack top` and the
+  dashboard's usage show the limit beside what the container uses. A file
+  with `limits` should say `requires = "0.56.0"`.
 - **Another `kind` drops what only the old one takes:** a dev server made
   `static` loses its `run` and `stop` (unless the profile gives them), `rebuild` and
   `restart_on`; a `devserver` or `tool` loses `build` and `output`; `spa`

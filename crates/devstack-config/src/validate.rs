@@ -1527,28 +1527,26 @@ pub fn warnings(stack: &Stack) -> Vec<Issue> {
             });
         }
     }
-    // A profile that extends another (#661): an older devstack fails on it.
-    let extends = crate::version_order(crate::EXTENDS_SINCE);
-    if stack
-        .stack
-        .requires
-        .as_deref()
-        .is_none_or(|r| crate::version_order(r) < extends)
-    {
-        for (name, p) in &stack.profiles {
-            for (key, set) in [
-                ("extends", !p.extends.is_empty()),
-                ("unskip", !p.unskip.is_empty()),
-            ] {
-                if set {
-                    out.push(Issue {
-                        path: format!("profiles.{name}.{key}"),
-                        message: format!(
-                            "a devstack before {v} does not know this key and fails on it with \"unknown field\": `requires = \"{v}\"` makes it ask to be updated instead",
-                            v = crate::EXTENDS_SINCE
-                        ),
-                    });
-                }
+    // A profile that extends another (#661) or limits containers (#666): an
+    // older devstack fails on it.
+    for (name, p) in &stack.profiles {
+        for (key, set, since) in [
+            ("extends", !p.extends.is_empty(), crate::EXTENDS_SINCE),
+            ("unskip", !p.unskip.is_empty(), crate::EXTENDS_SINCE),
+            ("limits", !p.limits.is_empty(), crate::LIMITS_SINCE),
+        ] {
+            let older = stack
+                .stack
+                .requires
+                .as_deref()
+                .is_none_or(|r| crate::version_order(r) < crate::version_order(since));
+            if set && older {
+                out.push(Issue {
+                    path: format!("profiles.{name}.{key}"),
+                    message: format!(
+                        "a devstack before {since} does not know this key and fails on it with \"unknown field\": `requires = \"{since}\"` makes it ask to be updated instead"
+                    ),
+                });
             }
         }
     }
