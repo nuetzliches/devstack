@@ -145,7 +145,11 @@ pub struct HookDetail {
     pub once: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<String>,
-    /// The start of its text.
+    /// The tool of `upstream` it calls on each event, instead of a text
+    /// (#672).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The start of its text; for a tool hook, what it calls.
     pub preview: String,
     /// The agents that get it, by name.
     pub agents: Vec<String>,
@@ -171,7 +175,11 @@ fn hook_details(
         index
             .agents
             .iter()
-            .filter(|a| event != Event::SessionEnd || crate::agenthooks::has_session_end(a))
+            .filter(|a| match event {
+                Event::SessionEnd => crate::agenthooks::has_session_end(a),
+                Event::Stop => crate::agenthooks::has_stop(a),
+                _ => true,
+            })
             .map(|a| {
                 devstack_skills::agents::get(a)
                     .map(|x| x.name.clone())
@@ -184,7 +192,13 @@ fn hook_details(
         .iter()
         .filter(|h| h.pool == pool && h.set == set && h.skill == skill)
         .map(|h| {
+            // A tool hook calls through the hub: an upstream the agent has
+            // of its own does not do for it (#672).
+            let tool = h.hook.tool.is_some();
             let there = h.hook.upstream.as_deref().is_none_or(|u| {
+                if tool {
+                    return crate::upstreams::Upstreams::pool_accepted(dir, pool, u);
+                }
                 crate::agenthooks::upstream_there(dir, pool, u, &|| {
                     index
                         .agents
@@ -193,7 +207,17 @@ fn hook_details(
                         .collect()
                 })
             });
-            let text = &h.hook.context;
+            let text = match &h.hook.tool {
+                Some(t) => format!(
+                    "Calls the tool `{t}` of `{}`; {}",
+                    h.hook.upstream.as_deref().unwrap_or_default(),
+                    match h.hook.event {
+                        Event::Stop | Event::SessionEnd => "nothing reaches the agent",
+                        _ => "its answer is the text",
+                    }
+                ),
+                None => h.hook.context.clone(),
+            };
             let mut preview: String = text.chars().take(PREVIEW).collect();
             if text.chars().count() > PREVIEW {
                 preview.push('…');
@@ -207,14 +231,17 @@ fn hook_details(
                     Once::Match => "match",
                 },
                 upstream: h.hook.upstream.clone(),
+                tool: h.hook.tool.clone(),
                 preview,
                 agents: agents(h.hook.event),
                 applies: there,
                 why: (!there).then(|| {
-                    format!(
-                        "the upstream `{}` is neither accepted nor set up in an agent",
-                        h.hook.upstream.as_deref().unwrap_or_default()
-                    )
+                    let u = h.hook.upstream.as_deref().unwrap_or_default();
+                    if tool {
+                        format!("the upstream `{u}` is not accepted: its tool is called through devstack")
+                    } else {
+                        format!("the upstream `{u}` is neither accepted nor set up in an agent")
+                    }
                 }),
             }
         })

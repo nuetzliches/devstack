@@ -35,7 +35,15 @@ const eventWords: Record<FlowNode['hook']['event'], string> = {
   'prompt-submit': 'when you send a prompt that matches',
   'lane-stop': 'when a lane stops (in the output of the stop)',
   'session-end': 'at the end of a session, given at the next start',
+  stop: 'at the end of each answer',
 };
+/** When a tool hook calls (#672): every event, not on a match. */
+function when(n: FlowNode): string {
+  if (!n.hook.tool) return eventWords[n.hook.event];
+  if (n.hook.event === 'prompt-submit') return 'when you send a prompt';
+  if (n.hook.event === 'session-end') return 'when the session ends';
+  return eventWords[n.hook.event];
+}
 </script>
 
 <template>
@@ -71,7 +79,7 @@ const eventWords: Record<FlowNode['hook']['event'], string> = {
                   <span class="fired small" data-testid="skills-flow-fired">{{ n.hook.applies ? last(n) : 'not given: see why' }}</span>
                   <span :id="`tip-${n.key}`" role="tooltip" class="tip" data-testid="skills-flow-tip">
                     <span class="tip-title">{{ n.skill }} · hook {{ n.hook.index + 1 }}</span>
-                    <span class="tip-row"><span class="k">When</span><span>{{ eventWords[n.hook.event] }}</span></span>
+                    <span class="tip-row"><span class="k">When</span><span>{{ when(n) }}</span></span>
                     <span class="tip-row"><span class="k">Condition</span><span>{{ conditionText(n.hook) }}</span></span>
                     <span class="tip-row"><span class="k">How often</span><span>{{ onceText(n.hook) }}</span></span>
                     <span class="tip-row"><span class="k">Agents</span><span>{{ n.hook.event === 'lane-stop' ? 'every agent that reads the stop\'s output' : n.hook.agents.join(', ') || 'none switched on' }}</span></span>

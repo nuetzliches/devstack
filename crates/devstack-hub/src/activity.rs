@@ -425,6 +425,7 @@ mod tests {
                 once: Once::Session,
                 upstream: Some(upstream.into()),
                 context: "x".into(),
+                tool: None,
             },
         };
         let index = crate::agenthooks::Index {

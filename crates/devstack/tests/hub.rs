@@ -1574,6 +1574,38 @@ fn devstack_mcp_offers_and_calls_an_upstreams_tools_through_the_hub() {
     let _ = mcp.wait();
 }
 
+/// A skill's tool hook reaches the hub's `/hub/upstreams/hook` with the
+/// token only, and a pool upstream the member did not accept is refused as a
+/// tool result (#672).
+#[test]
+fn a_tool_hook_needs_the_token_and_an_accepted_upstream() {
+    let h = start();
+    let body = r#"{"pool":"team","name":"time-track","tool":"session_event","arguments":{"event":"stop"}}"#;
+    let post = |auth: &str| {
+        http(
+            h.port,
+            &format!(
+                "POST /hub/upstreams/hook HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}\r\n{body}",
+                h.port,
+                body.len()
+            ),
+        )
+    };
+    let (status, _, _) = post("");
+    assert_eq!(status, 401);
+    let (status, _, answer) = post(&format!("Authorization: Bearer {}\r\n", token(&h)));
+    assert_eq!(status, 200, "{answer}");
+    let v: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(v["isError"], true, "{v}");
+    assert!(
+        v["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not accepted"),
+        "{v}"
+    );
+}
+
 /// An upstream that takes the connection and never answers does not hold
 /// up `initialize`: devstack's own instructions go out alone, in seconds.
 #[test]

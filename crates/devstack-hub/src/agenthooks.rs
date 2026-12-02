@@ -20,7 +20,7 @@
 //!   any error it prints nothing.
 
 use crate::activity::{HookRef, Record, tree_of};
-use devstack_node::hooks::{Event, Hook, Once};
+use devstack_node::hooks::{Event, Hook, MAX_CONTEXT, Once};
 use devstack_skills::agents::{Agent, HookFormat};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -93,18 +93,33 @@ pub fn read_index(state: &Path) -> Index {
 }
 
 /// The events an agent's configuration can carry an entry for.
-const AGENT_EVENTS: [Event; 3] = [Event::SessionStart, Event::PromptSubmit, Event::SessionEnd];
+const AGENT_EVENTS: [Event; 4] = [
+    Event::SessionStart,
+    Event::PromptSubmit,
+    Event::SessionEnd,
+    Event::Stop,
+];
 
 /// An event's name in an agent's configuration; `None`: the agent has no
 /// such event. `lane-stop` is no agent's: its texts follow `devstack lane
-/// stop`'s output. Codex documents no end of a session (#462).
+/// stop`'s output. Codex documented no end of a session (#462). Both call
+/// `Stop` at the end of each answer (#672); Codex wants JSON or nothing on
+/// stdout there, and the dispatcher prints nothing.
 fn event_name(format: HookFormat, e: Event) -> Option<&'static str> {
     match (format, e) {
         (HookFormat::Claude | HookFormat::Codex, Event::SessionStart) => Some("SessionStart"),
         (HookFormat::Claude | HookFormat::Codex, Event::PromptSubmit) => Some("UserPromptSubmit"),
+        (HookFormat::Claude | HookFormat::Codex, Event::Stop) => Some("Stop"),
         (HookFormat::Claude, Event::SessionEnd) => Some("SessionEnd"),
         (HookFormat::Codex, Event::SessionEnd) | (_, Event::LaneStop) => None,
     }
+}
+
+/// Whether the agent `id` reports the end of each answer (`stop`).
+pub fn has_stop(id: &str) -> bool {
+    devstack_skills::agents::get(id)
+        .and_then(|a| a.hooks.as_ref())
+        .is_some_and(|h| event_name(h.format, Event::Stop).is_some())
 }
 
 /// Whether the agent `id` reports the end of a session (`session-end`).
@@ -316,6 +331,12 @@ struct Input {
     /// and recorded for the timeline (its path only).
     #[serde(default, alias = "transcriptPath")]
     transcript_path: Option<String>,
+    /// The model, where the agent says it (Codex on every event, Claude
+    /// Code on some session starts): a string, or an object with an `id`.
+    #[serde(default)]
+    model: Option<Value>,
+    #[serde(default)]
+    effort: Option<Value>,
 }
 
 /// The end of a session, kept for the next start in its working tree.
@@ -339,7 +360,13 @@ pub struct Lookup<'a> {
     pub accepted: &'a dyn Fn(&str, &str, Option<&Path>) -> bool,
     /// Where an error goes (the hub's diagnostic log).
     pub warn: &'a dyn Fn(String),
+    /// Call the tool of a pool's upstream (pool, name, tool, arguments)
+    /// through a hub that runs: the text of its answer, or why not (#672).
+    pub call: &'a CallTool<'a>,
 }
+
+/// Calls a pool upstream's tool: (pool, name, tool, arguments) → its text.
+pub type CallTool<'a> = dyn Fn(&str, &str, &str, Value) -> Result<String, String> + 'a;
 
 /// The texts of the hooks of `event` that apply to the agent `agent` in
 /// the session `input` describes, joined; empty when none (or on any
@@ -361,10 +388,23 @@ pub fn run(event: Event, agent: &str, input: &str, at: &Lookup<'_>) -> String {
     }
     let cwd = input.cwd.as_deref().map(PathBuf::from);
     let mut origin: Option<Option<String>> = None;
-    if event == Event::SessionEnd {
-        if let Some(refs) = end(agent, &input, &index, cwd.as_deref(), at) {
+    // No text reaches the agent at these: the tools are told, and the end
+    // is kept for the next start.
+    if matches!(event, Event::SessionEnd | Event::Stop) {
+        if event == Event::SessionEnd
+            && let Some(refs) = end(agent, &input, &index, cwd.as_deref(), at)
+        {
             record(at, event, agent, &input, cwd.as_deref(), refs, true);
         }
+        call_tools(
+            event,
+            agent,
+            &input,
+            &index,
+            cwd.as_deref(),
+            &mut origin,
+            at,
+        );
         return String::new();
     }
     let session = input
@@ -388,7 +428,11 @@ pub fn run(event: Event, agent: &str, input: &str, at: &Lookup<'_>) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut refs: Vec<HookRef> = Vec::new();
     let before = given.len();
-    for h in index.hooks.iter().filter(|h| h.hook.event == event) {
+    for h in index
+        .hooks
+        .iter()
+        .filter(|h| h.hook.event == event && h.hook.tool.is_none())
+    {
         if !applies(h, cwd.as_deref(), &mut origin, at) {
             continue;
         }
@@ -415,6 +459,19 @@ pub fn run(event: Event, agent: &str, input: &str, at: &Lookup<'_>) -> String {
         && let Some(texts) = ended(agent, &index, cwd, &mut origin, at, &mut refs)
     {
         out.push(texts);
+    }
+    // The tools after the skills' texts: what they answer is a hook's text.
+    for (h, text) in call_tools(
+        event,
+        agent,
+        &input,
+        &index,
+        cwd.as_deref(),
+        &mut origin,
+        at,
+    ) {
+        out.push(text);
+        refs.push(h.reference());
     }
     // A session's start always, to know the session; a prompt only when it
     // was given something.
@@ -456,6 +513,105 @@ fn applies(
         }
     }
     true
+}
+
+/// Call the tool of each tool hook of `event` that applies (#672), in the
+/// order of the index; the hooks whose tool answered with a text, and the
+/// text, trimmed and cut to [`MAX_CONTEXT`]. A failed call gives nothing
+/// and goes to the diagnostic log.
+///
+/// What the upstream is told is only this: the event, the session, the
+/// agent, the working tree's `origin`, the model and the effort. Never the
+/// prompt, the transcript or a local path (review card on #672, point 2).
+fn call_tools<'i>(
+    event: Event,
+    agent: &str,
+    input: &Input,
+    index: &'i Index,
+    cwd: Option<&Path>,
+    origin: &mut Option<Option<String>>,
+    at: &Lookup<'_>,
+) -> Vec<(&'i Entry, String)> {
+    let mut out = Vec::new();
+    let mut args: Option<Value> = None;
+    for h in &index.hooks {
+        let (Some(tool), Some(upstream)) = (&h.hook.tool, &h.hook.upstream) else {
+            continue;
+        };
+        if h.hook.event != event || !applies(h, cwd, origin, at) {
+            continue;
+        }
+        let args = args
+            .get_or_insert_with(|| {
+                let repo = origin
+                    .get_or_insert_with(|| cwd.and_then(|c| (at.origin)(c)))
+                    .clone();
+                tool_args(event, agent, input, repo)
+            })
+            .clone();
+        match (at.call)(&h.pool, upstream, tool, args) {
+            Ok(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    out.push((h, text.chars().take(MAX_CONTEXT).collect()));
+                }
+            }
+            Err(e) => (at.warn)(format!("{upstream}__{tool}: {e}")),
+        }
+    }
+    out
+}
+
+/// The arguments of a tool hook's call.
+fn tool_args(event: Event, agent: &str, input: &Input, repo: Option<String>) -> Value {
+    let mut a = serde_json::Map::new();
+    a.insert("event".into(), event.as_str().into());
+    a.insert("agent".into(), agent.into());
+    if let Some(s) = input.session_id.as_deref().filter(|s| !s.is_empty()) {
+        a.insert("session".into(), s.into());
+    }
+    if let Some(r) = repo {
+        a.insert("repo".into(), r.into());
+    }
+    let model = input
+        .model
+        .as_ref()
+        .and_then(|m| m.as_str().or_else(|| m["id"].as_str()))
+        .map(str::to_string)
+        .or_else(|| input.transcript_path.as_deref().and_then(transcript_model));
+    if let Some(m) = model {
+        a.insert("model".into(), m.into());
+    }
+    let effort = input
+        .effort
+        .as_ref()
+        .and_then(|e| e.as_str().or_else(|| e["level"].as_str()))
+        .map(str::to_string)
+        .or_else(|| std::env::var("CLAUDE_EFFORT").ok())
+        .filter(|e| !e.is_empty());
+    if let Some(e) = effort {
+        a.insert("effort".into(), e.into());
+    }
+    Value::Object(a)
+}
+
+/// How much of a transcript's end is read for its model.
+const TRANSCRIPT_TAIL: u64 = 256 * 1024;
+
+/// The model of the last answer in the transcript at `path` (JSON lines):
+/// the last `"model":"…"` key in its tail. A string inside a message has
+/// its quotes escaped, so only a key matches; `<synthetic>` is no model.
+fn transcript_model(path: &str) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(TRANSCRIPT_TAIL)))
+        .ok()?;
+    let mut buf = Vec::new();
+    f.take(TRANSCRIPT_TAIL).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let re = regex::Regex::new(r#""model"\s*:\s*"([^"\\<]{1,100})""#).expect("valid");
+    re.captures_iter(&text).last().map(|c| c[1].to_string())
 }
 
 /// The file that keeps the end of `agent`'s last session in `tree`.
@@ -507,7 +663,7 @@ fn end(
     let refs: Vec<HookRef> = index
         .hooks
         .iter()
-        .filter(|h| h.hook.event == Event::SessionEnd)
+        .filter(|h| h.hook.event == Event::SessionEnd && h.hook.tool.is_none())
         .filter(|h| applies(h, Some(cwd), &mut origin, at))
         .map(Entry::reference)
         .collect();
@@ -547,7 +703,7 @@ fn ended(
     let given: Vec<&Entry> = index
         .hooks
         .iter()
-        .filter(|h| h.hook.event == Event::SessionEnd)
+        .filter(|h| h.hook.event == Event::SessionEnd && h.hook.tool.is_none())
         .filter(|h| applies(h, Some(cwd), origin, at))
         .collect();
     if given.is_empty() {
@@ -583,7 +739,7 @@ pub fn texts_for(event: Event, cwd: &Path, at: &Lookup<'_>) -> String {
     let given: Vec<&Entry> = index
         .hooks
         .iter()
-        .filter(|h| h.hook.event == event)
+        .filter(|h| h.hook.event == event && h.hook.tool.is_none())
         .filter(|h| applies(h, Some(cwd), &mut origin, at))
         .collect();
     if !given.is_empty() {
@@ -669,7 +825,74 @@ fn here<R>(event: Event, agent: &str, f: impl FnOnce(&Lookup<'_>) -> R) -> R {
                 serde_json::json!({ "event": event.as_str(), "agent": agent, "error": error }),
             );
         },
+        call: &call_through_hub,
     })
+}
+
+/// How long a tool hook's call may take, the hub's proof included: the
+/// agent gives the whole dispatcher [`TIMEOUT`] seconds.
+const CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Call `tool` of the upstream `name` of `pool` through the hub, which holds
+/// the member's login, if it runs: it is never started for a hook (review
+/// card on #672, point 5).
+fn call_through_hub(
+    pool: &str,
+    name: &str,
+    tool: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    let port = crate::port();
+    if crate::who_answers(port) != crate::Listener::Ours {
+        return Err("the hub does not run".into());
+    }
+    let token = devstack_daemon::token::load()
+        .filter(|t| !t.is_empty())
+        .ok_or("no token")?;
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(CALL_WITHIN))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let body =
+        serde_json::json!({ "pool": pool, "name": name, "tool": tool, "arguments": arguments });
+    let mut r = agent
+        .post(&format!("http://127.0.0.1:{port}/hub/upstreams/hook"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("X-Devstack-Client", "hook")
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .map_err(|e| e.to_string())?;
+    let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    if r.status() != 200 {
+        return Err(format!("the hub answered {}: {text}", r.status()));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    result_text(&v)
+}
+
+/// The text of a tool's result (`CallToolResult`); its text as the error
+/// when the tool says it failed.
+fn result_text(v: &Value) -> Result<String, String> {
+    let text = v["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if v["isError"] == true {
+        Err(if text.is_empty() {
+            "the tool failed".into()
+        } else {
+            text
+        })
+    } else {
+        Ok(text)
+    }
 }
 
 #[cfg(test)]
@@ -698,6 +921,7 @@ mod tests {
             },
             upstream: None,
             context: context.into(),
+            tool: None,
         }
     }
 
@@ -821,6 +1045,7 @@ mod tests {
             },
             accepted: &|_, _, _| true,
             warn: &|e| panic!("{e}"),
+            call: &|_, _, _, _| panic!("no tool hook here"),
         };
         let input = |sid: &str, cwd: &Path| {
             serde_json::json!({
@@ -896,6 +1121,7 @@ mod tests {
             },
             accepted: &|_, name, _| name == "timetrack" && accepted.get(),
             warn: &|e| panic!("{e}"),
+            call: &|_, _, _, _| panic!("no tool hook here"),
         };
         let shop_tree = Path::new("/src/shop");
         for _ in 0..2 {
@@ -1029,6 +1255,7 @@ mod tests {
             },
             accepted: &|pool, name, _| pool == "default" && name == "timetrack" && accepted.get(),
             warn: &|e| panic!("{e}"),
+            call: &|_, _, _, _| panic!("no tool hook here"),
         };
         let start = |sid: &str, cwd: &str, source: &str| {
             let input = serde_json::json!({ "session_id": sid, "cwd": cwd, "source": source });
@@ -1090,6 +1317,205 @@ mod tests {
         assert!(
             !text.contains("Ticket checklist") && !text.contains("ABC-12"),
             "{text}"
+        );
+    }
+
+    fn tool_hook(event: Event) -> Hook {
+        Hook {
+            event,
+            pattern: None,
+            once: Once::Session,
+            upstream: Some("timetrack".into()),
+            context: String::new(),
+            tool: Some("session_event".into()),
+        }
+    }
+
+    /// A tool hook calls its upstream's tool on every event, with what the
+    /// card allows and nothing else; its answer is the text on a prompt,
+    /// nothing reaches the agent at `stop` and `session-end`, and a failure
+    /// gives nothing (#672).
+    #[test]
+    fn a_tool_hook_calls_its_upstream_on_every_event() {
+        let st = tempfile::tempdir().unwrap();
+        let transcript = st.path().join("t.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","message":{"content":"say \"model\":\"fake\""}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[]}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"model":"<synthetic>","content":[]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let text = entry("timer", hook(Event::PromptSubmit, None, "Work in a lane."));
+        let index = Index {
+            hooks: vec![
+                entry("timer", tool_hook(Event::PromptSubmit)),
+                text,
+                entry("timer", tool_hook(Event::Stop)),
+                entry("timer", tool_hook(Event::SessionEnd)),
+            ],
+            agents: vec!["claude-code".into()],
+            without: Vec::new(),
+        };
+        std::fs::write(st.path().join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        let calls: std::cell::RefCell<Vec<(String, String, String, Value)>> = Default::default();
+        let answer: std::cell::RefCell<Result<String, String>> =
+            std::cell::RefCell::new(Ok("  Timer 1 runs.  ".into()));
+        let warned: std::cell::RefCell<Vec<String>> = Default::default();
+        let accepted = std::cell::Cell::new(true);
+        let at = Lookup {
+            state: st.path(),
+            origin: &|p| {
+                p.ends_with("shop")
+                    .then(|| "git@github.com:acme/shop.git".into())
+            },
+            accepted: &|_, name, _| name == "timetrack" && accepted.get(),
+            warn: &|e| warned.borrow_mut().push(e),
+            call: &|pool, name, tool, args| {
+                calls
+                    .borrow_mut()
+                    .push((pool.into(), name.into(), tool.into(), args));
+                answer.borrow().clone()
+            },
+        };
+        let input = |prompt: &str| {
+            serde_json::json!({
+                "session_id": "s1",
+                "cwd": "/src/shop",
+                "prompt": prompt,
+                "transcript_path": transcript,
+            })
+            .to_string()
+        };
+        // Every prompt, after the skills' texts, not once.
+        for _ in 0..2 {
+            let out = run(
+                Event::PromptSubmit,
+                "claude-code",
+                &input("secret plan"),
+                &at,
+            );
+            assert!(out.ends_with("Timer 1 runs."), "{out}");
+        }
+        assert_eq!(
+            run(Event::PromptSubmit, "claude-code", &input("x"), &at),
+            "Timer 1 runs."
+        );
+        let (pool, name, tool, args) = calls.borrow()[0].clone();
+        assert_eq!(
+            (pool.as_str(), name.as_str(), tool.as_str()),
+            ("default", "timetrack", "session_event")
+        );
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "event": "prompt-submit",
+                "agent": "claude-code",
+                "session": "s1",
+                "repo": "git@github.com:acme/shop.git",
+                "model": "claude-opus-5-5",
+            })
+            .as_object()
+            .map(|o| {
+                let mut o = o.clone();
+                if let Ok(e) = std::env::var("CLAUDE_EFFORT")
+                    && !e.is_empty()
+                {
+                    o.insert("effort".into(), e.into());
+                }
+                Value::Object(o)
+            })
+            .unwrap()
+        );
+        // Never the prompt, the transcript or a local path.
+        let sent = calls
+            .borrow()
+            .iter()
+            .map(|c| c.3.to_string())
+            .collect::<String>();
+        assert!(
+            !sent.contains("secret") && !sent.contains("t.jsonl") && !sent.contains("/src/"),
+            "{sent}"
+        );
+
+        // `stop` and `session-end`: called, nothing printed.
+        calls.borrow_mut().clear();
+        let codex = serde_json::json!({ "session_id": "s1", "cwd": "/src/shop", "model": "gpt-5.5", "effort": "high" });
+        assert_eq!(run(Event::Stop, "claude-code", &codex.to_string(), &at), "");
+        assert_eq!(
+            run(Event::SessionEnd, "claude-code", &codex.to_string(), &at),
+            ""
+        );
+        let events: Vec<String> = calls
+            .borrow()
+            .iter()
+            .map(|c| format!("{} {} {}", c.3["event"], c.3["model"], c.3["effort"]))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                r#""stop" "gpt-5.5" "high""#,
+                r#""session-end" "gpt-5.5" "high""#
+            ]
+        );
+
+        // A long answer is cut; a failed call gives nothing and is logged.
+        *answer.borrow_mut() = Ok("y".repeat(MAX_CONTEXT + 50));
+        let out = run(Event::PromptSubmit, "claude-code", &input("x"), &at);
+        assert_eq!(out.chars().count(), MAX_CONTEXT);
+        *answer.borrow_mut() = Err("the hub does not run".into());
+        assert_eq!(
+            run(Event::PromptSubmit, "claude-code", &input("x"), &at),
+            ""
+        );
+        assert!(
+            warned
+                .borrow()
+                .iter()
+                .any(|w| w.contains("the hub does not run"))
+        );
+
+        // The upstream not accepted: not called.
+        calls.borrow_mut().clear();
+        accepted.set(false);
+        assert_eq!(run(Event::Stop, "claude-code", &input("x"), &at), "");
+        assert!(calls.borrow().is_empty());
+    }
+
+    /// `stop` is Claude Code's and Codex's `Stop` (#672).
+    #[test]
+    fn the_end_of_an_answer_has_an_entry_for_both_agents() {
+        let d = tempfile::tempdir().unwrap();
+        for (file, format, agent) in [
+            ("settings.json", HookFormat::Claude, "claude-code"),
+            ("hooks.json", HookFormat::Codex, "codex"),
+        ] {
+            let f = d.path().join(file);
+            configure(&f, format, agent, &[Event::Stop]).unwrap();
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            assert_eq!(
+                v["hooks"]["Stop"][0]["hooks"][0]["command"],
+                format!("devstack hook stop --agent {agent}")
+            );
+        }
+        assert!(has_stop("claude-code") && has_stop("codex"));
+    }
+
+    #[test]
+    fn a_tools_result_gives_its_text_or_why_it_failed() {
+        let ok = serde_json::json!({ "content": [{ "type": "text", "text": "a" }, { "type": "image" }, { "type": "text", "text": "b" }] });
+        assert_eq!(result_text(&ok).unwrap(), "a\nb");
+        let bad =
+            serde_json::json!({ "content": [{ "type": "text", "text": "no" }], "isError": true });
+        assert_eq!(result_text(&bad).unwrap_err(), "no");
+        assert_eq!(
+            result_text(&serde_json::json!({ "isError": true })).unwrap_err(),
+            "the tool failed"
         );
     }
 }

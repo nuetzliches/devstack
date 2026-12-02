@@ -26,13 +26,20 @@ describe('the flow tab', () => {
   it('shows each hook in its phase, with a tooltip that says when, on what condition and how often', async () => {
     const { el, unmount } = await mount();
     const phases = [...el.querySelectorAll<HTMLElement>('[data-testid="skills-flow-phase"]')].map((p) => p.dataset.phase);
-    expect(phases).toEqual(['start', 'prompt', 'lane-stop', 'end']);
+    expect(phases).toEqual(['start', 'prompt', 'answer', 'lane-stop', 'end']);
     const start = el.querySelector<HTMLElement>('[data-key="default/core/work-session#0"]')!;
     const tip = start.querySelector('[data-testid="skills-flow-tip"]')!.textContent!;
     expect(tip).toContain('at the start of a session');
     expect(tip).toContain('the upstream timetrack is there');
     expect(tip).toContain('once a session');
     expect(start.querySelector('[data-testid="skills-flow-fired"]')!.textContent).toContain('given');
+    // A tool hook (#672): at the end of every answer, through the hub.
+    const answer = el.querySelector<HTMLElement>('[data-key="default/core/work-session#2"]')!;
+    const tool = answer.querySelector('[data-testid="skills-flow-tip"]')!.textContent!;
+    expect(tool).toContain('at the end of each answer');
+    expect(tool).toContain('at the end of every answer');
+    expect(tool).toContain('is accepted, and the hub runs');
+    expect(tool).toContain('Calls the tool `session_event`');
     unmount();
   });
 

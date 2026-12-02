@@ -1018,8 +1018,37 @@ names the ended session and its transcript. An end not followed by a start
 within a week is forgotten. Codex reports no end of a session and gets no
 `session-end` hooks; `devstack doctor` says so.
 
-A hook only gives text to the agent's context; no command of a pool runs on
-a member's machine. The text is 1 to 2000 characters, a skill has eight
+A hook can call a tool of its upstream instead of giving a text of its own
+(#672): a routine that must *act* on every prompt or at the end of every
+answer, such as a session's timer.
+
+```toml
+[[hook]]
+event = "prompt-submit"          # also "session-start", "stop" (end of each answer), "session-end"
+upstream = "timetrack"           # required: the pool's upstream whose tool it calls
+tool = "session_event"           # called on every such event; no `context`, `match` or `once`
+```
+
+devstack's hook command calls the tool through the member's hub, under the
+member's login, while the hub runs (it never starts one for a hook) and the
+member accepted the upstream; an upstream only set up in the agent does not
+do, its login is not devstack's. The tool gets `{event, session, agent,
+repo, model, effort}`: the event, the agent's session id, the agent, the
+working tree's `origin`, and the model and effort where the agent tells
+them; never the prompt, the transcript or a local path. On `session-start`
+and `prompt-submit`, the text of its answer goes into the context after the
+skills' texts, up to 2000 characters; on `stop` and `session-end` nothing
+reaches the agent. A call that fails or takes longer than two seconds gives
+nothing and goes to the hub's diagnostic log. `stop` is Claude Code's and
+Codex's `Stop`, and takes tool hooks only; a tool hook on `session-end` is
+called at the end itself, not at the next start. A hub before 0.57.0 skips
+a `stop` hook but leaves out all hooks of a skill with a `tool` on another
+event: give tool hooks a skill of their own while members run older
+releases.
+
+A hook only gives text to the agent's context, or calls a tool of an
+upstream the member accepted; no command of a pool runs on a member's
+machine. The text is 1 to 2000 characters, a skill has eight
 hooks at most, and a `hooks.toml` that is wrong (an unknown key, a pattern
 that is no regex, a file not in the skill, an event the coordinator does
 not know) leaves the skill out of the fetch, with why. A member's hub skips

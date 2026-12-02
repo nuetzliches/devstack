@@ -14,6 +14,18 @@
 //! A hook only adds text to the agent's context: no command of a pool runs
 //! on a member's machine. A hook of an event this devstack does not know (a
 //! newer one's) is skipped, the skill's other hooks stay (#462).
+//!
+//! A hook may call a tool of its upstream instead (#672):
+//!
+//! ```toml
+//! [[hook]]
+//! event = "stop"                   # or "session-start", "prompt-submit", "session-end"
+//! upstream = "tracker"             # required with `tool`
+//! tool = "session_event"           # called on every such event, through the hub
+//! ```
+//!
+//! The tool runs on the upstream's server, which the member accepted; what
+//! it returns on `session-start` and `prompt-submit` is the hook's text.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -43,6 +55,9 @@ pub enum Event {
     /// `devstack lane stop` (or the MCP tool `lane_stop`) stopped a lane:
     /// its text follows the command's output, for whoever ran it (#462).
     LaneStop,
+    /// The agent finished an answer. No text reaches the model there: tool
+    /// hooks only (#672).
+    Stop,
 }
 
 impl Event {
@@ -52,6 +67,7 @@ impl Event {
             Event::PromptSubmit => "prompt-submit",
             Event::SessionEnd => "session-end",
             Event::LaneStop => "lane-stop",
+            Event::Stop => "stop",
         }
     }
 
@@ -61,6 +77,7 @@ impl Event {
             "prompt-submit" => Some(Event::PromptSubmit),
             "session-end" => Some(Event::SessionEnd),
             "lane-stop" => Some(Event::LaneStop),
+            "stop" => Some(Event::Stop),
             _ => None,
         }
     }
@@ -91,7 +108,12 @@ struct Raw {
     context: Option<String>,
     #[serde(default)]
     context_file: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
 }
+
+/// At most this many characters a tool's name.
+const MAX_TOOL: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +134,13 @@ pub struct Hook {
     /// accepted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<String>,
+    /// Its text; empty for a tool hook.
+    #[serde(default)]
     pub context: String,
+    /// A tool of `upstream` called on each event, whose answer is the text
+    /// (#672).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 /// The hooks of a skill whose files are `files` (path → content); none
@@ -157,10 +185,16 @@ fn is_event_name(s: &str) -> bool {
 fn check(r: Raw, files: &BTreeMap<String, Vec<u8>>) -> Result<Hook, String> {
     let event = Event::parse(&r.event).ok_or_else(|| {
         format!(
-            "`{}`: the event is session-start, prompt-submit, session-end or lane-stop",
+            "`{}`: the event is session-start, prompt-submit, session-end, stop or lane-stop",
             r.event
         )
     })?;
+    if let Some(t) = r.tool.clone() {
+        return check_tool(event, &t, r);
+    }
+    if event == Event::Stop {
+        return Err("a `stop` hook calls a `tool`: no text reaches the agent there".into());
+    }
     if let Some(p) = &r.pattern {
         if event != Event::PromptSubmit {
             return Err("`match` is for prompt-submit only".into());
@@ -176,16 +210,8 @@ fn check(r: Raw, files: &BTreeMap<String, Vec<u8>>) -> Result<Hook, String> {
         (None, Some(_)) => Once::Match,
         (None, None) => Once::Session,
     };
-    if let Some(u) = &r.upstream
-        && (u.is_empty()
-            || u.len() > 32
-            || !u
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
-    {
-        return Err(format!(
-            "`{u}`: an upstream's name is 1 to 32 of a-z, 0-9 and -"
-        ));
+    if let Some(u) = &r.upstream {
+        check_upstream(u)?;
     }
     let context = match (r.context, r.context_file) {
         (Some(c), None) => c,
@@ -207,6 +233,58 @@ fn check(r: Raw, files: &BTreeMap<String, Vec<u8>>) -> Result<Hook, String> {
         once,
         upstream: r.upstream,
         context,
+        tool: None,
+    })
+}
+
+fn check_upstream(u: &str) -> Result<(), String> {
+    if u.is_empty()
+        || u.len() > 32
+        || !u
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!(
+            "`{u}`: an upstream's name is 1 to 32 of a-z, 0-9 and -"
+        ));
+    }
+    Ok(())
+}
+
+/// A hook that calls `tool` of its upstream on each `event` (#672): no text
+/// of its own, no pattern, no `once`; not on `lane-stop`, which belongs to
+/// no session.
+fn check_tool(event: Event, tool: &str, r: Raw) -> Result<Hook, String> {
+    if event == Event::LaneStop {
+        return Err("a `tool` is for session-start, prompt-submit, stop or session-end".into());
+    }
+    if tool.is_empty()
+        || tool.len() > MAX_TOOL
+        || !tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(format!(
+            "`{tool}`: a tool's name is 1 to {MAX_TOOL} of a-z, 0-9 and _"
+        ));
+    }
+    let Some(upstream) = r.upstream else {
+        return Err("a `tool` needs the `upstream` it belongs to".into());
+    };
+    check_upstream(&upstream)?;
+    if r.context.is_some() || r.context_file.is_some() {
+        return Err("a `tool` hook has no `context`: the tool's answer is its text".into());
+    }
+    if r.pattern.is_some() || r.once.is_some() {
+        return Err("a `tool` hook is called on every event: no `match`, no `once`".into());
+    }
+    Ok(Hook {
+        event,
+        pattern: None,
+        once: Once::Session,
+        upstream: Some(upstream),
+        context: String::new(),
+        tool: Some(tool.to_string()),
     })
 }
 
@@ -344,10 +422,56 @@ context = "Stop the timer."
             wrong("[[hook]]\nevent = \"session-start\"\ncommand = \"rm -rf /\"\ncontext = \"x\"")
                 .contains("command")
         );
+        assert!(wrong("[[hook]]\nevent = \"stop\"\ncontext = \"x\"").contains("calls a `tool`"));
         let long = format!(
             "[[hook]]\nevent = \"session-start\"\ncontext = \"{}\"",
             "x".repeat(MAX_CONTEXT + 1)
         );
         assert!(wrong(&long).contains("characters"));
+    }
+
+    /// A hook calls a tool of its upstream on each event (#672).
+    #[test]
+    fn a_tool_hook_names_its_upstream_and_nothing_to_say() {
+        let h = of_files(&files(
+            r#"
+[[hook]]
+event = "prompt-submit"
+upstream = "nuts-timetrack"
+tool = "session_event"
+
+[[hook]]
+event = "stop"
+upstream = "nuts-timetrack"
+tool = "session_event"
+
+[[hook]]
+event = "session-end"
+upstream = "nuts-timetrack"
+tool = "session_event"
+"#,
+        ))
+        .unwrap();
+        assert_eq!(h.len(), 3);
+        assert!(h.iter().all(|h| h.tool.as_deref() == Some("session_event")));
+        assert!(h.iter().all(|h| h.context.is_empty()));
+        assert_eq!(h[1].event, Event::Stop);
+        assert_eq!(Event::parse("stop"), Some(Event::Stop));
+
+        let wrong = |s: &str| of_files(&files(s)).unwrap_err();
+        let base =
+            "[[hook]]\nevent = \"prompt-submit\"\nupstream = \"t\"\ntool = \"session_event\"\n";
+        assert!(wrong("[[hook]]\nevent = \"stop\"\ntool = \"x\"").contains("needs the `upstream`"));
+        assert!(wrong(&format!("{base}context = \"x\"")).contains("no `context`"));
+        assert!(wrong(&format!("{base}match = \"x\"")).contains("no `match`"));
+        assert!(wrong(&format!("{base}once = \"session\"")).contains("no `once`"));
+        assert!(
+            wrong("[[hook]]\nevent = \"lane-stop\"\nupstream = \"t\"\ntool = \"x\"")
+                .contains("a `tool` is for")
+        );
+        assert!(
+            wrong("[[hook]]\nevent = \"stop\"\nupstream = \"t\"\ntool = \"Session-Event\"")
+                .contains("tool's name")
+        );
     }
 }

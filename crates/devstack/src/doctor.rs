@@ -768,6 +768,39 @@ fn agent_hooks() -> Vec<Finding> {
             ),
         ));
     }
+    // An agent with hooks, but without the end of an answer (#672).
+    let stops = index
+        .hooks
+        .iter()
+        .any(|h| h.hook.event == devstack_node::hooks::Event::Stop);
+    let no_stop: Vec<String> = index
+        .agents
+        .iter()
+        .filter(|a| stops && !devstack_hub::agenthooks::has_stop(a))
+        .map(|a| name(a))
+        .collect();
+    if !no_stop.is_empty() {
+        out.push(f(
+            Level::Info,
+            format!(
+                "agent hooks: {} get no stop hooks (the agent reports no end of an answer)",
+                no_stop.join(", ")
+            ),
+        ));
+    }
+    // The tool hooks call through the hub (#672): without it, they are silent.
+    let tools = index.hooks.iter().filter(|h| h.hook.tool.is_some()).count();
+    if tools > 0
+        && !index.agents.is_empty()
+        && devstack_hub::who_answers(devstack_hub::port()) != devstack_hub::Listener::Ours
+    {
+        out.push(f(
+            Level::Info,
+            format!(
+                "agent hooks: {tools} call a tool of their upstream through the hub, which does not run: `devstack hub start`"
+            ),
+        ));
+    }
     if !index.without.is_empty() {
         let with: Vec<String> = devstack_skills::agents::all()
             .iter()

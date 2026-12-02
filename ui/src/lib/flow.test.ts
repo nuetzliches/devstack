@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import type { PoolSkillsState } from '@/api/types';
 import { mockActivity, mockHookDetails } from '@/api/mock/activity';
-import { firings, flowNodes, phases, recordText, refKey, toolsByUpstream } from './flow';
+import { conditionText, firings, flowNodes, onceText, phases, recordText, refKey, toolsByUpstream } from './flow';
 
 const skill = (name: string, extra: Record<string, unknown> = {}) => ({
   name,
@@ -32,6 +32,7 @@ describe('the flow', () => {
     expect(nodes.map((n) => n.key)).toEqual([
       'default/core/work-session#0',
       'default/core/work-session#1',
+      'default/core/work-session#2',
       'default/core/work-issue#0',
       'default/core/session-end#0',
       'default/core/session-end#1',
@@ -39,11 +40,19 @@ describe('the flow', () => {
     expect(new Set(nodes.filter((n) => n.skill === 'work-session').map((n) => n.color)).size).toBe(1);
     expect(nodes.find((n) => n.skill === 'work-issue')!.color).not.toBe(nodes[0].color);
     const p = phases(nodes);
-    expect(p.map((x) => x.id)).toEqual(['start', 'prompt', 'lane-stop', 'end']);
+    expect(p.map((x) => x.id)).toEqual(['start', 'prompt', 'answer', 'lane-stop', 'end']);
     // The prompt's hooks by pattern: closing words and ticket references apart.
     const prompt = p.find((x) => x.id === 'prompt')!;
     expect(prompt.groups.map((g) => g.nodes.map((n) => n.skill))).toEqual([['work-session'], ['work-issue']]);
     expect(prompt.groups.every((g) => g.pattern)).toBe(true);
+  });
+
+  it('says a tool hook calls on every event, through the hub (#672)', () => {
+    const tool = mockHookDetails['work-session'].find((h) => h.tool)!;
+    expect(onceText(tool)).toBe('at the end of every answer');
+    expect(onceText({ ...tool, event: 'prompt-submit' })).toBe('on every prompt');
+    expect(conditionText(tool)).toBe('the upstream timetrack is accepted, and the hub runs');
+    expect(onceText(mockHookDetails['work-session'][0])).toBe('once a session');
   });
 
   it('ties a hook to its firings', () => {

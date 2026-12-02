@@ -9,6 +9,25 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- **A skill's hook can call a tool of its upstream** (#672, ADR-0094
+  addendum 2026-12-02). In `hooks.toml`, `tool = "<name>"` with `upstream`
+  instead of `context`: on every `session-start`, `prompt-submit`, `stop`
+  or `session-end`, `devstack hook` calls that tool through the running hub
+  under the member's login, with `{event, session, agent, repo, model,
+  effort}` and never the prompt, the transcript or a local path; what it
+  answers on a start or a prompt goes into the context. A routine that must
+  act on every prompt or answer (a session's timer) no longer needs a
+  command hook each member enters by hand. The new event `stop` (Claude
+  Code's and Codex's `Stop`, the end of each answer) takes tool hooks only;
+  the hub writes its entry where a skill has one. The Skills page's flow
+  shows such hooks (*An answer ends*), and `devstack doctor` says when they
+  stay silent because the hub does not run. A hub before this release
+  leaves out all hooks of a skill with a `tool` on an older event: give
+  tool hooks a skill of their own until members updated, and update the
+  pool's coordinator first.
+
 ## [0.56.0] - 2026-12-01
 
 Profiles build on each other: `extends` takes a base's `skip`, `env` and
