@@ -275,6 +275,44 @@ const WARM_LANE: &str = "warm--";
 /// (ADR-0063): their inputs read, a copy or `prepare` only when they changed.
 const NODE_LINKS_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// A start of lane `name` that asks for the profile `asked` while it is
+/// started with `runs` (here or leased on a node): refused with what to do,
+/// never run with the old profile without a word (#674). Without `asked`
+/// the lane goes on as it was started.
+pub fn profile_clash(name: &str, runs: Option<&str>, asked: Option<&str>) -> Result<(), String> {
+    if asked.is_none() || runs == asked {
+        return Ok(());
+    }
+    Err(format!(
+        "lane `{name}` runs {}: `devstack lane stop {name}` first",
+        runs.map_or("without a profile".to_string(), |p| format!(
+            "with the profile `{p}`"
+        ))
+    ))
+}
+
+/// As [`profile_clash`], for the GPUs a lane leased on a node holds.
+fn gpus_clash(
+    name: &str,
+    has: Option<&devstack_node::share::GpuNeed>,
+    asked: Option<&devstack_node::share::GpuNeed>,
+) -> Result<(), String> {
+    if asked.is_none() || has == asked {
+        return Ok(());
+    }
+    let what = |g: &devstack_node::share::GpuNeed| {
+        if g.memory > 0 {
+            format!("{} GPU(s) of {} MiB at least", g.count, g.memory >> 20)
+        } else {
+            format!("{} GPU(s)", g.count)
+        }
+    };
+    Err(format!(
+        "lane `{name}` is leased {}: `devstack lane stop {name}` first",
+        has.map_or("without GPUs".to_string(), |g| format!("with {}", what(g)))
+    ))
+}
+
 /// What lane `number` moves its ports by; `None` beyond 65535.
 fn lane_offset(number: u16, step: u16) -> Option<u16> {
     number.checked_mul(step)
@@ -2469,15 +2507,11 @@ impl Lanes {
         self.reread(&name)?;
         if let Some(l) = self.map.lock().unwrap().get(&name) {
             let stack = l.sup.stack();
-            let runs = stack.profile.as_ref().map(|p| p.name.as_str());
-            if profile.is_some() && runs != profile {
-                return Err(format!(
-                    "lane `{name}` runs {}: `devstack lane stop {name}` first",
-                    runs.map_or("without a profile".to_string(), |p| format!(
-                        "with the profile `{p}`"
-                    ))
-                ));
-            }
+            profile_clash(
+                &name,
+                stack.profile.as_ref().map(|p| p.name.as_str()),
+                profile,
+            )?;
             return Ok(l.clone());
         }
         if let Some(r) = self.remote.lock().unwrap().get(&name) {
@@ -3665,6 +3699,12 @@ impl Lanes {
             .retain(|n, r| n != &name || !r.state().ended);
         if let Some(r) = self.remote.lock().unwrap().get(&name) {
             return if r.is_at(on) {
+                // Leased already: what this start asks for is what it was
+                // started with, or it is refused, never dropped (#674).
+                let runs = self.profiles.lock().unwrap().get(&name).cloned();
+                profile_clash(&name, runs.as_deref(), profile)?;
+                let has = self.gpus.lock().unwrap().get(&name).cloned();
+                gpus_clash(&name, has.as_ref(), gpus.as_ref())?;
                 Ok(RemoteStart::Running(name))
             } else {
                 Err(format!(
@@ -4525,6 +4565,45 @@ port = 8080
         assert_eq!(
             number_to_start(1, &[65000], &[65000], 1000, &[], &none, |_| true),
             None
+        );
+    }
+
+    /// A started lane asked for another profile or other GPUs is refused
+    /// with what to do; asked for nothing, or for what it has, it goes on
+    /// (#674: a lane on a node kept its profile without a word).
+    #[test]
+    fn a_started_lane_refuses_another_profile_or_other_gpus() {
+        assert!(profile_clash("wt", Some("pa"), None).is_ok());
+        assert!(profile_clash("wt", Some("pa"), Some("pa")).is_ok());
+        assert!(profile_clash("wt", None, None).is_ok());
+        assert_eq!(
+            profile_clash("wt", Some("pa"), Some("pb")).unwrap_err(),
+            "lane `wt` runs with the profile `pa`: `devstack lane stop wt` first"
+        );
+        assert_eq!(
+            profile_clash("wt", None, Some("pb")).unwrap_err(),
+            "lane `wt` runs without a profile: `devstack lane stop wt` first"
+        );
+        use devstack_node::share::GpuNeed;
+        let one = GpuNeed {
+            count: 1,
+            memory: 0,
+        };
+        let big = GpuNeed {
+            count: 1,
+            memory: 12 << 30,
+        };
+        assert!(gpus_clash("wt", Some(&one), None).is_ok());
+        assert!(gpus_clash("wt", Some(&one), Some(&one)).is_ok());
+        assert!(
+            gpus_clash("wt", None, Some(&one))
+                .unwrap_err()
+                .contains("leased without GPUs")
+        );
+        assert!(
+            gpus_clash("wt", Some(&one), Some(&big))
+                .unwrap_err()
+                .contains("leased with 1 GPU(s): `devstack lane stop wt` first")
         );
     }
 

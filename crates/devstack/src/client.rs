@@ -1204,10 +1204,26 @@ pub fn up(
         moved = true;
     }
     // Started already, here or on a node: nothing restarts it (#314).
-    if c.lane().is_some_and(|l| l != "-") && (workers || force) {
+    // `down` stops its services, not the lane: it keeps how it was started
+    // (and its lease on a node) until `lane stop` (#674).
+    if let Some(name) = c.lane().filter(|l| *l != "-")
+        && (workers || force)
+    {
         eprintln!(
-            "note: this worktree's lane is started already; --workers and --force apply when it starts (`devstack down` here first)"
+            "note: this worktree's lane is started already; --workers and --force apply when it starts (`devstack lane stop {name}` first)"
         );
+    }
+    // Started already and no node named: the lane is not joined again, so a
+    // profile asked for here would be dropped without a word (#674); the
+    // lane's daemon says which it runs with.
+    if let Some(name) = c.lane().filter(|l| *l != "-")
+        && !moved
+        && on.is_none()
+        && profile.is_some()
+    {
+        let runs = c.stack()?["profile"].as_str().map(str::to_string);
+        devstack_daemon::lanes::profile_clash(name, runs.as_deref(), profile)
+            .map_err(|e| anyhow::anyhow!(e))?;
     }
     if let Some(wt) = worktree()
         && !moved
