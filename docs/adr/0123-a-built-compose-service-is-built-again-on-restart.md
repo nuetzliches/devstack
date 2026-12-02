@@ -105,9 +105,11 @@ note of 2026-10-21 ("Compose builds nothing once the daemon answered"):
   projects, the services the group starts and its profile keeps), and
   restarts the rest one after the other.
 - **Point 5, limits.** The first build was not held to the lane's limits
-  either: Compose builds through BuildKit, outside the containers the limits
-  hold. A build on restart is the same, no more; what keeps a lane from
-  building without end is one build at a time per lane.
+  either: the node's Docker engine builds (with BuildKit or, where the
+  buildx plugin is missing, the classic builder, as on the pool node checked
+  on 2026-12-02), outside the containers the limits hold. A build on restart
+  is the same, no more; what keeps a lane from building without end is one
+  build at a time per lane.
 - **Point 5, the error.** An action from the dashboard or the CLI answers
   `409` with Compose's error, the container left running. A `restart_on`
   restart's outcome goes into the lane's file per service, `restarted:
