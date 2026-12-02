@@ -9,6 +9,20 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-02
+
+A pool skill's hook can call a tool of an upstream you accepted, on every
+prompt, at the end of each answer and at a session's end, so a routine
+such as a session's timer runs without a hook each member enters by hand;
+only the event, the session, the agent, the repository (without
+credentials), the model and the effort go out. A lane on a pool node builds
+its Compose services again on restart, `rebuild` and `restart_on`, from a
+copy of the checked build context. A container reaches a native service of
+its tree through `DEVSTACK_SERVICES_HOST` and `DEVSTACK_SERVICE_<NAME>_PORT`,
+and `{bind}` is where that service listens. Fixed: `up --profile` with
+another profile no longer runs a started lane with its old one without a
+word.
+
 ### Added
 
 - **A skill's hook can call a tool of its upstream** (#672, ADR-0094
@@ -4362,7 +4376,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.56.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.57.0...HEAD
+[0.57.0]: https://github.com/nuetzliches/devstack/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/nuetzliches/devstack/compare/v0.55.1...v0.56.0
 [0.55.1]: https://github.com/nuetzliches/devstack/compare/v0.55.0...v0.55.1
 [0.55.0]: https://github.com/nuetzliches/devstack/compare/v0.54.0...v0.55.0
