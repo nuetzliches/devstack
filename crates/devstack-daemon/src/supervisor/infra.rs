@@ -14,11 +14,7 @@ const NODE_TOO_OLD: &str = "the node runs this lane's containers, and its devsta
 /// does it and says so ([`devstack_node::laneinfra::ACTED_HEADER`]); a
 /// request without that word reached the daemon past an older agent, or
 /// one that could not read the lane's stack file.
-pub(crate) const NODE_DID_NOT_ACT: &str = "the node runs this lane's containers and did not start, stop or restart them: its devstack is too old (update devstack on the node), or it could not read the lane's stack file";
-
-/// A lane on a node: its agent restarts containers, it does not build their
-/// images again yet (#662).
-const NODE_NO_REBUILD: &str = "the node runs this lane's containers and does not build their images again yet (restart restarts the container from its image as it is)";
+pub(crate) const NODE_DID_NOT_ACT: &str = "the node runs this lane's containers and did not start, stop, restart or rebuild them: its devstack is too old (update devstack on the node), or it could not read the lane's stack file";
 
 /// How long a held port keeps a new connection waiting while its container
 /// is created or restarts (ADR-0048).
@@ -985,7 +981,7 @@ impl Supervisor {
     /// `start`, `stop`, `restart` or `rebuild` of one container from the
     /// dashboard or the CLI. A lane acts on its own containers only
     /// (ADR-0030); a lane on a node has its node's agent act on them
-    /// (`node_acted`, #128), which builds no image yet (#662).
+    /// (`node_acted`, #128), which builds a built one again as here (#665).
     pub fn container_action(
         &self,
         group: &str,
@@ -994,9 +990,6 @@ impl Supervisor {
         node_acted: bool,
     ) -> Result<(), String> {
         if self.external_infra().is_some() {
-            if action == "rebuild" {
-                return Err(NODE_NO_REBUILD.into());
-            }
             return self.acted_on_node(group, service, action, node_acted);
         }
         if self.is_shared(group, service) {
@@ -1070,10 +1063,29 @@ impl Supervisor {
     }
 
     /// `restart_on` of a Compose service: restart the container, built
-    /// again first when it has a `build` section (#662).
+    /// again first when it has a `build` section (#662). In a lane on a
+    /// node, its agent does (#665): asked through a file in the lane's
+    /// `.devstack`, which it reads with its next refresh; it tells how it
+    /// went in the lane's file ([`Self::refresh_external`]).
     pub(crate) fn restart_container(&self, group: &str, service: &str) {
-        if self.is_shared(group, service) || self.external_infra().is_some() {
+        if self.is_shared(group, service) {
             return; // the main tree's container (ADR-0030)
+        }
+        if let Some(file) = self.external_infra() {
+            let wishes = file.parent().unwrap_or(Path::new(".")).join(
+                Path::new(devstack_node::laneinfra::WISHES)
+                    .file_name()
+                    .unwrap_or_default(),
+            );
+            let message = match devstack_node::laneinfra::write_wish(&wishes, group, service) {
+                Ok(()) => format!("{service}: a change, its node restarts it"),
+                Err(e) => format!("{service}: restart after a change not asked of its node: {e}"),
+            };
+            self.emit(EventBody::Infra {
+                group: group.into(),
+                message,
+            });
+            return;
         }
         let restarted = self.restart_one(&self.compose_group(group), service, false);
         self.forwards_afresh(group, service);
@@ -1464,6 +1476,14 @@ impl Supervisor {
                         cache
                             .envs
                             .insert((g.clone(), svc.clone()), s.environment.clone());
+                        if s.built {
+                            cache.built.insert((g.clone(), svc.clone()));
+                        }
+                        if let Some(r) = &s.restarted {
+                            cache
+                                .node_restarts
+                                .insert((g.clone(), svc.clone()), r.clone());
+                        }
                         if !s.state.is_empty() {
                             // Shown, and linked, as the developer reaches it.
                             let ports = s.shown_ports();
@@ -1484,8 +1504,9 @@ impl Supervisor {
                                 held: Vec::new(),
                                 bound: Vec::new(),
                                 managed: true,
-                                // Its node builds nothing again (#662).
-                                built: false,
+                                // Its node builds it again on a restart
+                                // (#665), as its file says.
+                                built: s.built,
                             });
                         }
                     }
@@ -1523,6 +1544,14 @@ impl Supervisor {
                     out.push((v.group.clone(), format!("{}: removed", gone.service)));
                 }
             }
+            // The restarts this daemon asked of its node (#665), each told
+            // once it is done, as a local one is.
+            if !before.views.is_empty() {
+                out.extend(node_restarts_told(
+                    &before.node_restarts,
+                    &cache.node_restarts,
+                ));
+            }
             out
         };
         *self.infra.lock().unwrap() = cache;
@@ -1530,6 +1559,26 @@ impl Supervisor {
             self.emit(EventBody::Infra { group, message });
         }
     }
+}
+
+/// The restarts a lane's node carried out for its `restart_on` since the
+/// last read of its file (`before`; `now` what it says now), as `(group,
+/// message)` in the words of a local one (#665).
+fn node_restarts_told(
+    before: &BTreeMap<(String, String), crate::external::NodeRestart>,
+    now: &BTreeMap<(String, String), crate::external::NodeRestart>,
+) -> Vec<GroupEvent> {
+    now.iter()
+        .filter(|(k, r)| before.get(*k).is_none_or(|b| b.at != r.at))
+        .map(|((g, s), r)| {
+            let message = match (&r.error, r.built) {
+                (Some(e), _) => format!("{s}: restart after a change failed: {e}"),
+                (None, true) => format!("{s}: built and restarted after a change"),
+                (None, false) => format!("{s}: restarted after a change"),
+            };
+            (g.clone(), message)
+        })
+        .collect()
 }
 
 /// How long a lane on a node waits for its agent to say anything new of
@@ -1950,6 +1999,75 @@ mod tests {
         }];
         assert!(sup.rebuilds_container("app", "media"));
         assert!(!sup.rebuilds_container("app", "mail"), "not built");
+    }
+
+    /// A lane on a node knows its built containers from its agent's file
+    /// (#665), and tells each restart its node carried out for it once.
+    #[test]
+    fn a_lane_on_a_node_knows_its_built_containers_and_their_restarts() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (d, sup) = rtc("x", &rt);
+        let file = d.path().join("external-infra.json");
+        let write = |restarted: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    r#"{{"groups":{{"app":{{"project":"rtc-x","state":"up","services":{{
+                        "media":{{"state":"running","built":true{restarted}}},
+                        "mail":{{"state":"running"}}}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("");
+        sup.refresh_external(&file);
+        let built = |svc: &str| {
+            sup.infra.lock().unwrap().views[0]
+                .containers
+                .iter()
+                .find(|c| c.service == svc)
+                .map(|c| c.built)
+        };
+        assert_eq!(built("media"), Some(true));
+        assert_eq!(built("mail"), Some(false), "an older agent's: not built");
+        assert!(
+            sup.infra
+                .lock()
+                .unwrap()
+                .built
+                .contains(&("app".into(), "media".into()))
+        );
+        write(r#","restarted":{"at":3,"built":true}"#);
+        sup.refresh_external(&file);
+        assert_eq!(
+            sup.infra.lock().unwrap().node_restarts[&("app".into(), "media".into())].at,
+            3
+        );
+
+        let restart = |at, built, error: Option<&str>| crate::external::NodeRestart {
+            at,
+            built,
+            error: error.map(str::to_string),
+        };
+        let key = ("app".to_string(), "media".to_string());
+        let before = BTreeMap::from([(key.clone(), restart(3, true, None))]);
+        assert!(
+            node_restarts_told(&before, &before.clone()).is_empty(),
+            "told once"
+        );
+        let now = BTreeMap::from([(key.clone(), restart(4, false, Some("no space left")))]);
+        assert_eq!(
+            node_restarts_told(&before, &now),
+            vec![(
+                "app".to_string(),
+                "media: restart after a change failed: no space left".to_string()
+            )]
+        );
+        let now = BTreeMap::from([(key, restart(5, true, None))]);
+        assert_eq!(
+            node_restarts_told(&BTreeMap::new(), &now)[0].1,
+            "media: built and restarted after a change"
+        );
     }
 
     /// The limits overlay comes from the profile the tree runs with now: one

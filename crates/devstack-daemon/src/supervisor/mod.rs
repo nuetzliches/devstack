@@ -127,6 +127,9 @@ struct InfraCache {
     /// The containers built from a `build` section, `(group, service)`:
     /// a restart builds them first (#662).
     built: BTreeSet<(String, String)>,
+    /// In a lane on a node: the last restart of each container its node
+    /// carried out for `restart_on`, as its file says (#665).
+    node_restarts: BTreeMap<(String, String), crate::external::NodeRestart>,
 }
 
 pub struct Supervisor {

@@ -2806,12 +2806,6 @@ fn act_named(
         return None;
     }
     let single = route == laneinfra::Named::Services && !stack.groups.contains_key(name);
-    // A group's `rebuild` restarts its containers: nothing of theirs is built.
-    let action = if action == "rebuild" {
-        "restart"
-    } else {
-        action
-    };
     let mut failed = Vec::new();
     for (group, service) in &targets {
         let r = laneinfra::may_act(&stack, group, service, action)
@@ -2819,7 +2813,18 @@ fn act_named(
             .and_then(|()| {
                 laneinfra::find(&run.dir, group, service).map_err(|e| (StatusCode::NOT_FOUND, e))
             })
-            .and_then(|c| laneinfra::act(&c.name, action).map_err(|e| (StatusCode::CONFLICT, e)));
+            .and_then(|c| {
+                match action {
+                    // A built container is built again first, without the
+                    // build cache on `rebuild` (#665); one after the other,
+                    // as the lane builds one at a time.
+                    "restart" | "rebuild" => run
+                        .restart_container(group, service, action == "rebuild")
+                        .map(|_| ()),
+                    _ => laneinfra::act(&c.name, action),
+                }
+                .map_err(|e| (StatusCode::CONFLICT, e))
+            });
         if let Err((status, e)) = r {
             failed.push((status, if single { e } else { format!("{service}: {e}") }));
         }
@@ -2859,8 +2864,8 @@ async fn with_failures(
 }
 
 /// What of the lane daemon's `/v1/infra/{group}/{service}/…` the node answers
-/// itself: a container's output, once or followed, and its start, stop and
-/// restart.
+/// itself: a container's output, once or followed, and its start, stop,
+/// restart and rebuild (#665: a built container is built again first).
 #[derive(Debug, PartialEq, Eq)]
 enum InfraRoute {
     Logs {
@@ -2893,7 +2898,9 @@ impl InfraRoute {
         match (method, &parts[2..]) {
             (&hyper::Method::GET, ["logs"]) => Some(Self::Logs { group, service }),
             (&hyper::Method::GET, ["logs", "stream"]) => Some(Self::Stream { group, service }),
-            (&hyper::Method::POST, [a]) if matches!(*a, "start" | "stop" | "restart") => {
+            (&hyper::Method::POST, [a])
+                if matches!(*a, "start" | "stop" | "restart" | "rebuild") =>
+            {
                 Some(Self::Act {
                     group,
                     service,
@@ -3003,7 +3010,13 @@ async fn infra(
                     .stack()
                     .map_err(|e| format!("the lane's stack file, read on its node: {e}"))?;
                 crate::laneinfra::may_act(&stack, &group, &service, &action)?;
-                let r = crate::laneinfra::act(&name, &action);
+                // A built container is built again first (#665).
+                let r = match action.as_str() {
+                    "restart" | "rebuild" => run
+                        .restart_container(&group, &service, action == "rebuild")
+                        .map(|_| ()),
+                    _ => crate::laneinfra::act(&name, &action),
+                };
                 // The new state, for the lane's dashboard at once.
                 let _ = crate::laneinfra::refresh(&dir, &dir.join("src"), None);
                 r
@@ -4410,6 +4423,10 @@ pub async fn serve(
                     if let Err(e) = crate::laneinfra::refresh(&dir, &dir.join("src"), gpus) {
                         eprintln!("lane {id}: its containers: {e}");
                     }
+                    // What its daemon's `restart_on` asked for (#665), on a
+                    // thread of its own: a build takes a while.
+                    let run = s.run(&l);
+                    crate::laneinfra::wishes_in_background(&dir, move || run.carry_out_wishes());
                 }
             }
         });
@@ -4770,6 +4787,11 @@ mod tests {
             r(&Method::POST, "v1/infra/app/db/restart"),
             Some(InfraRoute::Act { action, .. }) if action == "restart"
         ));
+        // A rebuild is the node's to build (#665), not the daemon's.
+        assert!(matches!(
+            r(&Method::POST, "v1/infra/app/web/rebuild"),
+            Some(InfraRoute::Act { action, .. }) if action == "rebuild"
+        ));
         // Everything else goes to the lane's daemon, a name that is no plain
         // name included.
         for (m, p) in [
@@ -4798,8 +4820,8 @@ mod tests {
             named_route(&Method::POST, "v1/groups/server/restart"),
             some(Named::Groups, "server", "restart")
         );
-        // A rebuild may name a group (its containers restart): the stack
-        // file says whether it does.
+        // A rebuild may name a group or a Compose service (built again on
+        // the node, #665): the stack file says whether it does.
         assert_eq!(
             named_route(&Method::POST, "v1/services/server/rebuild"),
             some(Named::Services, "server", "rebuild")

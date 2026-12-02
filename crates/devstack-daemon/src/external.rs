@@ -164,6 +164,29 @@ pub struct ExternalService {
     pub cpu: Option<f64>,
     #[serde(default)]
     pub memory: Option<u64>,
+    /// Built from a `build` section: its node builds it again on a restart,
+    /// without the build cache on a rebuild (#665). An older agent wrote
+    /// none: not built.
+    #[serde(default)]
+    pub built: bool,
+    /// The last restart this daemon asked of its node for `restart_on`
+    /// (#665), as the node carried it out.
+    #[serde(default)]
+    pub restarted: Option<NodeRestart>,
+}
+
+/// How the node carried out a restart the lane's daemon asked for.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct NodeRestart {
+    /// When, milliseconds since the epoch: a new one is a new restart.
+    #[serde(default)]
+    pub at: u64,
+    /// An image was built for it.
+    #[serde(default)]
+    pub built: bool,
+    /// Why it failed; the container runs on as it was.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 impl ExternalService {
@@ -272,6 +295,23 @@ mod tests {
         assert_eq!(
             (y.at, db.cpu, db.memory),
             (Some(1_760_000_000_000), Some(12.5), Some(1 << 20))
+        );
+        // An older agent's file has nothing built (#665).
+        assert!(!db.built && db.restarted.is_none());
+        let z: super::ExternalInfra = serde_json::from_str(
+            r#"{"groups":{"app":{"services":{"web":{"state":"running","built":true,
+                "restarted":{"at":5,"error":"no space left"}}}}}}"#,
+        )
+        .unwrap();
+        let web = &z.groups["app"].services["web"];
+        assert!(web.built);
+        assert_eq!(
+            web.restarted,
+            Some(super::NodeRestart {
+                at: 5,
+                built: false,
+                error: Some("no space left".into())
+            })
         );
     }
 

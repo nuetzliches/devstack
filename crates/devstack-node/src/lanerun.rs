@@ -480,6 +480,9 @@ fn initial_infra(
                         "published": published,
                         "state": if starts { "created" } else { "" },
                         "health": "",
+                        // Built from a `build` section: its restart builds
+                        // it again on the node (#665).
+                        "built": starts && m.build.is_some(),
                     }),
                 )
             })
@@ -613,6 +616,30 @@ struct Project {
     /// The group's own fixed-name networks (`[compose.<group>] networks`).
     #[serde(default)]
     networks: Vec<String>,
+}
+
+/// A group checked and rendered ([`LaneRun::check_group`]).
+struct Checked {
+    /// The model as `config` read the lane's files, every service of it.
+    model: Model,
+    /// The model the node runs (`<group>.json`).
+    rendered: String,
+    /// Its overlay (`<group>.yml`).
+    overlay: String,
+    /// The services it runs that are built from a `build` section.
+    built: BTreeSet<String>,
+}
+
+impl Checked {
+    /// The model and its overlay into `dir`, as Compose on the node reads
+    /// them for group `name`.
+    fn write(&self, dir: &Path, name: &str) -> Result<()> {
+        for (ext, text) in [("json", &self.rendered), ("yml", &self.overlay)] {
+            let file = dir.join(format!("{name}.{ext}"));
+            std::fs::write(&file, text).map_err(|e| RunError::Io(file.clone(), e))?;
+        }
+        Ok(())
+    }
 }
 
 /// The ids of the containers of Compose project `project`, by Compose's
@@ -924,6 +951,242 @@ impl LaneRun {
             })
     }
 
+    /// Group `name` as the lane's files have it now, checked (ADR-0033
+    /// points 7, 11 and 12) and rendered: the model the node runs and its
+    /// overlay, not written yet. At the lane's start, and again before a
+    /// restart builds one of its containers (#665).
+    fn check_group(&self, stack: &devstack_config::Stack, name: &str) -> Result<Checked> {
+        let src = self.src();
+        let compose_dir = self.compose_dir();
+        let mirror = self.mirror_group(stack, name);
+        crate::confine::check_group(&mirror, &src).map_err(RunError::Config)?;
+        let own = &stack.compose[name].networks;
+        let raw = self.config(&mirror)?;
+        let model: Model = serde_json::from_value(raw.clone())
+            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        devstack_compose::check_announced(&model, &stack.compose[name].announced())
+            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        crate::confine::check(
+            name,
+            &raw,
+            &model,
+            &src,
+            self.network,
+            own,
+            &mirror.services,
+        )
+        .map_err(RunError::Config)?;
+        let mut raw = raw;
+        crate::confine::pin_gpus(&mut raw, &model, &mirror.services, &self.gpus)
+            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        // What Compose runs from here on: the model just checked.
+        let rendered = crate::confine::render(
+            raw,
+            &model,
+            &src,
+            &mirror.services,
+            &compose_dir.join("files").join(name),
+        )
+        .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        // The overlay covers what the node runs, nothing more: an entry
+        // for a service left out would be a service without an image.
+        let ran = devstack_compose::parse_config(&rendered)
+            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        let built: BTreeSet<String> = ran
+            .services
+            .iter()
+            .filter(|(_, s)| s.build.is_some())
+            .map(|(svc, _)| svc.clone())
+            .collect();
+        let options = devstack_compose::NodeOptions {
+            own_networks: own.clone(),
+            isolated: self.network == Network::None,
+            no_ipv6: self.network != Network::Lan,
+            build_offline: self.network != Network::Lan,
+            memory: self.memory_limit,
+            cpus: self.cpu_limit,
+            pids: Some(PIDS_LIMIT),
+            build_images: built
+                .iter()
+                .map(|svc| (svc.clone(), self.build_image(&mirror.project, svc)))
+                .collect(),
+            // The lane's profile caps single containers (#666), checked
+            // as on the developer's machine (a profile that does not
+            // apply caps nothing); the node's limit above holds where it
+            // is tighter.
+            limits: self
+                .profile
+                .as_deref()
+                .and_then(|p| stack.with_profile(p).ok())
+                .map(|s| s.limits_of(name))
+                .unwrap_or_default(),
+        };
+        let overlay = devstack_compose::node_overlay(&ran, &mirror.project, &self.slot, &options)
+            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        Ok(Checked {
+            model,
+            rendered,
+            overlay,
+            built,
+        })
+    }
+
+    /// The name the image of `service` of the group's project (as the
+    /// lane's files name it) is built as: the member's own, which only this
+    /// node can tell (ADR-0033 point 9).
+    fn build_image(&self, project: &str, service: &str) -> String {
+        format!(
+            "devstack-build-{}",
+            secret_name(&self.secret, &[&self.member, project, service])
+        )
+    }
+
+    /// Restart the lane's container of `service` in group `group` (#665):
+    /// one built from a `build` section (as the agent's file says since the
+    /// lane's start) is built again first, as at the lane's start, from the
+    /// lane's files as they are now and checked again ([`Self::check_group`]),
+    /// with Docker's build cache or (`rebuild`) without it, then created
+    /// anew; a failed build leaves the running container as it is. Any other
+    /// restarts in place. One build at a time per lane. `Ok(true)`: an image
+    /// was built.
+    pub fn restart_container(
+        &self,
+        group: &str,
+        service: &str,
+        rebuild: bool,
+    ) -> std::result::Result<bool, String> {
+        let lock = crate::laneinfra::build_lock(&self.dir);
+        let _one = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.restart_locked(group, service, rebuild)
+    }
+
+    /// [`Self::restart_container`] with the lane's build lock held.
+    fn restart_locked(
+        &self,
+        group: &str,
+        service: &str,
+        rebuild: bool,
+    ) -> std::result::Result<bool, String> {
+        let c = crate::laneinfra::find(&self.dir, group, service)?;
+        if !crate::laneinfra::is_built(&self.dir, group, service) {
+            return crate::laneinfra::act(&c.name, "restart").map(|()| false);
+        }
+        if crate::laneinfra::starting(&self.dir, group) {
+            return Err(format!(
+                "compose group `{group}` is still starting on the node: restart `{service}` once it is up"
+            ));
+        }
+        let stack = self.stack().map_err(|e| e.to_string())?;
+        if !stack.compose.contains_key(group) {
+            return Err(format!("no compose group `{group}` in this lane"));
+        }
+        if !self.started(&stack, group).iter().any(|s| s == service) {
+            return Err(format!(
+                "the lane does not start `{group}.{service}` (not in its group's `services`, or left out by its profile)"
+            ));
+        }
+        // The project and the networks the lane started with: a stack file
+        // that names others since would make the node run what it never
+        // recorded, or a network its rules do not hold.
+        let project = self.project(&stack, group);
+        let started_as = crate::laneinfra::projects(&self.dir)
+            .and_then(|p| p.get(group).cloned())
+            .unwrap_or_default();
+        if project.project != started_as {
+            return Err(format!(
+                "the lane's stack file names another Compose project for group `{group}` than it started with: restart the lane"
+            ));
+        }
+        let checked = self.check_group(&stack, group).map_err(|e| e.to_string())?;
+        if !checked.built.contains(service) {
+            return Err(format!(
+                "`{group}.{service}` has no `build` section any more: restart the lane to run its image"
+            ));
+        }
+        let compose_dir = self.compose_dir();
+        checked
+            .write(&compose_dir, group)
+            .map_err(|e| e.to_string())?;
+        crate::laneinfra::set_built(&self.dir, group, &checked.built)?;
+        let g = self.group(&stack, group);
+        let dc = Docker::clean();
+        // Every network the container is on was there at the lane's start
+        // and is held by its rules (ADR-0033 point 5): Compose would make a
+        // new one without them.
+        let model = dc.config(&g).map_err(|e| e.to_string())?;
+        for (key, n) in &model.networks {
+            let name = n
+                .as_ref()
+                .and_then(|n| n.name.clone())
+                .unwrap_or_else(|| format!("{}_{key}", g.project));
+            if docker(&["network", "inspect", "--format", "{{.Id}}", &name]).is_err() {
+                return Err(format!(
+                    "compose group `{group}` uses network `{name}`, which the lane did not start with: restart the lane"
+                ));
+            }
+        }
+        // Offline unless the node's network is `lan`, under the member's
+        // image name, as at the start (the overlay says both).
+        dc.build(&g, service, rebuild).map_err(|e| e.to_string())?;
+        if !self.running() {
+            return Err("the lane stopped while its image was built".into());
+        }
+        dc.recreate(&g, service).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Carry out what the lane's daemon asked of its node for `restart_on`
+    /// (#665, [`crate::laneinfra::WISHES`]): each container named, of the
+    /// lane's own groups and the services they start, restarted as
+    /// [`Self::restart_container`] does, one after the other; a wish for
+    /// anything else is dropped and logged. While a group of the lane is
+    /// still starting, the wishes wait. Each outcome goes into the lane's
+    /// file, for its daemon to tell.
+    pub fn carry_out_wishes(&self) {
+        let lock = crate::laneinfra::build_lock(&self.dir);
+        let _one = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if crate::laneinfra::any_starting(&self.dir) {
+            return;
+        }
+        let src = self.src();
+        let wishes = crate::laneinfra::take_wishes(&src);
+        if wishes.is_empty() {
+            return;
+        }
+        let stack = match self.stack() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("lane {}: restarts it asked for: {e}", self.id);
+                return;
+            }
+        };
+        let projects = crate::laneinfra::projects(&self.dir).unwrap_or_default();
+        for (group, service) in wishes {
+            let mine = projects.contains_key(&group)
+                && crate::laneinfra::may_act(&stack, &group, &service, "restart").is_ok()
+                && self.started(&stack, &group).contains(&service);
+            if !mine {
+                eprintln!(
+                    "lane {}: a restart of `{group}.{service}` asked for, not one of its containers: ignored",
+                    self.id
+                );
+                continue;
+            }
+            let r = self.restart_locked(&group, &service, false);
+            if let Err(e) = &r {
+                eprintln!("lane {}: restart of `{group}.{service}`: {e}", self.id);
+            }
+            if let Err(e) = crate::laneinfra::record_restart(&self.dir, &group, &service, &r) {
+                eprintln!("lane {}: {e}", self.id);
+            }
+        }
+        let _ = crate::laneinfra::refresh(&self.dir, &src, None);
+    }
+
     /// Start the lane: its infrastructure checked, its images and containers
     /// made, their description for the daemon, the lane container; once its
     /// daemon answers, the containers are left to start ([`Started::infra`],
@@ -967,82 +1230,12 @@ impl LaneRun {
                 continue;
             }
             phase(&format!("infrastructure: {name}: checking"));
-            let mirror = self.mirror_group(&stack, &name);
             for f in [format!("{name}.json"), format!("{name}.yml")] {
                 let _ = std::fs::remove_file(compose_dir.join(f));
             }
-            crate::confine::check_group(&mirror, &src).map_err(RunError::Config)?;
-            let own = &stack.compose[&name].networks;
-            let raw = self.config(&mirror)?;
-            let model: Model = serde_json::from_value(raw.clone())
-                .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
-            devstack_compose::check_announced(&model, &stack.compose[&name].announced())
-                .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
-            crate::confine::check(
-                &name,
-                &raw,
-                &model,
-                &src,
-                self.network,
-                own,
-                &mirror.services,
-            )
-            .map_err(RunError::Config)?;
-            let mut raw = raw;
-            crate::confine::pin_gpus(&mut raw, &model, &mirror.services, &self.gpus)
-                .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
-            // What Compose runs from here on: the model just checked.
-            let rendered = crate::confine::render(
-                raw,
-                &model,
-                &src,
-                &mirror.services,
-                &compose_dir.join("files").join(&name),
-            )
-            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
-            let file = compose_dir.join(format!("{name}.json"));
-            // The overlay covers what the node runs, nothing more: an entry
-            // for a service left out would be a service without an image.
-            let ran = devstack_compose::parse_config(&rendered)
-                .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
-            std::fs::write(&file, rendered).map_err(|e| RunError::Io(file.clone(), e))?;
-            let options = devstack_compose::NodeOptions {
-                own_networks: own.clone(),
-                isolated: self.network == Network::None,
-                no_ipv6: self.network != Network::Lan,
-                build_offline: self.network != Network::Lan,
-                memory: self.memory_limit,
-                cpus: self.cpu_limit,
-                pids: Some(PIDS_LIMIT),
-                build_images: ran
-                    .services
-                    .iter()
-                    .filter(|(_, s)| s.build.is_some())
-                    .map(|(svc, _)| {
-                        (
-                            svc.clone(),
-                            format!(
-                                "devstack-build-{}",
-                                secret_name(&self.secret, &[&self.member, &mirror.project, svc])
-                            ),
-                        )
-                    })
-                    .collect(),
-                // The lane's profile caps single containers (#666), checked
-                // as on the developer's machine (a profile that does not
-                // apply caps nothing); the node's limit above holds where it
-                // is tighter.
-                limits: self
-                    .profile
-                    .as_deref()
-                    .and_then(|p| stack.with_profile(p).ok())
-                    .map(|s| s.limits_of(&name))
-                    .unwrap_or_default(),
-            };
-            let text = devstack_compose::node_overlay(&ran, &mirror.project, &self.slot, &options)
-                .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
-            let overlay = compose_dir.join(format!("{name}.yml"));
-            std::fs::write(&overlay, text).map_err(|e| RunError::Io(overlay.clone(), e))?;
+            let checked = self.check_group(&stack, &name)?;
+            let model = checked.model.clone();
+            checked.write(&compose_dir, &name)?;
             let project = self.project(&stack, &name);
             self.record(&project)?;
             if fresh {
@@ -1690,7 +1883,9 @@ mod tests {
                 "db":{"image":"postgres","environment":{"POSTGRES_DB":"app"},
                       "ports":[{"target":5432,"published":"15432"}]},
                 "cache":{"image":"redis","ports":[{"target":6379}]},
-                "seed":{"image":"busybox","ports":[{"target":80,"published":"8080"}]}}}"#,
+                "web":{"build":{"context":"/src/web"}},
+                "seed":{"image":"busybox","build":{"context":"/src/seed"},
+                        "ports":[{"target":80,"published":"8080"}]}}}"#,
         )
         .unwrap();
         let g = Group {
@@ -1699,7 +1894,7 @@ mod tests {
             files: Vec::new(),
             env_files: Vec::new(),
             networks: Vec::new(),
-            services: vec!["db".into(), "cache".into()],
+            services: vec!["db".into(), "cache".into(), "web".into()],
             dir: PathBuf::from("/compose"),
             env: BTreeMap::new(),
         };
@@ -1719,6 +1914,11 @@ mod tests {
         // forwarded.
         assert_eq!(app["services"]["seed"]["state"], "");
         assert_eq!(ports, [15532], "only what the group starts is forwarded");
+        // What its restart builds again (#665): a started service with a
+        // `build` section, not one the group parks.
+        assert_eq!(app["services"]["web"]["built"], true);
+        assert_eq!(db["built"], false);
+        assert_eq!(app["services"]["seed"]["built"], false);
     }
 
     #[test]

@@ -383,8 +383,25 @@ logs web`, and the dashboard's container page. The lane container has no
 Docker: the node's agent does it, for the lane's owner only, and only for a
 service the group lists in `services` (`stop` for any container of the
 lane's project). A node older than this machine's devstack says so instead
-(`409`: update devstack on the node). Not yet through the node: a container's
-`restart_on`.
+(`409`: update devstack on the node).
+
+**A container with a `build` section** is built again on the node, as on
+your machine: `restart` builds its image first (with Docker's build cache),
+`devstack restart app.web --rebuild` and the dashboard's **Rebuild** build it
+without the cache, a group's rebuild builds its built containers, and then
+the container is created anew; a failed build leaves the running one as it
+was and says why. The node reads the lane's Compose files again for that and
+checks them as at the lane's start (what it refuses below), and builds the
+same way: without a network unless the node's is `lan`, without privileges,
+under the image name it gave the member. A build is not held to the lane's
+limits (neither is the first), and a lane builds one image at a time. A
+`rebuild` needs a node of devstack 0.57.0 or later; an older one refuses it.
+A container's `restart_on` works through the node too: the lane's daemon
+leaves the wish in the lane's `.devstack/node-restarts/`, the node takes it
+within about 5 s, restarts (and builds) that container if it is one of the
+lane's own, and the lane's events say how it went. A group still starting
+holds such wishes until it is up. A change to a group's Compose project or
+its networks needs a restart of the lane.
 
 **A file the node cannot write** (a directory in the lane's copy that its
 code made another user's) does not hold up the others: the rest is synced,
@@ -443,7 +460,8 @@ only what Docker needs (`PATH`, `HOME`, `DOCKER_*`). While a lane starts,
 the node takes no sync for it (`409`; the lane's own start syncs before),
 until its daemon answers: its containers start after that from what the
 node checked and built, and Compose builds nothing then (the lane runs by
-that time, and its files are its own to change).
+that time, and its files are its own to change). A later restart or rebuild
+of a built container checks the lane's files anew before it builds (above).
 Before it checks, it stops whatever of the lane still runs; `devstack lane
 stop`, the end of a lease and the removal of a member remove every container
 of the lane's Compose projects, whatever its files say by then.

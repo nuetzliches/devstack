@@ -257,7 +257,8 @@ pub struct ContainerView {
     pub managed: bool,
     /// Built from a `build` section of its Compose file: a restart builds
     /// its image first, a rebuild without Docker's build cache (#662).
-    /// Never on a lane on a node, whose agent builds nothing again.
+    /// On a lane on a node, as its agent's file says: the agent builds it
+    /// again (#665).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub built: bool,
 }

@@ -7,12 +7,15 @@
 //! Containers are found by the Compose labels of the projects the agent
 //! itself started for the lease (`infra.json` beside the mirror, which the
 //! lane cannot write), and acted on by name: no Compose file of the mirror is
-//! read here (ADR-0033, [`crate::confine`]).
+//! read here (ADR-0033, [`crate::confine`]). A restart of a container built
+//! from a `build` section builds it again, from the lane's files checked
+//! anew, in [`crate::lanerun::LaneRun::restart_container`] (#665).
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 /// What the agent keeps of a lane's infrastructure, beside its mirror.
@@ -68,12 +71,267 @@ pub fn set_group(
     state: &str,
     error: Option<&str>,
 ) -> Result<(), String> {
-    let text = std::fs::read(dir.join(AGENT_FILE)).map_err(|e| e.to_string())?;
-    let mut infra: serde_json::Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-    with_group(&mut infra, group, state, error);
-    let json = serde_json::to_vec_pretty(&infra).expect("infra serialises");
-    write_agent_file(dir, &json).map_err(|e| e.to_string())?;
+    edit_agent_file(dir, src, |infra| with_group(infra, group, state, error))
+}
+
+/// One change of an agent's file at a time: a group coming up and a restart
+/// of another group's container (#665) both read and write it.
+static EDITING: Mutex<()> = Mutex::new(());
+
+/// Change the agent's own file with `f` and write it back whole, then the
+/// lane's (`src` the mirror) from it.
+fn edit_agent_file(
+    dir: &Path,
+    src: &Path,
+    f: impl FnOnce(&mut serde_json::Value),
+) -> Result<(), String> {
+    {
+        let _one = EDITING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = std::fs::read(dir.join(AGENT_FILE)).map_err(|e| e.to_string())?;
+        let mut infra: serde_json::Value =
+            serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+        f(&mut infra);
+        let json = serde_json::to_vec_pretty(&infra).expect("infra serialises");
+        write_agent_file(dir, &json).map_err(|e| e.to_string())?;
+    }
     refresh(dir, src, None)
+}
+
+/// The agent's own file of the lease under `dir`, read; `Null` without one.
+fn agent_file(dir: &Path) -> serde_json::Value {
+    std::fs::read(dir.join(AGENT_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_slice(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Whether `infra` has `group.service` built from a `build` section (#665).
+fn built_in(infra: &serde_json::Value, group: &str, service: &str) -> bool {
+    infra["groups"][group]["services"][service]["built"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+/// Whether the agent's file says `group.service` of the lease under `dir`
+/// is built from a `build` section: a restart builds it again (#665).
+pub fn is_built(dir: &Path, group: &str, service: &str) -> bool {
+    built_in(&agent_file(dir), group, service)
+}
+
+/// Whether group `group` of `infra` is still being brought up.
+fn starting_in(infra: &serde_json::Value, group: &str) -> bool {
+    matches!(
+        infra["groups"][group]["state"].as_str(),
+        Some(CREATED | STARTING)
+    )
+}
+
+/// Whether group `group` of the lease under `dir` is still being brought up.
+pub fn starting(dir: &Path, group: &str) -> bool {
+    starting_in(&agent_file(dir), group)
+}
+
+/// Whether any group of the lease under `dir` is still being brought up.
+pub fn any_starting(dir: &Path) -> bool {
+    let infra = agent_file(dir);
+    infra["groups"]
+        .as_object()
+        .is_some_and(|g| g.keys().any(|k| starting_in(&infra, k)))
+}
+
+/// `infra` with the services of `group` it lists built as `built` says.
+fn with_built(infra: &mut serde_json::Value, group: &str, built: &BTreeSet<String>) {
+    let Some(services) = infra["groups"][group]["services"].as_object_mut() else {
+        return;
+    };
+    for (name, s) in services.iter_mut() {
+        if let Some(o) = s.as_object_mut()
+            && o.get("state")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|st| !st.is_empty())
+        {
+            o.insert("built".into(), built.contains(name).into());
+        }
+    }
+}
+
+/// Which services of `group` are built, as the agent read the lane's files
+/// again for a restart (#665): into its file and the lane's.
+pub fn set_built(dir: &Path, group: &str, built: &BTreeSet<String>) -> Result<(), String> {
+    edit_agent_file(dir, &dir.join("src"), |infra| {
+        with_built(infra, group, built)
+    })
+}
+
+/// `infra` with the outcome of a restart the lane asked for (`restart_on`,
+/// #665) at `group.service`: when, whether an image was built, the error.
+fn with_restart(
+    infra: &mut serde_json::Value,
+    group: &str,
+    service: &str,
+    outcome: &Result<bool, String>,
+    at: u64,
+) {
+    let Some(s) = infra["groups"][group]["services"]
+        .get_mut(service)
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut r = serde_json::json!({ "at": at });
+    match outcome {
+        Ok(built) => r["built"] = (*built).into(),
+        Err(e) => r["error"] = e.as_str().into(),
+    }
+    s.insert("restarted".into(), r);
+}
+
+/// Note the outcome of a restart the lane asked for in its files: its
+/// daemon tells it, as a local daemon tells its own (#665).
+pub fn record_restart(
+    dir: &Path,
+    group: &str,
+    service: &str,
+    outcome: &Result<bool, String>,
+) -> Result<(), String> {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    edit_agent_file(dir, &dir.join("src"), |infra| {
+        with_restart(infra, group, service, outcome, at)
+    })
+}
+
+/// One build at a time per lane (#665): the lock of the lease under `dir`.
+pub fn build_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dir.to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// Where the lane's daemon asks its node to restart one of its containers
+/// (`restart_on`, #665), in the mirror: one file a container, its name from
+/// [`wish_name`], `{"group": …, "service": …}` in it. The agent takes them
+/// every [`EVERY`] and acts on the lane's own containers only.
+pub const WISHES: &str = ".devstack/node-restarts";
+
+/// The file of a wish for `group.service`: the same for the same
+/// container, so wishes made before the agent took them count once.
+pub fn wish_name(group: &str, service: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(group.as_bytes());
+    h.update(&[0]);
+    h.update(service.as_bytes());
+    format!("{}.json", &h.finalize().to_hex()[..16])
+}
+
+/// What one wish file says.
+#[derive(Debug, Serialize, Deserialize)]
+struct Wish {
+    group: String,
+    service: String,
+}
+
+/// Ask the node to restart `group.service` (the lane's daemon, `restart_on`
+/// in a lane on a node): a file in `wishes` ([`WISHES`] in the mirror),
+/// written whole.
+pub fn write_wish(wishes: &Path, group: &str, service: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(wishes)?;
+    let name = wish_name(group, service);
+    let tmp = wishes.join(format!("{name}.tmp"));
+    let text = serde_json::to_vec(&Wish {
+        group: group.into(),
+        service: service.into(),
+    })
+    .expect("a wish serialises");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, wishes.join(name))
+}
+
+/// The most wishes taken in one round, and the largest wish file read.
+const MAX_WISHES: usize = 32;
+const MAX_WISH: u64 = 4096;
+
+/// Whether the lane under `src` (its mirror) has asked for anything.
+pub fn has_wishes(src: &Path) -> bool {
+    std::fs::read_dir(src.join(WISHES)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// The containers the lane under `src` (its mirror) asked to restart,
+/// `(group, service)`, each once, their files removed. Read beneath the
+/// mirror without following a link ([`crate::safefs`]); what does not read
+/// as a wish is removed and left out.
+pub fn take_wishes(src: &Path) -> Vec<(String, String)> {
+    let Ok(dir) = crate::safefs::resolve_beneath(src, &src.join(WISHES)) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".json"))
+        .take(MAX_WISHES)
+        .collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for n in names {
+        let rel = Path::new(WISHES).join(&n);
+        let wish = crate::safefs::read_beneath(src, &rel, MAX_WISH)
+            .ok()
+            .and_then(|t| serde_json::from_slice::<Wish>(&t).ok());
+        let _ = crate::safefs::remove_beneath(src, &rel);
+        if let Some(w) = wish {
+            let pair = (w.group, w.service);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+/// Lanes whose wishes are being carried out now (one thread a lane).
+static WISHING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Carry out the wishes of the lease under `dir` on a thread of its own
+/// with `carry`, unless one does already: a build does not hold up the
+/// refresh of the other lanes.
+pub fn wishes_in_background(dir: &Path, carry: impl FnOnce() + Send + 'static) {
+    if !has_wishes(&dir.join("src")) {
+        return;
+    }
+    /// The lane's place in [`WISHING`], given back however its thread ends.
+    struct Held(PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            WISHING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+    if !WISHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dir.to_path_buf())
+    {
+        return;
+    }
+    let held = Held(dir.to_path_buf());
+    // Not spawned: `held` went with the closure and gave the place back.
+    let _ = std::thread::Builder::new()
+        .name("lane-restarts".into())
+        .spawn(move || {
+            let _held = held;
+            carry();
+        });
 }
 
 /// What the agent says of a group it was bringing up when it ended.
@@ -285,9 +543,9 @@ pub enum Named {
 /// The containers a `named` route acts on with `action`, `(group,
 /// service)`, as the lane's daemon reads the name (#128): none for one of
 /// its services; a group's Compose members on `start`, `stop`, `restart`
-/// and `rebuild` (restarted); one Compose service named `<group>.<service>`,
-/// `compose.<group>.<service>` or, unambiguous, `<service>`, on `start`,
-/// `stop` and `restart`.
+/// and `rebuild`; one Compose service named `<group>.<service>`,
+/// `compose.<group>.<service>` or, unambiguous, `<service>`, on each of
+/// them too (`rebuild` since #665).
 pub fn named(
     stack: &devstack_config::Stack,
     route: Named,
@@ -302,9 +560,6 @@ pub fn named(
     }
     if stack.groups.contains_key(name) {
         return stack.group_containers(name);
-    }
-    if action == "rebuild" {
-        return Vec::new();
     }
     match route {
         Named::Services => stack.compose_service(name).into_iter().collect(),
@@ -335,7 +590,9 @@ pub fn may_act(
     ))
 }
 
-/// `start`, `stop` or `restart` of one container, by its name.
+/// `start`, `stop` or `restart` of one container, by its name, from the
+/// image it has (a restart that builds is
+/// [`crate::lanerun::LaneRun::restart_container`]).
 pub fn act(name: &str, action: &str) -> Result<(), String> {
     let args: Vec<&str> = match action {
         "start" => vec!["start", "--", name],
@@ -513,9 +770,15 @@ members = ["compose.app.db", "compose.app.web", "api"]
                 "{action}"
             );
         }
+        // One container's rebuild is the node's to build (#665).
+        assert_eq!(
+            named(&s, Named::Services, "compose.app.web", "rebuild"),
+            vec![pair("app", "web")]
+        );
         // The daemon's own: a service, another action, an unknown name.
         assert!(named(&s, Named::Services, "api", "restart").is_empty());
-        assert!(named(&s, Named::Services, "web", "rebuild").is_empty());
+        assert!(named(&s, Named::Services, "api", "rebuild").is_empty());
+        assert!(named(&s, Named::Services, "web", "logs").is_empty());
         assert!(named(&s, Named::Services, "nope", "restart").is_empty());
         assert!(named(&s, Named::Groups, "app.web", "restart").is_empty());
     }
@@ -649,6 +912,127 @@ members = ["compose.app.db", "compose.app.web", "api"]
             "an older agent's group is up"
         );
         assert!(!interrupted_in(&mut infra), "nothing left to fail");
+    }
+
+    #[test]
+    fn what_is_built_and_what_a_restart_did_go_into_the_file() {
+        let mut infra = serde_json::json!({ "groups": { "app": { "state": "up", "services": {
+            "web": { "state": "running", "built": true },
+            "db": { "state": "running" },
+            "seed": { "state": "" },
+        } } } });
+        assert!(built_in(&infra, "app", "web"));
+        assert!(
+            !built_in(&infra, "app", "db"),
+            "an older agent's: not built"
+        );
+        assert!(!built_in(&infra, "app", "nope"));
+        assert!(!built_in(&infra, "tools", "web"));
+        // The lane's files read again: `db` has a `build` now, `web` none.
+        with_built(&mut infra, "app", &BTreeSet::from(["db".to_string()]));
+        assert!(!built_in(&infra, "app", "web"));
+        assert!(built_in(&infra, "app", "db"));
+        assert!(
+            infra["groups"]["app"]["services"]["seed"]
+                .get("built")
+                .is_none(),
+            "a parked service stays as it was"
+        );
+        with_restart(&mut infra, "app", "db", &Ok(true), 7);
+        let r = &infra["groups"]["app"]["services"]["db"]["restarted"];
+        assert_eq!(
+            (r["at"].as_u64(), r["built"].as_bool()),
+            (Some(7), Some(true))
+        );
+        assert!(r.get("error").is_none());
+        with_restart(&mut infra, "app", "db", &Err("no space".into()), 8);
+        let r = &infra["groups"]["app"]["services"]["db"]["restarted"];
+        assert_eq!(r["error"], "no space");
+        assert!(r.get("built").is_none(), "{r}");
+        with_restart(&mut infra, "app", "nope", &Ok(false), 9);
+        assert!(
+            infra["groups"]["app"]["services"].get("nope").is_none(),
+            "no service is made up"
+        );
+        // The refresh keeps both.
+        let v = current(&infra, &BTreeMap::new(), &BTreeMap::new(), None, 1);
+        assert_eq!(v["groups"]["app"]["services"]["db"]["built"], true);
+        assert_eq!(
+            v["groups"]["app"]["services"]["db"]["restarted"]["error"],
+            "no space"
+        );
+    }
+
+    #[test]
+    fn a_group_that_is_starting_holds_its_restarts() {
+        let infra = serde_json::json!({ "groups": {
+            "app": { "state": "up" },
+            "tools": { "state": "starting" },
+            "old": {},
+        } });
+        assert!(!starting_in(&infra, "app"));
+        assert!(starting_in(&infra, "tools"));
+        assert!(!starting_in(&infra, "old"), "an older agent's group is up");
+        let d = tempfile::tempdir().unwrap();
+        write_agent_file(d.path(), infra.to_string().as_bytes()).unwrap();
+        assert!(any_starting(d.path()));
+        assert!(starting(d.path(), "tools"));
+        assert!(!starting(d.path(), "app"));
+    }
+
+    #[test]
+    fn the_lanes_wishes_are_taken_once_each() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        assert!(!has_wishes(&src));
+        assert!(take_wishes(&src).is_empty());
+        let wishes = src.join(WISHES);
+        write_wish(&wishes, "app", "web").unwrap();
+        write_wish(&wishes, "app", "web").unwrap();
+        write_wish(&wishes, "app", "db").unwrap();
+        assert_eq!(wish_name("app", "web"), wish_name("app", "web"));
+        assert_ne!(wish_name("app", "web"), wish_name("ap", "pweb"));
+        // Not a wish: removed, left out. Half written: left for later.
+        std::fs::write(wishes.join("junk.json"), "nope").unwrap();
+        std::fs::write(wishes.join("x.json.tmp"), "{}").unwrap();
+        assert!(has_wishes(&src));
+        let mut got = take_wishes(&src);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("app".to_string(), "db".to_string()),
+                ("app".to_string(), "web".to_string())
+            ]
+        );
+        assert!(!wishes.join("junk.json").exists());
+        assert!(wishes.join("x.json.tmp").exists());
+        assert!(take_wishes(&src).is_empty(), "taken once");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wish_behind_a_link_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        let outside = d.path().join("outside");
+        std::fs::create_dir_all(src.join(".devstack")).unwrap();
+        write_wish(&outside, "app", "web").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join(WISHES)).unwrap();
+        assert!(take_wishes(&src).is_empty());
+        assert!(
+            outside.join(wish_name("app", "web")).exists(),
+            "nothing outside the mirror is removed"
+        );
+    }
+
+    #[test]
+    fn one_build_at_a_time_per_lane() {
+        let a = build_lock(Path::new("/lanes/a"));
+        let _held = a.lock().unwrap();
+        assert!(build_lock(Path::new("/lanes/a")).try_lock().is_err());
+        assert!(build_lock(Path::new("/lanes/b")).try_lock().is_ok());
     }
 
     #[test]

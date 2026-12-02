@@ -320,7 +320,7 @@ type ContainerView = { service: string; name: string; state: string; health: str
   held?: { port: number; upstream: number | null; active: number; served: number }[];
                                          // its fixed ports devstack holds (`main_ports`, ADR-0048): `upstream` the container's instance port, or the lane's port while a lane serves the main ports; `ports` then names the fixed port
   managed: boolean;                      // the group starts it (in its `services`); false: another container of the project
-  built?: boolean };                     // built from a `build` section: a restart builds its image first, a rebuild without the cache (#662); absent when false, and in a lane on a node
+  built?: boolean };                     // built from a `build` section: a restart builds its image first, a rebuild without the cache (#662), in a lane on a node by its node (#665); absent when false
 type GroupView = { name: string; label: string; order: number | null; members: string[] };
   // members: "<service>", "compose.<group>.<service>", "command.<name>"
 type CommandView = { name: string; description: string; confirm: string | null; requires: string[] };
@@ -540,15 +540,19 @@ type StoreView = {
 **A lane on a node** (ADR-0025): its daemon has no Docker, so its node's
 agent acts on its containers, for the lane's owner only, under the same
 paths (`/v1/lanes/<lane>/v1/...` on the requester's daemon). It answers
-`/v1/infra/{group}/{service}/{start|stop|restart}` itself (since 0.11.0,
-#101; a container's `rebuild` it does not do: the daemon answers `409`, the
-node builds no image again yet, #662); `start` and `restart` only for a service the lane's compose group
+`/v1/infra/{group}/{service}/{start|stop|restart|rebuild}` itself (since
+0.11.0, #101; `rebuild` since 0.57.0, #665); `start`, `restart` and
+`rebuild` only for a service the lane's compose group
 lists in `services` (on a node its `shared` ones are the lane's own too),
-`stop` for any container of the lane's project. For
-`POST /v1/services/{name}/{start|stop|restart}` and
+`stop` for any container of the lane's project. A container with a `build`
+section is built on the node on `restart` (with the build cache) and
+`rebuild` (without), from the lane's Compose files checked again as at its
+start, then created anew; a failed build answers `409` and leaves the
+running one (#665). For
+`POST /v1/services/{name}/{start|stop|restart|rebuild}` and
 `POST /v1/groups/{name}/{start|stop|restart|rebuild}` that name containers
-(a Compose service by its name, a group's container members; `rebuild`
-restarts them) it acts on them, by
+(a Compose service by its name, a group's container members; `restart` and
+`rebuild` build the built ones as above) it acts on them, by
 container name in the projects it started for the lease, then passes the
 request on with `X-Devstack-Node-Acted: 1` for the daemon's answer (#128); a
 container it could not act on makes the answer `409` naming it. The daemon
@@ -557,7 +561,20 @@ lacks the header (it came past an agent that could not read the stack file,
 or an older one) is answered `409`. The requester's daemon answers `409`
 with what to update when the node's devstack is older than the release that
 does this (0.12.0; 0.11.0 for `/v1/infra/...`; 0.28.0 for a group's
-`start`, `stop` and `rebuild` that name containers).
+`start`, `stop` and `rebuild` that name containers; 0.57.0 for one
+container's `rebuild`).
+
+A container's `restart_on` in a lane on a node (#665): the daemon writes a
+file `{"group", "service"}` into `.devstack/node-restarts/` of the lane's
+copy (one per container, named by a hash of both); the agent takes the files
+with its refresh (about every 5 s), carries out the restart (building a
+built container as above) for a container of the lane's own groups and
+`services` only, one at a time per lane, and drops any other. It writes the
+outcome into the lane's `external-infra.json`, per service
+`restarted: {at, built?, error?}`, beside `built: true` for a container with
+a `build` section; the daemon shows `built` as `ContainerView.built` and
+tells each new `restarted` as an `infra` event (`built and restarted after a
+change`, `restart after a change failed: …`).
 
 Its daemon answers before its containers run (#164): the agent starts them
 after, a Compose group at a time, and `POST /v1/up` there waits for each
