@@ -82,6 +82,8 @@ struct Shared {
     last_error: Mutex<Option<String>>,
     /// `true` ends the listeners (a removed lane's proxies, `Proxy::close`).
     closed: watch::Sender<bool>,
+    /// The specific address besides the loopback it listens on (#660).
+    also: Mutex<Option<std::net::IpAddr>>,
     /// Idle connections to each upstream port, for the next request.
     pool: Arc<Pool<u16, Body>>,
 }
@@ -130,6 +132,56 @@ pub(crate) fn loopback_and(
     }
 }
 
+/// What a fixed port listens on from its start whatever the tree's address
+/// (#660): `127.0.0.1` and `::1`; and an unspecified address, which only a
+/// pool node has, known at once there.
+pub(crate) fn listened_already(at: std::net::IpAddr) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    at == Ipv4Addr::LOCALHOST || at == Ipv6Addr::LOCALHOST || at.is_unspecified()
+}
+
+/// Accept on `l` for the proxy `shared` until it is closed.
+fn serve(
+    shared: &Arc<Shared>,
+    l: std::net::TcpListener,
+    rt: &tokio::runtime::Handle,
+) -> std::io::Result<()> {
+    l.set_nonblocking(true)?;
+    let sh = shared.clone();
+    let mut closed = shared.closed.subscribe();
+    rt.spawn(async move {
+        let Ok(listener) = tokio::net::TcpListener::from_std(l) else {
+            return;
+        };
+        loop {
+            let accepted = tokio::select! {
+                a = listener.accept() => a,
+                _ = closed.wait_for(|c| *c) => return,
+            };
+            let Ok((stream, _)) = accepted.inspect(|(s, _)| {
+                let _ = s.set_nodelay(true);
+            }) else {
+                // A connection reset before it was accepted, or no
+                // file handles left: keep listening, without spinning.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let sh = sh.clone();
+            // The upstream connection a login binds to this client's (#569).
+            let client = Arc::new(Bound::default());
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(move |r| handle(sh.clone(), client.clone(), r));
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    Ok(())
+}
+
 /// A running proxy. Dropping it does not stop the listener (it lives as long
 /// as the daemon); `close` does.
 #[derive(Clone)]
@@ -166,45 +218,33 @@ impl Proxy {
             served: AtomicU64::new(0),
             last_error: Mutex::new(None),
             closed: watch::channel(false).0,
+            also: Mutex::new(also.filter(|a| !a.is_loopback() && !a.is_unspecified())),
             pool: Pool::new(POOL_MAX),
         });
         for l in std::iter::once(v4).chain(v6) {
-            l.set_nonblocking(true)?;
-            let sh = shared.clone();
-            let mut closed = shared.closed.subscribe();
-            rt.spawn(async move {
-                let Ok(listener) = tokio::net::TcpListener::from_std(l) else {
-                    return;
-                };
-                loop {
-                    let accepted = tokio::select! {
-                        a = listener.accept() => a,
-                        _ = closed.wait_for(|c| *c) => return,
-                    };
-                    let Ok((stream, _)) = accepted.inspect(|(s, _)| {
-                        let _ = s.set_nodelay(true);
-                    }) else {
-                        // A connection reset before it was accepted, or no
-                        // file handles left: keep listening, without spinning.
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    };
-                    let sh = sh.clone();
-                    // The upstream connection a login binds to this client's (#569).
-                    let client = Arc::new(Bound::default());
-                    tokio::spawn(async move {
-                        let service = hyper::service::service_fn(move |r| {
-                            handle(sh.clone(), client.clone(), r)
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), service)
-                            .with_upgrades()
-                            .await;
-                    });
-                }
-            });
+            serve(&shared, l, rt)?;
         }
         Ok(Self { shared })
+    }
+
+    /// Listen on `also` too, unless it does already (#660): the tree's
+    /// address became known after the proxy was bound on the loopback only
+    /// (Docker was not up at the service's first start). `127.0.0.1`, `::1`
+    /// or an unspecified `also` adds nothing: the first two are listened on
+    /// already, the last is known at once where it applies (a pool node).
+    pub fn listen_also(
+        &self,
+        also: std::net::IpAddr,
+        rt: &tokio::runtime::Handle,
+    ) -> std::io::Result<()> {
+        let mut known = self.shared.also.lock().unwrap();
+        if listened_already(also) || *known == Some(also) {
+            return Ok(());
+        }
+        let l = std::net::TcpListener::bind((also, self.shared.port))?;
+        serve(&self.shared, l, rt)?;
+        *known = Some(also);
+        Ok(())
     }
 
     /// Stop listening (the port is free once the listener tasks have ended,

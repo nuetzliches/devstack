@@ -671,6 +671,10 @@ fn current(
 /// file (`src` the mirror, `dir` the lease's directory beside it), and the
 /// GPUs it holds when `gpus` measured them.
 pub fn refresh(dir: &Path, src: &Path, gpus: Option<&[crate::share::Gpu]>) -> Result<(), String> {
+    // Not under `EDITING`: a refresh that read the file before a change
+    // and writes after `docker stats` takes the change back for a round.
+    // The lane's daemon tells only a restart later than the last it told
+    // (#665), so that round says nothing twice.
     let Ok(text) = std::fs::read(dir.join(AGENT_FILE)) else {
         return Ok(()); // started by an older agent
     };

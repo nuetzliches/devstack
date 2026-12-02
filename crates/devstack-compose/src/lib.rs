@@ -1283,24 +1283,41 @@ pub fn limits_overlay(limits: &BTreeMap<String, Limit>) -> Option<String> {
     })
 }
 
-/// The overlay that lets the containers `services` of a tree reach its
-/// native services by `host.docker.internal` (#660): on Linux, where only
-/// Docker Desktop knows the name, `extra_hosts` maps it to the host's
+/// The overlay that lets the containers of a group's `model` reach the
+/// tree's native services by `host.docker.internal` (#660): on Linux, where
+/// only Docker Desktop knows the name, `extra_hosts` maps it to the host's
 /// gateway (`host-gateway`). `None` elsewhere: Docker Desktop on Windows and
 /// macOS has the name already. The tree adds it after its other Compose
 /// files.
-pub fn hosts_overlay(services: &[String]) -> Option<String> {
+pub fn hosts_overlay(model: &Model) -> Option<String> {
     if cfg!(target_os = "linux") {
-        host_gateway_overlay(services)
+        host_gateway_overlay(model)
     } else {
         None
     }
 }
 
-/// [`hosts_overlay`] as Linux has it; `None` without a service.
-pub fn host_gateway_overlay(services: &[String]) -> Option<String> {
+/// Whether Docker takes `extra_hosts` for a container with this
+/// `network_mode`: not for one in the host's or another container's
+/// network namespace (`host`, `container:…`, Compose's `service:…`), whose
+/// `/etc/hosts` is not its own; Docker refuses to create it.
+fn takes_extra_hosts(network_mode: Option<&str>) -> bool {
+    !network_mode.is_some_and(|m| {
+        let m = m.trim();
+        m == "host" || m.starts_with("container:") || m.starts_with("service:")
+    })
+}
+
+/// [`hosts_overlay`] as Linux has it: for every service of the group's
+/// model, so a container Compose starts for another (`depends_on`) has it
+/// too, except one that cannot take `extra_hosts` ([`takes_extra_hosts`]);
+/// `None` without one.
+pub fn host_gateway_overlay(model: &Model) -> Option<String> {
     let mut o = Overlay::default();
-    for s in services {
+    for (s, svc) in &model.services {
+        if !takes_extra_hosts(svc.network_mode.as_deref()) {
+            continue;
+        }
         o.services.insert(
             s.clone(),
             vec![
@@ -2425,8 +2442,8 @@ mod tests {
     #[test]
     fn on_linux_the_containers_get_host_docker_internal_from_the_gateway() {
         // #660: Docker Desktop knows the name; a Linux engine does not.
-        let services = vec!["api".to_string(), "web".to_string()];
-        let y = host_gateway_overlay(&services).unwrap();
+        let model = parse_config(r#"{"services":{"api":{},"web":{}}}"#).unwrap();
+        let y = host_gateway_overlay(&model).unwrap();
         for s in ["\"api\"", "\"web\""] {
             assert!(
                 y.contains(&format!(
@@ -2436,12 +2453,40 @@ mod tests {
             );
         }
         assert!(y.starts_with("# Written by devstack"), "{y}");
-        assert!(host_gateway_overlay(&[]).is_none());
+        assert!(host_gateway_overlay(&Model::default()).is_none());
         assert_eq!(
-            hosts_overlay(&services).is_some(),
+            hosts_overlay(&model).is_some(),
             cfg!(target_os = "linux"),
             "only Linux gets it"
         );
+    }
+
+    #[test]
+    fn the_hosts_overlay_covers_every_container_that_can_take_extra_hosts() {
+        // The group names `api` and `vpn`; Compose starts `db` too
+        // (`depends_on`). `vpn` shares `api`'s network namespace, `probe` the
+        // host's, `side` another container's: Docker refuses `extra_hosts`
+        // there.
+        let model = parse_config(
+            r#"{"services":{
+                "api":{"depends_on":{"db":{"condition":"service_started"}}},
+                "db":{},
+                "vpn":{"network_mode":"service:api"},
+                "probe":{"network_mode":"host"},
+                "side":{"network_mode":"container:abc"},
+                "jail":{"network_mode":"none"}}}"#,
+        )
+        .unwrap();
+        let y = host_gateway_overlay(&model).unwrap();
+        let has = |s: &str| y.contains(&format!("  \"{s}\":\n    extra_hosts:"));
+        for s in ["vpn", "probe", "side"] {
+            assert!(!has(s), "{s} cannot take extra_hosts: {y}");
+        }
+        assert!(has("db"), "a dependency Compose starts gets it too: {y}");
+        assert!(has("api") && has("jail"), "{y}");
+        let only_shared =
+            parse_config(r#"{"services":{"vpn":{"network_mode":"service:api"}}}"#).unwrap();
+        assert!(host_gateway_overlay(&only_shared).is_none());
     }
 
     #[test]

@@ -209,9 +209,13 @@ compose` call for a group, and every `exec` step of a command, gets
   name upper-cased, `-` as `_`, as `DEVSTACK_PORT_*`);
 - `DEVSTACK_SERVICES_HOST`: the host under which the tree's containers reach
   its native services. On your machine `host.docker.internal`: Docker
-  Desktop on Windows and macOS knows the name; on Linux devstack's overlay
-  gives the group's containers `extra_hosts:
-  ["host.docker.internal:host-gateway"]`. In a lane on a pool node it is the
+  Desktop on Windows and macOS knows the name; on Linux, in a stack with a
+  native service with a `port`, devstack's overlay gives every container of
+  the group's Compose files `extra_hosts:
+  ["host.docker.internal:host-gateway"]` (those Compose starts for another
+  through `depends_on` too), except one with `network_mode: host`,
+  `service:…` or `container:…`, for which Docker refuses it (it uses the
+  other container's or the host's names). In a lane on a pool node it is the
   lane container's name on the lane's networks.
 
 Read both with a default, so the files run without devstack:
@@ -238,10 +242,11 @@ env  = { ASPNETCORE_URLS = "http://{bind}:{port}" }
 of Docker's default bridge, what `host-gateway` resolves to (normally
 docker0's address, `172.17.0.1`): the containers reach it, the LAN does not.
 When Docker does not tell it, or it is no address of the machine (an engine
-in a VM), `{bind}` is `127.0.0.1` and the daemon's log says why. Behind
-devstack's proxy (a `service` or `static` with a `port`) and a dev server's
-front, the instance keeps `127.0.0.1` there and devstack listens on the
-gateway with the fixed port as well; a service with `proxy = false` listens
+in a VM), `{bind}` is `127.0.0.1` and the daemon's log says why; devstack
+asks Docker again at a later start. Behind devstack's proxy (a `service` or
+`static` with a `port`) and a dev server's front, the instance keeps
+`127.0.0.1` there and devstack listens on the gateway with the fixed port as
+well, from the first start that knows the gateway on; a service with `proxy = false` listens
 on the gateway itself, and its health check goes there. In a lane on a node
 `{bind}` is `0.0.0.0`: every interface of the lane container, so every
 container on the lane's networks reaches the service, and no other lane

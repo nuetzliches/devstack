@@ -125,6 +125,8 @@ pub struct Front {
     active: Arc<AtomicUsize>,
     served: Arc<AtomicU64>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The specific address besides the loopback it listens on (#660).
+    also: Option<std::net::IpAddr>,
 }
 
 impl Front {
@@ -155,7 +157,37 @@ impl Front {
             l.set_nonblocking(true)?;
             listeners.push(TcpListener::from_std(l)?);
         }
-        Ok(Self::serve(port, listeners.into_iter(), rt))
+        let mut f = Self::serve(port, listeners.into_iter(), rt);
+        f.also = also.filter(|a| !a.is_loopback() && !a.is_unspecified());
+        Ok(f)
+    }
+
+    /// Listen on `also` too, unless it does already, as a proxy's
+    /// ([`crate::proxy::Proxy::listen_also`]): the tree's address became
+    /// known after the front was bound on the loopback only (#660).
+    pub fn listen_also(
+        &mut self,
+        also: std::net::IpAddr,
+        rt: &tokio::runtime::Handle,
+    ) -> std::io::Result<()> {
+        if crate::proxy::listened_already(also) || self.also == Some(also) {
+            return Ok(());
+        }
+        let l = std::net::TcpListener::bind((also, self.port))?;
+        l.set_nonblocking(true)?;
+        let l = {
+            let _in = rt.enter();
+            TcpListener::from_std(l)?
+        };
+        self.tasks.push(rt.spawn(front_accept(
+            l,
+            self.port,
+            self.state.clone(),
+            self.active.clone(),
+            self.served.clone(),
+        )));
+        self.also = Some(also);
+        Ok(())
     }
 
     /// Listen on `port` where Docker would publish it (ADR-0048): every
@@ -215,6 +247,7 @@ impl Front {
             active,
             served,
             tasks,
+            also: None,
         }
     }
 

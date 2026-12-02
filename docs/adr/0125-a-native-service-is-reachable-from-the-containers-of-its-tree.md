@@ -59,9 +59,12 @@ Decided by the implementer (the owner saw it):
   `DEVSTACK_SERVICES_HOST=<container>` to the lane container, so the
   daemon there tells its `exec` steps the same.
 - **The host on Linux** (`crates/devstack-compose/src/lib.rs`):
-  `hosts_overlay` is `Some` on Linux only; the daemon writes it to
-  `<state>/compose/<group>.hosts.yml` and adds it in `compose_group` for the
-  services the tree starts (main tree and lane, not on a node).
+  `hosts_overlay(model)` is `Some` on Linux only. The daemon writes it at a
+  group's start (`Supervisor::write_hosts_overlay`) to
+  `<state>/compose/<group>.hosts.yml`, from the group's model as `docker
+  compose config` reads it then, for every service of it (main tree and
+  lane, not on a node), and `compose_group` adds the file to every later
+  call. Not written in a stack without a native service with a port.
 - **`{bind}`** (`crates/devstack-config/src/interpolate.rs`,
   `crates/devstack-env/src/lib.rs` `Context.bind`,
   `crates/devstack-daemon/src/bind.rs`): `bind::choose` decides from the
@@ -75,7 +78,12 @@ Decided by the implementer (the owner saw it):
   loopback. For a service whose `run`, `stop`, `env` or worker switches
   take `{bind}` (`Service::takes_bind`) the proxy and the front listen on
   the tree's address as well (`Proxy::bind_on`, `Front::bind_on`;
-  `0.0.0.0` replaces the IPv4 loopback). The instance behind them gets
+  `0.0.0.0` replaces the IPv4 loopback). Both are bound once per daemon;
+  when the tree's address fell back to the loopback at the first start and
+  is known at a later one, that start adds the listener there
+  (`Proxy::listen_also`, `Front::listen_also`). The address is asked before
+  the supervisor's locks are taken: on Linux it may ask Docker. The
+  instance behind them gets
   `127.0.0.1` for `{bind}` where the tree's address is a specific one (the
   gateway on Linux): the proxy's upstream, the front and the health check
   go to the loopback, and a gateway-only instance would be cut off from
@@ -105,6 +113,16 @@ Decided by the implementer (the owner saw it):
   daemon's log (`bind_fallback`).
 - The lane container is named by its container name, not a network alias:
   every network the agent connects it to resolves the name already.
+- The hosts overlay (point 2) covers every service of the group's Compose
+  model, not the group's `services`: a container Compose starts for another
+  (`depends_on`) calls native services as well, and a group without
+  `services` starts all of them. It leaves out a service with
+  `network_mode: host`, `service:…` or `container:…`: Docker refuses
+  `extra_hosts` there, and such a stack would no longer start. It is written
+  only in a stack with a native service with a port, the services
+  `DEVSTACK_SERVICE_<SVC>_PORT` names: a stack without one keeps its
+  Compose files as before, at no `docker compose config` per start. Found
+  in the code review after #678.
 
 ## Alternatives considered
 
@@ -126,9 +144,11 @@ Decided by the implementer (the owner saw it):
 - Compose files say `${DEVSTACK_SERVICES_HOST:-host.docker.internal}` and
   `${DEVSTACK_SERVICE_<SVC>_PORT:-<port>}`; a devstack before 0.57.0 does
   not set them, and the defaults give the main tree's values.
-- On Linux the overlay adds `extra_hosts` to every container of a group,
-  whether it calls a native service or not; harmless, and the name means
-  the same as on Docker Desktop.
+- On Linux, in a stack with a native service with a port, the overlay adds
+  `extra_hosts` to every container of a group that can take it, whether it
+  calls a native service or not; harmless, and the name means the same as
+  on Docker Desktop. A container in another's network namespace gets the
+  name only if that one has it.
 - On Linux a `{bind}` service is reached on the gateway: a firewall that
   drops traffic from Docker's networks to the host (some distributions'
   defaults) has to let it through; devstack does not change firewall rules.
@@ -150,10 +170,13 @@ Decided by the implementer (the owner saw it):
   `bind_is_the_trees_address_for_its_containers_or_the_loopback`.
 - `crates/devstack-compose/src/lib.rs`:
   `on_linux_the_containers_get_host_docker_internal_from_the_gateway`,
+  `the_hosts_overlay_covers_every_container_that_can_take_extra_hosts`,
   `the_bridges_gateway_is_its_first_ipv4_address`.
 - `crates/devstack-daemon/src/bind.rs` (the address per platform, the
   proxy's split), `crates/devstack-daemon/src/supervisor/infra.rs`
-  (`compose_is_told_where_the_trees_native_services_are`).
+  (`compose_is_told_where_the_trees_native_services_are`),
+  `crates/devstack-daemon/src/supervisor/lifecycle.rs`
+  (`a_fixed_port_listens_on_the_trees_address_once_it_is_known`).
 - `crates/devstack-node/src/lanerun.rs`:
   `a_lanes_containers_are_told_where_its_native_services_are`.
 - `docs/stack-file.md` ("A container calls a native service", the
