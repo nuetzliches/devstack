@@ -861,6 +861,35 @@ fn a_lane_runs_on_a_node_of_the_pool() {
     cli(&wt, &["up", "--profile", "workers", "--on", "ci-node"]);
     let info = http_get(port, "/info");
     assert!(info.contains("\"workers\":true"), "on the node: {info}");
+    // Stopped by `down`, the lane keeps its lease and its profile: another
+    // one is refused with what to do, with or without the node named, not
+    // run with the old profile without a word (#674).
+    cli(&wt, &["down"]);
+    for args in [
+        &["up", "--profile", "plain", "--on", "ci-node"][..],
+        &["up", "--profile", "plain"][..],
+    ] {
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&wt)
+            .env("DEVSTACK_POOL_DIR", me.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("DEVSTACK_NO_HUB", "1")
+            .env("DEVSTACK_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        let both = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{args:?} ran: {both}");
+        assert!(
+            both.contains("runs with the profile `workers`: `devstack lane stop wt` first"),
+            "{args:?}: {both}"
+        );
+    }
+    cli(&wt, &["up", "--profile", "workers", "--on", "ci-node"]);
     cli(&main, &["lane", "move", "wt", "--to", "local"]);
     let info = http_get(port, "/info");
     assert!(info.contains("\"workers\":true"), "moved here: {info}");

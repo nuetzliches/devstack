@@ -28,6 +28,16 @@ and listed with their assets on the
   tool hooks a skill of their own until members updated, and update the
   pool's coordinator first.
 
+### Fixed
+
+- **`up --profile` no longer runs a started lane with its old profile
+  without a word** (#674). A lane stopped with `devstack down` keeps its
+  lease on a node and the profile it started with; `up --profile <other>`
+  (with `--on`, or without it, here or on a node) came back healthy with
+  the old profile. It is now refused, as a lane on this machine always was:
+  "lane `<x>` runs with the profile `<p>`: `devstack lane stop <x>` first".
+  `--gpus` other than the lease's is refused the same way.
+
 ## [0.56.0] - 2026-12-01
 
 Profiles build on each other: `extends` takes a base's `skip`, `env` and

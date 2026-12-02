@@ -49,3 +49,8 @@ members = ["api", "compose.app.db", "compose.app.cache", "command.ping", "comman
 # A lane started with it runs its background workers, here or on a node.
 [profiles.workers]
 workers = true
+
+# Another profile: a lane started with one is refused the other until it
+# stops (#674).
+[profiles.plain]
+description = "the stack as it is"
