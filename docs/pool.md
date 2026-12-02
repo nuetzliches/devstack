@@ -393,13 +393,20 @@ the container is created anew; a failed build leaves the running one as it
 was and says why. The node reads the lane's Compose files again for that and
 checks them as at the lane's start (what it refuses below), and builds the
 same way: without a network unless the node's is `lan`, without privileges,
-under the image name it gave the member. A build is not held to the lane's
-limits (neither is the first), and a lane builds one image at a time. A
+under the image name it gave the member. What it builds is a copy of the
+build context it checked, made beside the lane's files and removed once
+built (at the lane's start too): a context that is a symlink, a Dockerfile
+or `.dockerignore` that is one, or a context of more than 2 GiB or 200,000
+entries is refused (the copy takes the whole context; `.dockerignore` does
+not make it smaller), and a symlink inside a context stays a link. A build
+is not held to the lane's limits (neither is the first), and a lane builds
+one image at a time; the image a build replaced is removed. A
 `rebuild` needs a node of devstack 0.57.0 or later; an older one refuses it.
 A container's `restart_on` works through the node too: the lane's daemon
 leaves the wish in the lane's `.devstack/node-restarts/`, the node takes it
-within about 5 s, restarts (and builds) that container if it is one of the
-lane's own, and the lane's events say how it went. A group still starting
+within about 5 s (at most one round of them every 30 s per lane; a change
+within that waits for the next), restarts (and builds) that container if it
+is one of the lane's own, and the lane's events say how it went. A group still starting
 holds such wishes until it is up. A change to a group's Compose project or
 its networks needs a restart of the lane.
 

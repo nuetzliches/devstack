@@ -35,11 +35,18 @@ and listed with their assets on the
   group's rebuild builds its built containers; then the container is
   created anew, and a failed build leaves the running one. The node reads
   the lane's Compose files again for it and checks them as at the lane's
-  start, and builds without a network (unless the node's is `lan`), without
-  privileges, under the member's image name. `restart_on` of a container
-  works in a lane on a node too: the lane's daemon asks the node through a
-  file in its `.devstack/`, the node restarts (and builds) only the lane's
-  own containers, and the lane's events say how it went. The dashboard
+  start, copies each build context it checked into a place of its own and
+  builds that copy (at the lane's start too), without a network (unless the
+  node's is `lan`), without privileges, under the member's image name. A
+  context that is a symlink, a Dockerfile or `.dockerignore` that is one,
+  and a context larger than 2 GiB or 200,000 entries are refused (the copy
+  takes the whole context, `.dockerignore` does not shrink it); a symlink
+  inside a context is copied as a link. `restart_on` of a container works in
+  a lane on a node too: the lane's daemon asks the node through a file in
+  its `.devstack/`, the node restarts (and builds) only the lane's own
+  containers, at most one round of them every 30 seconds (a change within
+  that waits for the next round), removes the image a build replaced, and
+  the lane's events say how it went. The dashboard
   shows **Rebuild** for such a container. A container's `rebuild` needs
   devstack 0.57.0 on the node: update the pool's nodes; an older one
   refuses it as before.

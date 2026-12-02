@@ -297,15 +297,43 @@ pub fn take_wishes(src: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// The least time between two rounds of wishes of one lane that act
+/// (security review before 0.57.0, finding 6): each round can build every
+/// built container of the lane once; a wish made within it waits, its file
+/// left where it is, for the first round after.
+pub const WISH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// When each lane's wishes were last carried out.
+static WISHES_DONE: LazyLock<Mutex<BTreeMap<PathBuf, std::time::Instant>>> =
+    LazyLock::new(Default::default);
+
+/// May the wishes of the lease under `dir` be carried out at `now`?
+pub fn wishes_due(dir: &Path, now: std::time::Instant) -> bool {
+    WISHES_DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(dir)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= WISH_INTERVAL)
+}
+
+/// The wishes of the lease under `dir` were carried out at `now`.
+pub fn wishes_done(dir: &Path, now: std::time::Instant) {
+    WISHES_DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dir.to_path_buf(), now);
+}
+
 /// Lanes whose wishes are being carried out now (one thread a lane).
 static WISHING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Default::default);
 
 /// Carry out the wishes of the lease under `dir` on a thread of its own
 /// with `carry`, unless one does already: a build does not hold up the
-/// refresh of the other lanes.
-pub fn wishes_in_background(dir: &Path, carry: impl FnOnce() + Send + 'static) {
-    if !has_wishes(&dir.join("src")) {
-        return;
+/// refresh of the other lanes. Not within [`WISH_INTERVAL`] of the lane's
+/// last round that acted: the wishes wait. Whether a thread was started.
+pub fn wishes_in_background(dir: &Path, carry: impl FnOnce() + Send + 'static) -> bool {
+    if !has_wishes(&dir.join("src")) || !wishes_due(dir, std::time::Instant::now()) {
+        return false;
     }
     /// The lane's place in [`WISHING`], given back however its thread ends.
     struct Held(PathBuf);
@@ -322,16 +350,17 @@ pub fn wishes_in_background(dir: &Path, carry: impl FnOnce() + Send + 'static) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(dir.to_path_buf())
     {
-        return;
+        return false;
     }
     let held = Held(dir.to_path_buf());
     // Not spawned: `held` went with the closure and gave the place back.
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("lane-restarts".into())
         .spawn(move || {
             let _held = held;
             carry();
-        });
+        })
+        .is_ok()
 }
 
 /// What the agent says of a group it was bringing up when it ended.
@@ -1013,6 +1042,35 @@ members = ["compose.app.db", "compose.app.web", "api"]
         assert!(!wishes.join("junk.json").exists());
         assert!(wishes.join("x.json.tmp").exists());
         assert!(take_wishes(&src).is_empty(), "taken once");
+    }
+
+    /// Security review before 0.57.0, finding 6: the lane's code could ask
+    /// for a build every 5 s round. Rounds that act are 30 s apart per
+    /// lane; a wish within that waits, it is not dropped.
+    #[test]
+    fn a_lanes_wishes_wait_for_the_interval() {
+        let d = tempfile::tempdir().unwrap();
+        let (lane, other) = (d.path().join("a"), d.path().join("b"));
+        let src = lane.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(wishes_due(&lane, t0), "the first round acts");
+        wishes_done(&lane, t0);
+        write_wish(&src.join(WISHES), "app", "web").unwrap();
+        assert!(!wishes_due(&lane, t0 + Duration::from_secs(5)));
+        assert!(!wishes_due(
+            &lane,
+            t0 + WISH_INTERVAL - Duration::from_millis(1)
+        ));
+        // Not carried out within the interval, and not dropped either.
+        let s = src.clone();
+        assert!(!wishes_in_background(&lane, move || {
+            take_wishes(&s);
+        }));
+        assert!(has_wishes(&src));
+        assert!(wishes_due(&lane, t0 + WISH_INTERVAL));
+        // Another lane is not held by this one's.
+        assert!(wishes_due(&other, t0 + Duration::from_secs(1)));
     }
 
     #[cfg(unix)]

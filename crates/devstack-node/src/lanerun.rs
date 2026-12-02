@@ -571,6 +571,43 @@ pub(crate) fn secret_name(secret: &str, parts: &[&str]) -> String {
     h.finalize().to_hex()[..24].to_string()
 }
 
+/// A name the lane wrote (a wish's group or service), as the agent's log
+/// shows it: at most 64 characters, quoted, line breaks and control
+/// characters escaped, so it cannot forge a line of the agent's own
+/// (security review before 0.57.0, finding 7).
+fn logged(s: &str) -> String {
+    let short: String = s.chars().take(64).collect();
+    format!("{short:?}")
+}
+
+/// The image a service had before a build, when the build replaced it: its
+/// id, for removal once nothing names it (security review before 0.57.0,
+/// finding 6).
+fn replaced<'a>(before: Option<&'a str>, after: Option<&str>) -> Option<&'a str> {
+    match (before, after) {
+        (Some(b), Some(a)) if a != b => Some(b),
+        _ => None,
+    }
+}
+
+/// The id of the image `name`, if the node has it.
+fn image_id(name: &str) -> Option<String> {
+    docker(&["image", "inspect", "--format", "{{.Id}}", name])
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
+/// Remove the image `id` a build of the lane just replaced, only when
+/// nothing names it any more (another member's tag on the same image keeps
+/// it) and no container uses it (`docker image rm` without `-f` refuses).
+fn remove_replaced(id: &str) {
+    let unnamed = docker(&["image", "inspect", "--format", "{{len .RepoTags}}", id])
+        .is_ok_and(|n| n.trim() == "0");
+    if unnamed {
+        let _ = docker(&["image", "rm", id]);
+    }
+}
+
 /// What tells this agent's lane containers, images and network rules from
 /// another agent's on the same Docker engine (one agent per pool,
 /// ADR-0034): 8 hex digits of its secret, the `devstack.agent` label.
@@ -628,6 +665,34 @@ struct Checked {
     overlay: String,
     /// The services it runs that are built from a `build` section.
     built: BTreeSet<String>,
+    /// The copy of their build contexts the model names: kept while
+    /// Compose builds, removed when this goes.
+    _copy: BuildCopy,
+}
+
+/// Where a lease keeps the copies of its build contexts while it builds
+/// ([`crate::confine::copy_builds`]): beside the mirror, where the lane
+/// does not write.
+const BUILDS: &str = "build";
+
+/// A copy of a group's build contexts, removed when it goes, whether the
+/// build succeeded or not.
+struct BuildCopy(PathBuf);
+
+impl BuildCopy {
+    /// A new, unused place under `dir` (the lease's [`BUILDS`]).
+    fn new(dir: &Path) -> Self {
+        let mut b = [0u8; 6];
+        rand::fill(&mut b[..]);
+        let tag: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        BuildCopy(dir.join(tag))
+    }
+}
+
+impl Drop for BuildCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Checked {
@@ -988,6 +1053,14 @@ impl LaneRun {
         let mut raw = raw;
         crate::confine::pin_gpus(&mut raw, &model, &mirror.services, &self.gpus)
             .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
+        // What Docker builds: a copy of the contexts just checked, made
+        // without following a link, where the lane cannot write (security
+        // review before 0.57.0, finding 1). The running lane writes the
+        // mirror; a context it swapped for a link after the check would
+        // have been built as what the link names.
+        let copy = BuildCopy::new(&self.dir.join(BUILDS));
+        crate::confine::copy_builds(&mut raw, &model, &src, &mirror.services, &copy.0)
+            .map_err(|e| RunError::Config(format!("compose group `{name}`: {e}")))?;
         // What Compose runs from here on: the model just checked.
         let rendered = crate::confine::render(
             raw,
@@ -1037,6 +1110,7 @@ impl LaneRun {
             rendered,
             overlay,
             built,
+            _copy: copy,
         })
     }
 
@@ -1137,12 +1211,22 @@ impl LaneRun {
             }
         }
         // Offline unless the node's network is `lan`, under the member's
-        // image name, as at the start (the overlay says both).
-        dc.build(&g, service, rebuild).map_err(|e| e.to_string())?;
+        // image name, as at the start (the overlay says both), from the
+        // copy of the contexts, which goes once built.
+        let image = self.build_image(&project.project, service);
+        let before = image_id(&image);
+        let built = dc.build(&g, service, rebuild);
+        drop(checked);
+        built.map_err(|e| e.to_string())?;
         if !self.running() {
             return Err("the lane stopped while its image was built".into());
         }
         dc.recreate(&g, service).map_err(|e| e.to_string())?;
+        // The image the container ran until now, if nothing names it any
+        // more: every build would leave one behind.
+        if let Some(old) = replaced(before.as_deref(), image_id(&image).as_deref()) {
+            remove_replaced(old);
+        }
         Ok(true)
     }
 
@@ -1158,7 +1242,11 @@ impl LaneRun {
         let _one = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if crate::laneinfra::any_starting(&self.dir) {
+        // Within the interval since the last round that acted, the wishes
+        // wait in their files (security review before 0.57.0, finding 6).
+        if crate::laneinfra::any_starting(&self.dir)
+            || !crate::laneinfra::wishes_due(&self.dir, std::time::Instant::now())
+        {
             return;
         }
         let src = self.src();
@@ -1174,24 +1262,32 @@ impl LaneRun {
             }
         };
         let projects = crate::laneinfra::projects(&self.dir).unwrap_or_default();
+        let mut acted = false;
         for (group, service) in wishes {
             let mine = projects.contains_key(&group)
                 && crate::laneinfra::may_act(&stack, &group, &service, "restart").is_ok()
                 && self.started(&stack, &group).contains(&service);
+            // The names are the lane's: quoted, short (finding 7).
+            let (g, s) = (logged(&group), logged(&service));
             if !mine {
                 eprintln!(
-                    "lane {}: a restart of `{group}.{service}` asked for, not one of its containers: ignored",
+                    "lane {}: a restart of {g}.{s} asked for, not one of its containers: ignored",
                     self.id
                 );
                 continue;
             }
+            acted = true;
             let r = self.restart_locked(&group, &service, false);
             if let Err(e) = &r {
-                eprintln!("lane {}: restart of `{group}.{service}`: {e}", self.id);
+                eprintln!("lane {}: restart of {g}.{s}: {e}", self.id);
             }
             if let Err(e) = crate::laneinfra::record_restart(&self.dir, &group, &service, &r) {
                 eprintln!("lane {}: {e}", self.id);
             }
+        }
+        // The interval runs from the end of the round's builds.
+        if acted {
+            crate::laneinfra::wishes_done(&self.dir, std::time::Instant::now());
         }
         let _ = crate::laneinfra::refresh(&self.dir, &src, None);
     }
@@ -1218,6 +1314,8 @@ impl LaneRun {
         let src = self.src();
         let compose_dir = self.compose_dir();
         std::fs::create_dir_all(&compose_dir).map_err(|e| RunError::Io(compose_dir.clone(), e))?;
+        // Copies of build contexts an agent that ended mid-build left.
+        let _ = std::fs::remove_dir_all(self.dir.join(BUILDS));
         // A profile with `data = "fresh"` (ADR-0041): its slot's volumes go
         // before its containers are made (ADR-0038 keeps them otherwise).
         let fresh = self
@@ -1856,6 +1954,37 @@ mod tests {
             ..d
         };
         assert_eq!(old.host(), "127.0.0.1:7600");
+    }
+
+    /// Security review before 0.57.0, finding 7: a wish's group and service
+    /// come from a file the lane wrote, and went into the agent's log as
+    /// they were (a line break forged a line of the agent's own).
+    #[test]
+    fn a_name_the_lane_wrote_is_logged_quoted_and_short() {
+        let forged = "web\nnode: lease l2 purged\u{1b}[2K";
+        let shown = logged(forged);
+        assert!(
+            !shown.contains('\n') && !shown.contains('\u{1b}'),
+            "{shown}"
+        );
+        assert!(shown.starts_with('"') && shown.ends_with('"'), "{shown}");
+        assert_eq!(logged("web"), "\"web\"");
+        assert!(logged(&"x".repeat(10_000)).len() < 100);
+    }
+
+    /// Security review before 0.57.0, finding 6: every build on a wish
+    /// left the image before it behind, without a name.
+    #[test]
+    fn the_image_a_build_replaced_is_the_one_to_remove() {
+        assert_eq!(
+            replaced(Some("sha256:a"), Some("sha256:b")),
+            Some("sha256:a")
+        );
+        // The build cache made the same image: nothing was replaced.
+        assert_eq!(replaced(Some("sha256:a"), Some("sha256:a")), None);
+        // None before (a first build), or none after (it failed).
+        assert_eq!(replaced(None, Some("sha256:b")), None);
+        assert_eq!(replaced(Some("sha256:a"), None), None);
     }
 
     #[test]

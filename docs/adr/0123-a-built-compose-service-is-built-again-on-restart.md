@@ -87,6 +87,18 @@ note of 2026-10-21 ("Compose builds nothing once the daemon answered"):
   passed (a refused check leaves the files the containers run from), then
   `docker compose build [--no-cache] <svc>` and `up -d --wait --no-deps
   --no-build --force-recreate <svc>` on those files, never the lane's.
+- **The context is copied, then built** (security review before 0.57.0,
+  finding 1; the owner decided on 2026-12-02). The model named the build
+  context in the mirror, which the running lane writes: it could swap a
+  checked context for a symlink before `docker compose build`, and Docker
+  built what the link named. `check_group` now copies each context (and
+  each local `additional_contexts` entry) of the services the lane starts
+  into `build/<random>/` of the lease, beside the mirror, without following
+  a link (`confine::copy_builds`, `safefs::copy_dir_beneath`), and renders
+  the model against the copy; the copy goes when the build ends, built or
+  not. A failed copy fails the check, so the old container keeps running.
+  [ADR-0033](0033-a-node-decides-what-runs-on-it.md)'s note of the same day
+  has the rules.
 - **Where it acts.** `POST v1/infra/{g}/{s}/restart|rebuild`, a Compose
   service's `restart`/`rebuild` by its name and a group's `restart`/
   `rebuild` all go to `LaneRun::restart_container` on the node; a container
@@ -138,11 +150,32 @@ note of 2026-10-21 ("Compose builds nothing once the daemon answered"):
   (`restarted`) is not on the card; it is how the error reaches the lane's
   view.
 - The wish files' place and form, the 32 a round, the event wording.
+- After the security review before 0.57.0:
+  - **Copy, not a throwaway container.** Building inside a container that
+    sees a read-only snapshot would need a second engine or BuildKit inside
+    it; a copy the agent makes is plain file work, keeps the node's build
+    cache, and leaves the build exactly as before. The copy takes the whole
+    context: `.dockerignore` is not applied to it (Docker applies it to the
+    copy), so a large context costs disk and time per build, capped at
+    2 GiB and 200,000 entries per group and check.
+  - **The first start copies too.** At the start nothing of the lane runs
+    and the node takes no sync, so no one could swap a context; copying
+    anyway keeps one path for the start and the restart and does not rest
+    on that staying true.
+  - **Wishes at most every 30 s per lane.** A round of wishes that acted
+    holds the lane's next round for 30 s from its end; a wish made meanwhile
+    stays in its file (finding 6). A build that replaced the container's
+    image removes the image before it when nothing names it any more and
+    no container uses it (`docker image rm` without `-f`). A wish's group
+    and service go into the agent's log quoted and cut to 64 characters
+    (finding 7).
 
 ### Enforced by
 
 `crates/devstack-node/src/lanerun.rs` (`check_group`, `restart_container`,
-`carry_out_wishes`, the `built` flag in `initial_infra`),
+`carry_out_wishes`, the `built` flag in `initial_infra`, `BuildCopy`,
+`replaced`), `crates/devstack-node/src/confine.rs` (`copy_builds`),
+`crates/devstack-node/src/safefs.rs` (`copy_dir_beneath`),
 `crates/devstack-node/src/laneinfra.rs` (`build_lock`, `take_wishes`,
 `write_wish`, `set_built`, `record_restart`, `named`),
 `crates/devstack-node/src/node.rs` (`InfraRoute`, `act_named`, the refresh
@@ -156,6 +189,12 @@ loop), `crates/devstack-daemon/src/supervisor/infra.rs`
 `a_group_that_is_starting_holds_its_restarts` (laneinfra),
 `the_daemon_reads_its_infrastructure_as_created_before_it_runs` (lanerun),
 `a_lane_on_a_node_knows_its_built_containers_and_their_restarts` (infra),
-`a_request_that_names_containers_needs_a_node_that_acts_on_them` (remote).
+`a_request_that_names_containers_needs_a_node_that_acts_on_them` (remote),
+`the_node_builds_a_copy_of_the_checked_context`,
+`a_build_context_larger_than_the_node_copies_is_refused`,
+`a_link_in_a_build_context_is_copied_as_a_link_or_refused` (confine),
+`a_lanes_wishes_wait_for_the_interval` (laneinfra),
+`the_image_a_build_replaced_is_the_one_to_remove`,
+`a_name_the_lane_wrote_is_logged_quoted_and_short` (lanerun).
 The build and recreate on a node are verified on a pool node with a probe
 lane.

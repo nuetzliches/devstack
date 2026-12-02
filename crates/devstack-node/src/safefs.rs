@@ -94,6 +94,69 @@ pub fn read_beneath(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// What a copy ([`copy_dir_beneath`]) may still take: bytes of files, and
+/// entries (files, directories, links).
+#[derive(Debug, Clone, Copy)]
+pub struct CopyBudget {
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+impl CopyBudget {
+    fn entry(&mut self) -> io::Result<()> {
+        self.entries = self.entries.checked_sub(1).ok_or_else(too_large)?;
+        Ok(())
+    }
+
+    fn copy(&mut self, from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.bytes = self.bytes.checked_sub(n as u64).ok_or_else(too_large)?;
+            to.write_all(&buf[..n])?;
+        }
+    }
+}
+
+fn too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, "more than a copy may take")
+}
+
+/// Copy the directory `rel` beneath `root` (empty: `root` itself) into
+/// `dest`, which must not exist yet, within `budget`: directories, regular
+/// files (their permission bits) and symlinks, each link copied as a link,
+/// never followed; anything else (a FIFO, a socket, a device) is refused.
+/// On Unix every directory is opened beneath the one before it with
+/// `O_NOFOLLOW`, so a link the lane puts anywhere on the way, the directory
+/// itself included, fails the copy instead of redirecting it, even while
+/// the copy runs.
+pub fn copy_dir_beneath(
+    root: &Path,
+    rel: &Path,
+    dest: &Path,
+    budget: &mut CopyBudget,
+) -> io::Result<()> {
+    let comps = if rel.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        components(rel)?
+    };
+    imp::copy_dir(root, &comps, rel, dest, budget)
+}
+
+fn not_copyable(rel: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "`{}` is neither a file, a directory nor a link",
+            rel.display()
+        ),
+    )
+}
+
 /// `path` (absolute, or relative to `root`) as it resolves, if that is
 /// beneath `root`: for paths handed to Docker, which follows links. A path
 /// that does not exist yet is resolved as far as it does.
@@ -357,6 +420,137 @@ mod imp {
         }
         Ok(f)
     }
+
+    /// A link (or a file) where a directory was: the lane's, refused.
+    fn link_or(e: io::Error, rel: &Path) -> io::Error {
+        match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => symlink_err(rel),
+            _ => e,
+        }
+    }
+
+    /// The names in `dir`, `.` and `..` left out.
+    fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        // `closedir` closes the descriptor it was given: a copy of `dir`.
+        let fd = check(unsafe { libc::dup(dir.as_raw_fd()) })?;
+        let d = unsafe { libc::fdopendir(fd) };
+        if d.is_null() {
+            let e = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        unsafe { libc::rewinddir(d) };
+        let mut out = Vec::new();
+        loop {
+            let e = unsafe { libc::readdir(d) };
+            if e.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*e).d_name.as_ptr()) };
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                out.push(name.to_owned());
+            }
+        }
+        unsafe { libc::closedir(d) };
+        Ok(out)
+    }
+
+    fn read_link_at(dir: &OwnedFd, name: &CString) -> io::Result<std::ffi::OsString> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let n = unsafe {
+            libc::readlinkat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(n as usize);
+        Ok(std::ffi::OsString::from_vec(buf))
+    }
+
+    pub fn copy_dir(
+        root: &Path,
+        comps: &[std::ffi::OsString],
+        rel: &Path,
+        dest: &Path,
+        budget: &mut CopyBudget,
+    ) -> io::Result<()> {
+        let mut fds = walk(root, comps, false)
+            .map_err(|e| link_or(e, rel))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("`{}` does not exist", rel.display()),
+                )
+            })?;
+        let dir = fds.pop().expect("the root at least");
+        std::fs::create_dir(dest)?;
+        copy_entries(&dir, dest, rel, budget)
+    }
+
+    fn copy_entries(
+        dir: &OwnedFd,
+        dest: &Path,
+        rel: &Path,
+        budget: &mut CopyBudget,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        for name in names(dir)? {
+            let os = OsStr::from_bytes(name.to_bytes());
+            let here = rel.join(os);
+            let to = dest.join(os);
+            budget.entry()?;
+            match kind_at(dir, &name)? {
+                libc::S_IFDIR => {
+                    let sub = open_dir_at(dir, &name).map_err(|e| link_or(e, &here))?;
+                    std::fs::create_dir(&to)?;
+                    copy_entries(&sub, &to, &here, budget)?;
+                    let mode = std::fs::File::from(sub).metadata()?.permissions().mode();
+                    // The agent removes the copy again: it keeps its rights.
+                    std::fs::set_permissions(
+                        &to,
+                        std::fs::Permissions::from_mode(mode & 0o777 | 0o700),
+                    )?;
+                }
+                libc::S_IFREG => {
+                    // Opened without following a link: one swapped in since
+                    // `kind_at` fails here.
+                    let fd = check(unsafe {
+                        libc::openat(
+                            dir.as_raw_fd(),
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                        )
+                    })
+                    .map_err(|e| link_or(e, &here))?;
+                    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+                    let meta = f.metadata()?;
+                    if !meta.is_file() {
+                        return Err(not_copyable(&here));
+                    }
+                    let mode = meta.permissions().mode() & 0o777 | 0o600;
+                    let mut out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode)
+                        .open(&to)?;
+                    budget.copy(&mut f, &mut out)?;
+                    out.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                }
+                libc::S_IFLNK => {
+                    let target = read_link_at(dir, &name)?;
+                    std::os::unix::fs::symlink(target, &to)?;
+                }
+                _ => return Err(not_copyable(&here)),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(unix))]
@@ -462,6 +656,56 @@ mod imp {
             ));
         }
         std::fs::File::open(p)
+    }
+
+    /// As on Unix, checked one entry at a time (a node runs lanes on Linux
+    /// only): a link is refused here, not copied.
+    pub fn copy_dir(
+        root: &Path,
+        comps: &[std::ffi::OsString],
+        rel: &Path,
+        dest: &Path,
+        budget: &mut CopyBudget,
+    ) -> io::Result<()> {
+        let dir = walk(root, comps, false)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("`{}` does not exist", rel.display()),
+            )
+        })?;
+        std::fs::create_dir(dest)?;
+        copy_entries(&dir, dest, rel, budget)
+    }
+
+    fn copy_entries(
+        dir: &Path,
+        dest: &Path,
+        rel: &Path,
+        budget: &mut CopyBudget,
+    ) -> io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let here = rel.join(e.file_name());
+            let to = dest.join(e.file_name());
+            budget.entry()?;
+            let m = std::fs::symlink_metadata(e.path())?;
+            if m.file_type().is_symlink() {
+                return Err(symlink_err(&here));
+            } else if m.is_dir() {
+                std::fs::create_dir(&to)?;
+                copy_entries(&e.path(), &to, &here, budget)?;
+            } else if m.is_file() {
+                let mut f = std::fs::File::open(e.path())?;
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to)?;
+                budget.copy(&mut f, &mut out)?;
+            } else {
+                return Err(not_copyable(&here));
+            }
+        }
+        Ok(())
     }
 }
 
