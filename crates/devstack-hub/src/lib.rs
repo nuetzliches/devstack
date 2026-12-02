@@ -4114,6 +4114,12 @@ fn foreign(port: u16) -> String {
 /// nothing. The hub proves it knows the token by hashing a fresh nonce with
 /// it (`GET /hub/ping?nonce=`); the token never goes over the wire for that.
 pub fn who_answers(port: u16) -> Listener {
+    who_answers_within(port, Duration::from_secs(3))
+}
+
+/// [`who_answers`], the hub's proof awaited for `within` at most: for
+/// whoever has a budget of their own (a hook's tool call, #672).
+pub fn who_answers_within(port: u16, within: Duration) -> Listener {
     if !answers(port) {
         return Listener::Nothing;
     }
@@ -4122,7 +4128,7 @@ pub fn who_answers(port: u16) -> Listener {
     };
     let nonce = random_hex();
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
+        .timeout_global(Some(within))
         .http_status_as_error(false)
         .build()
         .new_agent();

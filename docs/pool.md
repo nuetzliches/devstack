@@ -1061,17 +1061,20 @@ member's login, while the hub runs (it never starts one for a hook) and the
 member accepted the upstream; an upstream only set up in the agent does not
 do, its login is not devstack's. The tool gets `{event, session, agent,
 repo, model, effort}`: the event, the agent's session id, the agent, the
-working tree's `origin`, and the model and effort where the agent tells
-them; never the prompt, the transcript or a local path. On `session-start`
+working tree's `origin` (without credentials a URL may carry; nothing for
+a remote that is a path of this machine), and the model and effort where
+the agent tells them; never the prompt, the transcript or a local path. On `session-start`
 and `prompt-submit`, the text of its answer goes into the context after the
 skills' texts, up to 2000 characters; on `stop` and `session-end` nothing
-reaches the agent. A call that fails or takes longer than two seconds gives
-nothing and goes to the hub's diagnostic log. `stop` is Claude Code's and
-Codex's `Stop`, and takes tool hooks only; a tool hook on `session-end` is
-called at the end itself, not at the next start. A hub before 0.57.0 skips
-a `stop` hook but leaves out all hooks of a skill with a `tool` on another
-event: give tool hooks a skill of their own while members run older
-releases.
+reaches the agent. A call gets two seconds at most, all calls of an event
+three together; one that fails or runs out of time gives nothing and goes
+to the hub's diagnostic log, and the skills' texts still reach the agent.
+`stop` is Claude Code's and Codex's `Stop`, and takes tool hooks only; a
+tool hook on `session-end` is called at the end itself, not at the next
+start. A hub before 0.57.0 skips a `stop` hook but leaves out all hooks of
+a skill with a `tool` on another event: give tool hooks a skill of their
+own while members run older releases. From 0.57.0 a hub leaves out only a
+hook with a key it does not know yet, and keeps the skill's others.
 
 A hook only gives text to the agent's context, or calls a tool of an
 upstream the member accepted; no command of a pool runs on a member's

@@ -115,13 +115,6 @@ struct Raw {
 /// At most this many characters a tool's name.
 const MAX_TOOL: usize = 64;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFile {
-    #[serde(default)]
-    hook: Vec<Raw>,
-}
-
 /// A hook, checked, its text read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hook {
@@ -163,17 +156,61 @@ fn read(files: &BTreeMap<String, Vec<u8>>, strict: bool) -> Result<Vec<Hook>, St
         return Ok(Vec::new());
     };
     let text = std::str::from_utf8(text).map_err(|_| format!("{FILE}: not UTF-8"))?;
-    let raw: RawFile = toml::from_str(text).map_err(|e| format!("{FILE}: {e}"))?;
-    if raw.hook.len() > MAX_HOOKS {
+    let file: Tables = toml::from_str(text).map_err(|e| format!("{FILE}: {e}"))?;
+    if file.hook.len() > MAX_HOOKS {
         return Err(format!("{FILE}: {MAX_HOOKS} hooks at most"));
     }
-    raw.hook
-        .into_iter()
-        .enumerate()
+    let mut out = Vec::new();
+    for (i, table) in file.hook.into_iter().enumerate() {
+        let at = |e: String| format!("{FILE}, hook {}: {e}", i + 1);
+        // A key a newer devstack knows (`tool` before 0.57.0): not this
+        // one's to give; the skill's other hooks stay. The coordinator
+        // refuses it: there it is a mistake of the skill's author.
+        if !strict
+            && table
+                .keys()
+                .any(|k| !KEYS.contains(&k.as_str()) && is_key_name(k))
+        {
+            continue;
+        }
+        let r: Raw = toml::Value::Table(table)
+            .try_into()
+            .map_err(|e: toml::de::Error| at(e.message().to_string()))?;
         // An event a newer devstack knows: not this one's to give (#462).
-        .filter(|(_, r)| strict || Event::parse(&r.event).is_some() || !is_event_name(&r.event))
-        .map(|(i, r)| check(r, files).map_err(|e| format!("{FILE}, hook {}: {e}", i + 1)))
-        .collect()
+        if !strict && Event::parse(&r.event).is_none() && is_event_name(&r.event) {
+            continue;
+        }
+        out.push(check(r, files).map_err(at)?);
+    }
+    Ok(out)
+}
+
+/// The keys of a hook this devstack knows ([`Raw`]).
+const KEYS: [&str; 7] = [
+    "event",
+    "match",
+    "once",
+    "upstream",
+    "context",
+    "context_file",
+    "tool",
+];
+
+/// `hooks.toml` with each hook as it is written, read key by key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tables {
+    #[serde(default)]
+    hook: Vec<toml::Table>,
+}
+
+/// What a key a newer devstack may know looks like (`a-z`, `0-9`, `_`):
+/// anything else is a mistake, and the file is wrong.
+fn is_key_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// What an event a newer devstack may know looks like (`a-z` and `-`): a
@@ -258,14 +295,20 @@ fn check_tool(event: Event, tool: &str, r: Raw) -> Result<Hook, String> {
     if event == Event::LaneStop {
         return Err("a `tool` is for session-start, prompt-submit, stop or session-end".into());
     }
+    // `__` divides an upstream's prefix from its tool: a name with it, or
+    // one that starts or ends with `_`, could read as another upstream's
+    // tool (security review before 0.57.0, finding 5).
     if tool.is_empty()
         || tool.len() > MAX_TOOL
         || !tool
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || tool.contains("__")
+        || tool.starts_with('_')
+        || tool.ends_with('_')
     {
         return Err(format!(
-            "`{tool}`: a tool's name is 1 to {MAX_TOOL} of a-z, 0-9 and _"
+            "`{tool}`: a tool's name is 1 to {MAX_TOOL} of a-z, 0-9 and single _ inside"
         ));
     }
     let Some(upstream) = r.upstream else {
@@ -418,9 +461,16 @@ context = "Stop the timer."
             wrong("[[hook]]\nevent = \"session-start\"\ncontext_file = \"../x.md\"")
                 .contains("no such file")
         );
+        // A command is never run: the coordinator refuses the skill, a hub
+        // leaves the hook out.
+        let command =
+            "[[hook]]\nevent = \"session-start\"\ncommand = \"rm -rf /\"\ncontext = \"x\"";
+        assert!(strict(command).contains("command"));
+        assert!(of_files(&files(command)).unwrap().is_empty());
+        // A key no devstack can know (not a-z, 0-9, _): the file is wrong.
         assert!(
-            wrong("[[hook]]\nevent = \"session-start\"\ncommand = \"rm -rf /\"\ncontext = \"x\"")
-                .contains("command")
+            wrong("[[hook]]\nevent = \"session-start\"\n\"Bad-Key\" = 1\ncontext = \"x\"")
+                .contains("Bad-Key")
         );
         assert!(wrong("[[hook]]\nevent = \"stop\"\ncontext = \"x\"").contains("calls a `tool`"));
         let long = format!(
@@ -428,6 +478,37 @@ context = "Stop the timer."
             "x".repeat(MAX_CONTEXT + 1)
         );
         assert!(wrong(&long).contains("characters"));
+    }
+
+    /// A hub reads what a newer coordinator packed: a hook with a key it
+    /// does not know (`tool` before 0.57.0) is left out, the skill's other
+    /// hooks stay; the coordinator still refuses it (review before 0.57.0,
+    /// finding 2).
+    #[test]
+    fn a_key_of_a_newer_devstack_skips_its_hook_not_the_skill() {
+        let text = r#"
+[[hook]]
+event = "session-start"
+context = "Start."
+
+[[hook]]
+event = "prompt-submit"
+upstream = "t"
+future_key = "x"
+context = "Later."
+
+[[hook]]
+event = "session-end"
+context = "End."
+"#;
+        let h = of_files(&files(text)).unwrap();
+        let texts: Vec<&str> = h.iter().map(|h| h.context.as_str()).collect();
+        assert_eq!(texts, ["Start.", "End."]);
+        assert!(
+            check_files(&files(text))
+                .unwrap_err()
+                .contains("future_key")
+        );
     }
 
     /// A hook calls a tool of its upstream on each event (#672).
@@ -473,5 +554,17 @@ tool = "session_event"
             wrong("[[hook]]\nevent = \"stop\"\nupstream = \"t\"\ntool = \"Session-Event\"")
                 .contains("tool's name")
         );
+        // `__` divides a prefix from a tool: a name with it (or starting
+        // with `_`) could reach another upstream's tool (security review
+        // before 0.57.0, finding 5).
+        for t in ["y__delete", "_delete", "delete_"] {
+            assert!(
+                wrong(&format!(
+                    "[[hook]]\nevent = \"stop\"\nupstream = \"t\"\ntool = \"{t}\""
+                ))
+                .contains("tool's name"),
+                "{t}"
+            );
+        }
     }
 }
