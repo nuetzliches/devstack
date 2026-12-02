@@ -14,7 +14,7 @@ export type FlowNode = {
   color: number;
 };
 
-export type PhaseId = 'start' | 'prompt' | 'lane-stop' | 'end';
+export type PhaseId = 'start' | 'prompt' | 'answer' | 'lane-stop' | 'end';
 
 /** A phase of a session and the hooks that give their text in it. */
 export type Phase = {
@@ -51,6 +51,7 @@ export function flowNodes(state: PoolSkillsState | null): FlowNode[] {
 const PHASES: { id: PhaseId; event: HookEvent; title: string; trigger: string }[] = [
   { id: 'start', event: 'session-start', title: 'A session starts', trigger: 'every new session, and again after its context was cleared' },
   { id: 'prompt', event: 'prompt-submit', title: 'A prompt matches', trigger: 'you send a prompt that matches the hook\'s pattern' },
+  { id: 'answer', event: 'stop', title: 'An answer ends', trigger: 'the agent finished an answer: the hook calls its upstream\'s tool, nothing reaches the agent' },
   { id: 'lane-stop', event: 'lane-stop', title: 'A lane stops', trigger: 'devstack lane stop, or the agent\'s lane_stop: the text follows its output' },
   { id: 'end', event: 'session-end', title: 'A session ends', trigger: 'the agent ends the session: devstack notes it, the next session in the same working tree gets the text' },
 ];
@@ -75,6 +76,7 @@ export function phases(nodes: FlowNode[]): Phase[] {
 
 /** How often a hook gives its text, in words. */
 export function onceText(h: HookDetail): string {
+  if (h.tool) return h.event === 'stop' ? 'at the end of every answer' : h.event === 'session-end' ? 'at the end of the session' : h.event === 'prompt-submit' ? 'on every prompt' : 'at every start';
   if (h.event === 'lane-stop') return 'on every stop';
   if (h.event === 'session-end') return 'once, at the next start';
   return h.once === 'match' ? 'once a session for each match' : 'once a session';
@@ -83,7 +85,8 @@ export function onceText(h: HookDetail): string {
 /** What a hook waits for, in words. */
 export function conditionText(h: HookDetail): string {
   const parts: string[] = [];
-  if (h.upstream) parts.push(`the upstream ${h.upstream} is there (accepted, or set up in the agent)`);
+  if (h.upstream && h.tool) parts.push(`the upstream ${h.upstream} is accepted, and the hub runs`);
+  else if (h.upstream) parts.push(`the upstream ${h.upstream} is there (accepted, or set up in the agent)`);
   if (h.pattern) parts.push('the prompt matches its pattern');
   return parts.length ? parts.join('; ') : 'none';
 }
@@ -136,6 +139,7 @@ export function recordText(r: ActivityRecord, skillOf: (key: string) => string |
     'prompt-submit': 'prompt',
     'lane-stop': 'lane stop',
     'session-end': 'session end',
+    stop: 'end of an answer',
   };
   const names = [...new Set(r.hooks.map((h) => skillOf(refKey(h)) ?? h.skill))];
   if (r.recorded) return { title: `End noted: ${names.join(', ')}`, detail: 'given at the next start in this working tree' };

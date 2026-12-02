@@ -170,7 +170,7 @@ export type SkillState = {
 };
 
 /** When a hook gives its text. */
-export type HookEvent = 'session-start' | 'prompt-submit' | 'lane-stop' | 'session-end';
+export type HookEvent = 'session-start' | 'prompt-submit' | 'lane-stop' | 'session-end' | 'stop';
 
 /** A hook of a skill as the hub gives it (#482). */
 export type HookDetail = {
@@ -183,7 +183,9 @@ export type HookDetail = {
   once: 'session' | 'match';
   /** The pool's MCP upstream it is bound to. */
   upstream?: string;
-  /** The start of its text. */
+  /** The tool of `upstream` it calls on every event, whose answer is its text. */
+  tool?: string;
+  /** The start of its text; for a tool hook, what it calls. */
   preview: string;
   /** The agents that get it, by name. */
   agents: string[];

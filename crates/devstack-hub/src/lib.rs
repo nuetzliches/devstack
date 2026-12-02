@@ -639,6 +639,7 @@ fn router(state: AppState) -> axum::Router {
         .route("/hub/upstreams/tools", get(upstream_tools))
         .route("/hub/upstreams/instructions", get(upstream_instructions))
         .route("/hub/upstreams/call", post(upstream_call))
+        .route("/hub/upstreams/hook", post(upstream_hook_call))
         .route(
             "/hub/upstreams/filters",
             get(upstream_filters).put(upstream_filters_put),
@@ -3157,6 +3158,43 @@ async fn upstream_call(State(s): State<AppState>, Json(b): Json<CallBody>) -> Re
             diag::info(
                 "upstream_call",
                 serde_json::json!({ "tool": name, "error": r["isError"] == true }),
+            );
+            Json(r).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct HookCallBody {
+    pool: String,
+    name: String,
+    tool: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+/// `POST /hub/upstreams/hook {pool, name, tool, arguments}`: a skill's tool
+/// hook (#672), called by `devstack hook` on the agent's event. The pool's
+/// upstream by its name in the pool's list, only while accepted.
+async fn upstream_hook_call(State(s): State<AppState>, Json(b): Json<HookCallBody>) -> Response {
+    let ups = s.upstreams.clone();
+    let tool = format!("{}:{}__{}", b.pool, b.name, b.tool);
+    let http = ureq::Agent::config_builder()
+        // The dispatcher waits for less; a late answer is dropped there.
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    match tokio::task::spawn_blocking(move || {
+        ups.call_pool(&http, &b.pool, &b.name, &b.tool, b.arguments)
+    })
+    .await
+    {
+        Ok(r) => {
+            diag::info(
+                "upstream_hook_call",
+                serde_json::json!({ "tool": tool, "error": r["isError"] == true }),
             );
             Json(r).into_response()
         }

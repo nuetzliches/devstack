@@ -199,7 +199,8 @@ const hookAgents = computed(() => (state.value?.agents ?? []).filter((a) => a.en
           Skill sets your pools hand out, installed into the user skill folders of the agents you switch on. A skill bound to repositories goes into the
           agents' folders in their working trees instead, where it ignores itself: git never sees it, and no file of a repository changes. A skill of your own
           of the same name, or one you changed, is left as it is. An agent sees a new or removed skill in its next session. A skill's hooks give its text to
-          the agents that support them at a session's start or on a matching prompt; they never run a command.
+          the agents that support them at a session's start or on a matching prompt, or call a tool of an upstream you accepted; they never run a command
+          on this machine.
         </p>
       </div>
       <button type="button" class="btn btn-sm" :disabled="busy === 'sync' || !state" title="Install what is missing again" data-testid="skills-sync" @click="sync">

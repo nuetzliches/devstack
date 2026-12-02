@@ -1619,6 +1619,37 @@ impl Upstreams {
         }
     }
 
+    /// A skill's tool hook (#672): `tool` of the upstream `name` of `pool`,
+    /// only while the member accepted it (and so under its prefix, whatever
+    /// the member chose), with the filters and allow list of any call.
+    pub fn call_pool(
+        &self,
+        http: &ureq::Agent,
+        pool: &str,
+        name: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Value {
+        match self.pool_tool(pool, name, tool) {
+            Some(full) => self.call(http, &full, arguments),
+            None => json!({
+                "content": [{ "type": "text", "text": format!("the upstream `{name}` of `{pool}` is not accepted") }],
+                "isError": true,
+            }),
+        }
+    }
+
+    /// The name the tool `tool` of the upstream `name` of `pool` has here
+    /// (`<prefix>__<tool>`), while the member accepted it.
+    fn pool_tool(&self, pool: &str, name: &str, tool: &str) -> Option<String> {
+        let key = format!("{pool}:{name}");
+        self.list()
+            .ok()?
+            .into_iter()
+            .find(|u| u.name == key)
+            .map(|u| format!("{}__{tool}", u.prefix()))
+    }
+
     /// Ask the upstream `name` for its tools unless it was asked within the
     /// last minute: its session opens, and with it its `instructions` are
     /// known. For [`Self::instructions`], one upstream per thread.
@@ -2914,6 +2945,47 @@ mod tests {
 
     fn used(ups: &Upstreams) -> Vec<String> {
         ups.list().unwrap().into_iter().map(|u| u.name).collect()
+    }
+
+    /// A tool hook names the pool's upstream by its name in the pool's list;
+    /// the hub calls it under the prefix the member gave it, and only while
+    /// accepted (#672).
+    #[test]
+    fn a_tool_hook_reaches_a_pools_upstream_only_while_accepted() {
+        let d = tempfile::tempdir().unwrap();
+        let pools: Pools = std::sync::Arc::new(Mutex::new(vec![(
+            "team".into(),
+            Some(vec![entry(
+                "time-track",
+                "https://time.example.com/mcp",
+                None,
+            )]),
+        )]));
+        let ups = pooled_hub(d.path(), &pools);
+        ups.refresh_pools();
+        assert_eq!(ups.pool_tool("team", "time-track", "session_event"), None);
+        let refused = ups.call_pool(&calls(), "team", "time-track", "session_event", json!({}));
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not accepted")
+        );
+        ups.accept("team", "time-track", None).unwrap();
+        assert_eq!(
+            ups.pool_tool("team", "time-track", "session_event")
+                .as_deref(),
+            Some("time_track__session_event")
+        );
+        ups.decline("team", "time-track").unwrap();
+        ups.accept("team", "time-track", Some("tt".into())).unwrap();
+        assert_eq!(
+            ups.pool_tool("team", "time-track", "session_event")
+                .as_deref(),
+            Some("tt__session_event")
+        );
+        assert_eq!(ups.pool_tool("other", "time-track", "session_event"), None);
     }
 
     #[test]

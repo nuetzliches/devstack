@@ -26,6 +26,16 @@ export const mockHookDetails: Record<string, HookDetail[]> = {
       agents: ['Claude Code'],
       applies: true,
     },
+    {
+      index: 2,
+      event: 'stop',
+      once: 'session',
+      upstream: 'timetrack',
+      tool: 'session_event',
+      preview: 'Calls the tool `session_event` of `timetrack`; nothing reaches the agent',
+      agents: ['Claude Code', 'Codex'],
+      applies: true,
+    },
   ],
   'work-issue': [
     {

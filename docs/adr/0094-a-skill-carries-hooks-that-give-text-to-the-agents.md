@@ -1,6 +1,6 @@
 # ADR-0094: A skill carries hooks that give text to the agents; the hub writes one entry per agent and event, `devstack hook` picks the texts
 
-- **Status:** Accepted (card in the pull request); built; addenda 2026-11-06 (end-of-session events, #462; an upstream the agent has set up itself counts, #473)
+- **Status:** Accepted (card in the pull request); built; addenda 2026-11-06 (end-of-session events, #462; an upstream the agent has set up itself counts, #473), 2026-12-02 (a hook calls a tool of its upstream; event `stop`, #672)
 - **Date:** 2026-11-05
 - **Deciders:** project owner
 - **Related:** [ADR-0074](0074-a-pool-hands-out-skill-sets-the-hub-installs-them-for-the-agents.md) (skill sets, acceptance, the agent table), [ADR-0077](0077-a-sets-skills-are-grouped-and-switched-one-by-one.md) (a skill switched on and off), [ADR-0079](0079-skills-local-to-a-working-tree.md) (a skill bound to repositories), [ADR-0083](0083-the-hub-takes-out-what-an-agent-switched-off-leaves.md) (an agent switched off leaves nothing), [ADR-0069](0069-devstack-mcp-can-carry-the-tools-of-upstream-mcp-servers.md) (a pool's upstreams, accepted per member), [ADR-0071](0071-the-dashboard-writes-no-file-of-a-repository.md), [ADR-0070](0070-a-review-card-comes-before-the-code-an-adr-records-what-was-built.md); issue #453
@@ -233,3 +233,70 @@ its local scope for the session's `cwd`, the `.mcp.json` there; Codex's
 `config.toml`; `crates/devstack-hub/src/agentmcp.rs`) and compares their
 URLs with the one the pool's list gives (`pool-upstreams.json`). A member's
 own hub upstream of that name still keeps the pool's out.
+
+## Addendum 2026-12-02: a hook calls a tool of its upstream
+
+Issue #672. Point 3 left routines that must *act* on every prompt or at the
+end of every answer (a session's timer) without a way through the pool:
+each member entered a command hook in `settings.json` by hand, which got
+forgotten and depended on local paths. The owner approved the review card
+in the conversation on **2026-12-02**, all six points:
+
+| # | Category | Point | Beats | Reversing costs |
+|---|---|---|---|---|
+| 1 | concept | A call to a tool of an upstream is a skill's hook: `[[hook]]` gets `tool` (a tool of its upstream) instead of `context`, requires `upstream`, and shares ADR-0094's gate (accepted, switched on, `metadata.repos`, upstream accepted). | The upstream declares the events it wants itself (manifest or MCP capability): every accepted upstream would get every event without a skill in between. | Medium: tool hooks would move out of the skills into the upstream list. |
+| 2 | trust | The dispatcher sends the upstream, per event, only `{event, session, agent, repo, model, effort}` (`repo` is the `origin` of `cwd`); never the prompt, the transcript or a local path. If wrong: the upstream learns on every prompt who works when in which repository, without the model deciding, which the member agreed to with skill and upstream. | Passing on the agent's whole hook input (prompt, `cwd`). | Fields can be added; taking one away breaks upstreams. |
+| 3 | contract | A new event `stop` (Claude Code's and Codex's `Stop`, the end of each answer); `stop` takes tool hooks only, no text reaches the model there; a tool hook on `session-end` is called at the end itself, not deferred to the next start. | Text hooks on `stop` that never arrive; the end only by ADR-0094's deferred way. | The format has users outside the maintainers: additive only. |
+| 4 | concept | On `session-start` and `prompt-submit` the text of the result goes into the context as a hook text, after the skills' texts, cut to 2000 characters; the call is made on every event, `once` and `match` do not apply; an `isError` goes to the diagnostic log only. | Once a session or a match, as text hooks. | Low. |
+| 5 | concept | The dispatcher calls only through a hub that runs (under the member's login) and never starts one; with a short limit; no hub, an error or a timeout gives no text, only a line in the diagnostic log (point 6 stands). | Starting the hub on demand; calling the upstream without the hub, which would need its tokens. | Low. |
+| 6 | contract | A hub before this release skips a `stop` hook, but leaves out all hooks of a skill with a `tool` on a known event (an unknown key); the documentation advises a skill of their own for tool hooks while members run older releases; the coordinator is updated before the first such skill. | A version per hook; a file of their own. | Additive. |
+
+As built:
+
+1. **The format** (`devstack_node::hooks`). `tool` is 1 to 64 of `a-z`,
+   `0-9`, `_`; with it, `upstream` is required and `context`,
+   `context_file`, `match` and `once` are errors; `lane-stop` takes no
+   `tool`, `stop` takes nothing else. `Hook::tool` is the tool, `context`
+   empty.
+2. **The entries.** `stop` is an agent event: `Stop` for Claude Code and
+   Codex (`has_stop`). Codex wants JSON or nothing on stdout there; the
+   dispatcher prints nothing.
+3. **The dispatcher** (`agenthooks::call_tools`). Text hooks go as before;
+   then each tool hook of the event that applies is called, in the order of
+   the index, through `Lookup::call`. The arguments: `event`, `agent`,
+   `session`, `repo` (the `origin`, asked once), `model` (the agent's input,
+   a string or an object's `id`; else the last `"model":"…"` key in the last
+   256 KiB of the transcript, `<synthetic>` skipped) and `effort` (the
+   input, else `CLAUDE_EFFORT`). `stop` and `session-end` call and print
+   nothing; on `session-end` the text hooks' end is still recorded.
+4. **The call** (`call_through_hub`). Only when the hub on its port proves
+   to be this user's (`who_answers`), `POST /hub/upstreams/hook {pool,
+   name, tool, arguments}` with the token, two seconds in all. The hub
+   (`Upstreams::call_pool`) finds the pool's upstream by its name in the
+   pool's list among those accepted and calls `<prefix>__<tool>` as any
+   call (allow list, filters); not accepted: a result with `isError`.
+5. **Visibility.** The Skills page's flow has a phase *An answer ends*;
+   a tool hook says what it calls, *on every prompt* (or answer, start,
+   end), and needs its upstream accepted (an upstream set up only in the
+   agent does not do: its login is not the hub's). `devstack doctor` names
+   tool hooks that stay silent because the hub does not run, and agents
+   without a `stop`.
+
+Decided while building, not on the card:
+
+- Two seconds a call; the hub's own call to the upstream ten.
+- `model` from the transcript's tail for Claude Code, which gives it on
+  some session starts only; `effort` from `CLAUDE_EFFORT`.
+- Tool hooks are allowed on `session-start` too.
+- A tool hook whose call answered with text is recorded in the activity as
+  given; calls at `stop` and `session-end` are not recorded.
+- Codex's `SessionEnd`, documented since #462, is not wired yet.
+
+*Enforced by, added:* `crates/devstack-node/src/hooks.rs` (`Event::Stop`,
+`check_tool`), `crates/devstack-hub/src/agenthooks.rs` (`call_tools`,
+`tool_args`, `transcript_model`, `call_through_hub`, `has_stop`),
+`crates/devstack-hub/src/upstreams.rs` (`call_pool`),
+`crates/devstack-hub/src/lib.rs` (`/hub/upstreams/hook`),
+`crates/devstack-hub/src/poolskills.rs` (`HookDetail::tool`),
+`crates/devstack/src/doctor.rs` (`agent_hooks`), `ui/src/lib/flow.ts`,
+`ui/src/components/SkillsFlow.vue`.
