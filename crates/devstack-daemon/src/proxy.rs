@@ -84,6 +84,8 @@ struct Shared {
     closed: watch::Sender<bool>,
     /// The specific address besides the loopback it listens on (#660).
     also: Mutex<Option<std::net::IpAddr>>,
+    /// Who may call it there.
+    senders: crate::bind::Senders,
     /// Idle connections to each upstream port, for the next request.
     pool: Arc<Pool<u16, Body>>,
 }
@@ -140,13 +142,17 @@ pub(crate) fn listened_already(at: std::net::IpAddr) -> bool {
     at == Ipv4Addr::LOCALHOST || at == Ipv6Addr::LOCALHOST || at.is_unspecified()
 }
 
-/// Accept on `l` for the proxy `shared` until it is closed.
+/// Accept on `l` for the proxy `shared` until it is closed. `filtered`:
+/// the listener on the tree's specific address, which takes only the
+/// tree's containers ([`crate::bind::Senders`]).
 fn serve(
     shared: &Arc<Shared>,
     l: std::net::TcpListener,
+    filtered: bool,
     rt: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     l.set_nonblocking(true)?;
+    let local = l.local_addr()?.ip();
     let sh = shared.clone();
     let mut closed = shared.closed.subscribe();
     rt.spawn(async move {
@@ -158,7 +164,7 @@ fn serve(
                 a = listener.accept() => a,
                 _ = closed.wait_for(|c| *c) => return,
             };
-            let Ok((stream, _)) = accepted.inspect(|(s, _)| {
+            let Ok((stream, peer)) = accepted.inspect(|(s, _)| {
                 let _ = s.set_nodelay(true);
             }) else {
                 // A connection reset before it was accepted, or no
@@ -166,6 +172,12 @@ fn serve(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
+            // On the tree's address only its containers (and the machine).
+            if filtered && !sh.senders.allows(peer.ip(), local) {
+                crate::bind::refused(sh.port, peer.ip());
+                drop(stream);
+                continue;
+            }
             let sh = sh.clone();
             // The upstream connection a login binds to this client's (#569).
             let client = Arc::new(Bound::default());
@@ -193,21 +205,23 @@ impl Proxy {
     /// Listen on the fixed port, on IPv4 loopback and, where available, IPv6
     /// loopback (a client may resolve `localhost` to `::1` first).
     pub fn bind(name: &str, port: u16, rt: &tokio::runtime::Handle) -> std::io::Result<Self> {
-        Self::bind_on(name, port, None, rt)
+        Self::bind_on(name, port, None, crate::bind::Senders::default(), rt)
     }
 
     /// [`Self::bind`], and on `also` too: where the containers of the tree
-    /// reach a service that takes `{bind}` (#660). `0.0.0.0` listens on
-    /// every IPv4 interface instead of the loopback.
+    /// reach a service that takes `{bind}` (#660), from `senders` only
+    /// there. `0.0.0.0` listens on every IPv4 interface instead of the
+    /// loopback (a lane container on a node, whose networks are the
+    /// lane's own), unfiltered.
     pub fn bind_on(
         name: &str,
         port: u16,
         also: Option<std::net::IpAddr>,
+        senders: crate::bind::Senders,
         rt: &tokio::runtime::Handle,
     ) -> std::io::Result<Self> {
         let (v4, extra) = loopback_and(also, port)?;
         let v6 = std::net::TcpListener::bind(("::1", port)).ok();
-        let v6 = v6.into_iter().chain(extra);
         let shared = Arc::new(Shared {
             name: name.into(),
             port,
@@ -219,10 +233,14 @@ impl Proxy {
             last_error: Mutex::new(None),
             closed: watch::channel(false).0,
             also: Mutex::new(also.filter(|a| !a.is_loopback() && !a.is_unspecified())),
+            senders,
             pool: Pool::new(POOL_MAX),
         });
         for l in std::iter::once(v4).chain(v6) {
-            serve(&shared, l, rt)?;
+            serve(&shared, l, false, rt)?;
+        }
+        if let Some(l) = extra {
+            serve(&shared, l, true, rt)?;
         }
         Ok(Self { shared })
     }
@@ -242,7 +260,7 @@ impl Proxy {
             return Ok(());
         }
         let l = std::net::TcpListener::bind((also, self.shared.port))?;
-        serve(&self.shared, l, rt)?;
+        serve(&self.shared, l, true, rt)?;
         *known = Some(also);
         Ok(())
     }

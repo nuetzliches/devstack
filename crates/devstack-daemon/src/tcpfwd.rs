@@ -127,6 +127,8 @@ pub struct Front {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The specific address besides the loopback it listens on (#660).
     also: Option<std::net::IpAddr>,
+    /// Who may call it there.
+    senders: crate::bind::Senders,
 }
 
 impl Front {
@@ -140,24 +142,32 @@ impl Front {
 
     /// [`Self::bind`], and on `also` too, as a proxy's
     /// ([`crate::proxy::Proxy::bind_on`]): where the containers of the tree
-    /// reach a dev server that takes `{bind}` (#660).
+    /// reach a dev server that takes `{bind}` (#660), from `senders` only
+    /// there (an unspecified `also`, a node's, unfiltered).
     pub fn bind_on(
         port: u16,
         also: Option<std::net::IpAddr>,
+        senders: crate::bind::Senders,
         rt: &tokio::runtime::Handle,
     ) -> std::io::Result<Front> {
         if also.is_none() {
-            return Self::bind(port, rt);
+            let mut f = Self::bind(port, rt)?;
+            f.senders = senders;
+            return Ok(f);
         }
         let (v4, extra) = crate::proxy::loopback_and(also, port)?;
         let v6 = std::net::TcpListener::bind(("::1", port)).ok();
         let _in = rt.enter();
         let mut listeners = Vec::new();
-        for l in std::iter::once(v4).chain(v6).chain(extra) {
+        for l in std::iter::once(v4).chain(v6) {
             l.set_nonblocking(true)?;
             listeners.push(TcpListener::from_std(l)?);
         }
         let mut f = Self::serve(port, listeners.into_iter(), rt);
+        f.senders = senders;
+        if let Some(l) = extra {
+            f.listen_on(l, rt)?;
+        }
         f.also = also.filter(|a| !a.is_loopback() && !a.is_unspecified());
         Ok(f)
     }
@@ -174,6 +184,17 @@ impl Front {
             return Ok(());
         }
         let l = std::net::TcpListener::bind((also, self.port))?;
+        self.listen_on(l, rt)?;
+        self.also = Some(also);
+        Ok(())
+    }
+
+    /// Accept on `l`, the tree's specific address, from its senders only.
+    fn listen_on(
+        &mut self,
+        l: std::net::TcpListener,
+        rt: &tokio::runtime::Handle,
+    ) -> std::io::Result<()> {
         l.set_nonblocking(true)?;
         let l = {
             let _in = rt.enter();
@@ -185,8 +206,8 @@ impl Front {
             self.state.clone(),
             self.active.clone(),
             self.served.clone(),
+            Some(self.senders.clone()),
         )));
-        self.also = Some(also);
         Ok(())
     }
 
@@ -239,6 +260,7 @@ impl Front {
                 state.clone(),
                 active.clone(),
                 served.clone(),
+                None,
             )));
         }
         Front {
@@ -248,6 +270,7 @@ impl Front {
             served,
             tasks,
             also: None,
+            senders: crate::bind::Senders::default(),
         }
     }
 
@@ -302,10 +325,21 @@ async fn front_accept(
     state: Arc<watch::Sender<FrontState>>,
     active: Arc<AtomicUsize>,
     served: Arc<AtomicU64>,
+    filter: Option<crate::bind::Senders>,
 ) {
+    let local = listener.local_addr().map(|a| a.ip()).ok();
     loop {
         let mut inbound = match listener.accept().await {
-            Ok((c, _)) => {
+            Ok((c, peer)) => {
+                // On the tree's address only its containers (and the
+                // machine): another is closed at once.
+                if let (Some(f), Some(local)) = (&filter, local)
+                    && !f.allows(peer.ip(), local)
+                {
+                    crate::bind::refused(port, peer.ip());
+                    drop(c);
+                    continue;
+                }
                 let _ = c.set_nodelay(true);
                 c
             }

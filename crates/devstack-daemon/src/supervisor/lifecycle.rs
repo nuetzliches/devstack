@@ -404,6 +404,7 @@ impl Supervisor {
                 if let Err(e) = res {
                     failed.push(format!("compose group `{g}`: {e}"));
                 }
+                self.note_senders(&g);
             }
             self.refresh_infra();
         }
@@ -428,6 +429,7 @@ impl Supervisor {
                 if let Err(e) = self.docker.down(&self.compose_group(&g)) {
                     failed.push(format!("compose group `{g}`: {e}"));
                 }
+                self.note_senders(&g);
             }
             self.refresh_infra();
         }
@@ -702,7 +704,7 @@ impl Supervisor {
         }
         let port = svc.port.expect("proxied services have a port");
         let p = match bind_when_free(port, Duration::from_secs(10), || {
-            Proxy::bind_on(name, port, also, &self.rt)
+            Proxy::bind_on(name, port, also, self.senders.clone(), &self.rt)
         }) {
             (Ok(p), _) => p,
             (Err(e), _) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -743,7 +745,7 @@ impl Supervisor {
         let port = svc.port.expect("a fronted dev server has a port");
         // A port that stays taken names its holder as before.
         let (bound, waited) = bind_when_free(port, Duration::from_secs(10), || {
-            crate::tcpfwd::Front::bind_on(port, also, &self.rt)
+            crate::tcpfwd::Front::bind_on(port, also, self.senders.clone(), &self.rt)
         });
         if waited >= Duration::from_millis(250) {
             crate::diag::info(

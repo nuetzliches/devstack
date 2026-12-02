@@ -240,7 +240,7 @@ env  = { ASPNETCORE_URLS = "http://{bind}:{port}" }
 `{bind}` is `127.0.0.1` on Windows and macOS (Docker Desktop forwards
 `host.docker.internal` to the host's loopback). On Linux it is the gateway
 of Docker's default bridge, what `host-gateway` resolves to (normally
-docker0's address, `172.17.0.1`): the containers reach it, the LAN does not.
+docker0's address, `172.17.0.1`), not every interface of the machine.
 When Docker does not tell it, or it is no address of the machine (an engine
 in a VM), `{bind}` is `127.0.0.1` and the daemon's log says why; devstack
 asks Docker again at a later start. Behind devstack's proxy (a `service` or
@@ -254,6 +254,19 @@ does (the lane's networks are its own, and the lane container publishes
 nothing). Only a service whose `run`, `stop`, `env` or worker switches take
 `{bind}` gets its fixed port on that address; any other stays on the
 loopback.
+
+Who reaches the gateway on Linux: every container on the machine, of
+every stack, lane and user, and a device on the same network segment
+that routes Docker's subnets to your machine, unless a host firewall drops
+it. devstack's proxy and front there take only the containers of this
+tree (the subnets of the networks its Compose projects' containers run on,
+read as each group starts) and the machine itself, and close any other
+connection (the daemon's log names the sender, `bind_refused`). A service
+with `proxy = false` that binds `{bind}` itself listens on the gateway
+without that filter: anyone who reaches the address reaches it. Keep such a
+service to what any container may call, or put it behind the proxy; and
+use a host firewall that drops traffic to Docker's subnets from outside the
+machine.
 
 `devstack check` warns about a literal `host.docker.internal:<port>` in a
 group's Compose files or env files whose port is a native service's (a lane

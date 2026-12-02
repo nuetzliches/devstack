@@ -1333,6 +1333,61 @@ pub fn host_gateway_overlay(model: &Model) -> Option<String> {
     })
 }
 
+/// An IPv4 network, `172.18.0.0/16`: where the containers of a Docker
+/// network have their addresses (#660, who may call a native service on
+/// the bridge's gateway).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ipv4Subnet {
+    pub addr: std::net::Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Ipv4Subnet {
+    /// `a.b.c.d/n`; `None` for anything else (an IPv6 network among them).
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, p) = s.trim().split_once('/')?;
+        let prefix: u8 = p.parse().ok().filter(|p| *p <= 32)?;
+        Some(Self {
+            addr: a.parse().ok()?,
+            prefix,
+        })
+    }
+
+    /// Whether `ip` lies in it.
+    pub fn contains(&self, ip: std::net::Ipv4Addr) -> bool {
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix))
+            .unwrap_or(0);
+        u32::from(ip) & mask == u32::from(self.addr) & mask
+    }
+}
+
+/// The IPv4 subnets in `docker network inspect --format '{{range
+/// .IPAM.Config}}{{.Subnet}} {{end}}'` of some networks.
+pub fn parse_subnets(text: &str) -> Vec<Ipv4Subnet> {
+    let mut out: Vec<Ipv4Subnet> = text
+        .split_whitespace()
+        .filter_map(Ipv4Subnet::parse)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The network names in `docker ps --format '{{.Networks}}'`, one line
+/// per container, names split by `,`; `host` and `none` have no subnet.
+pub fn parse_ps_networks(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "host" && *n != "none")
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The gateway of Docker's default bridge in `docker network inspect
 /// bridge --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}'`: what
 /// `host-gateway` resolves to (#660), its first IPv4 address.
@@ -1354,6 +1409,37 @@ impl Docker {
         ];
         let out = self.run(Path::new("."), &a, budget::QUICK).ok()?;
         parse_bridge_gateway(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// The IPv4 subnets of the networks the containers of Compose project
+    /// `project` are on, as they run now ([`parse_ps_networks`],
+    /// [`parse_subnets`]): where a container of it comes from when it
+    /// calls the host (#660). The project's own networks, the external
+    /// ones it joins, the default bridge for one on it; nothing for a
+    /// container in another's network namespace (it has that one's).
+    pub fn project_subnets(&self, project: &str) -> Result<Vec<Ipv4Subnet>> {
+        let a: Vec<OsString> = vec![
+            "ps".into(),
+            "--filter".into(),
+            format!("label=com.docker.compose.project={project}").into(),
+            "--format".into(),
+            "{{.Networks}}".into(),
+        ];
+        let out = self.run(Path::new("."), &a, budget::QUICK)?;
+        let names = parse_ps_networks(&String::from_utf8_lossy(&out.stdout));
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut a: Vec<OsString> = vec![
+            "network".into(),
+            "inspect".into(),
+            "--format".into(),
+            "{{range .IPAM.Config}}{{.Subnet}} {{end}}".into(),
+            "--".into(),
+        ];
+        a.extend(names.into_iter().map(OsString::from));
+        let out = self.run(Path::new("."), &a, budget::QUICK)?;
+        Ok(parse_subnets(&String::from_utf8_lossy(&out.stdout)))
     }
 }
 
@@ -2487,6 +2573,31 @@ mod tests {
         let only_shared =
             parse_config(r#"{"services":{"vpn":{"network_mode":"service:api"}}}"#).unwrap();
         assert!(host_gateway_overlay(&only_shared).is_none());
+    }
+
+    #[test]
+    fn a_projects_networks_and_their_subnets_are_read_from_docker() {
+        assert_eq!(
+            parse_ps_networks("shop_default,edge\nshop_default\n\nhost\nnone\r\n"),
+            vec!["edge".to_string(), "shop_default".to_string()]
+        );
+        let s = parse_subnets("172.18.0.0/16 fd00:1::/64 \n10.5.0.0/24 172.18.0.0/16 junk");
+        assert_eq!(
+            s,
+            vec![
+                Ipv4Subnet::parse("10.5.0.0/24").unwrap(),
+                Ipv4Subnet::parse("172.18.0.0/16").unwrap()
+            ]
+        );
+        let net = Ipv4Subnet::parse("172.18.0.0/16").unwrap();
+        assert!(net.contains("172.18.4.2".parse().unwrap()));
+        assert!(!net.contains("172.19.0.2".parse().unwrap()));
+        let all = Ipv4Subnet::parse("0.0.0.0/0").unwrap();
+        assert!(all.contains("8.8.8.8".parse().unwrap()));
+        let one = Ipv4Subnet::parse("127.0.0.3/32").unwrap();
+        assert!(one.contains("127.0.0.3".parse().unwrap()));
+        assert!(!one.contains("127.0.0.4".parse().unwrap()));
+        assert!(Ipv4Subnet::parse("10.0.0.0/33").is_none());
     }
 
     #[test]

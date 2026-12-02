@@ -320,6 +320,32 @@ impl Supervisor {
         self.write_hosts_overlay_of(group, devstack_compose::hosts_overlay(&model))
     }
 
+    /// Note who may call this tree's `{bind}` services on the gateway
+    /// (#660, security review before 0.57.0): the subnets of the networks
+    /// `group`'s containers are on as they run now. After the group
+    /// started (a lane's networks exist from then on) and after it went
+    /// down. On Linux only, where the tree's address is the bridge's
+    /// gateway; not on a node, where `0.0.0.0` in the lane container is
+    /// behind the lane's own networks. Docker is asked without a lock
+    /// held. A failed read keeps what was known.
+    pub(super) fn note_senders(&self, group: &str) {
+        if !cfg!(target_os = "linux")
+            || self.external_infra().is_some()
+            || !self.stack().services.values().any(|s| s.takes_bind())
+        {
+            return;
+        }
+        let project = self.compose_group(group).project;
+        match self.docker.project_subnets(&project) {
+            Ok(subnets) => self.senders.set(group, subnets),
+            Err(e) => crate::diag::warn(
+                "bind_senders_unknown",
+                serde_json::json!({ "lane": self.lane, "group": group,
+                    "error": e.to_string() }),
+            ),
+        }
+    }
+
     /// Write `text` as `group`'s hosts overlay; `None` leaves none.
     fn write_hosts_overlay_of(&self, group: &str, text: Option<String>) -> Result<(), String> {
         let file = self.hosts_overlay_file(group);
@@ -650,6 +676,7 @@ impl Supervisor {
             if self.lane.is_empty() {
                 self.hold_ports(&g, &held);
             }
+            self.note_senders(&g);
             self.emit(EventBody::Infra {
                 group: g.clone(),
                 message: "ready".into(),

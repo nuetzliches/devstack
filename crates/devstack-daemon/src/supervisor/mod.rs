@@ -168,6 +168,10 @@ pub struct Supervisor {
     /// Runs the proxies (ADR-0010).
     rt: tokio::runtime::Handle,
     proxies: Mutex<BTreeMap<String, Proxy>>,
+    /// Who may call a proxy or front on the tree's specific address: the
+    /// subnets of its containers, by group (#660, security review before
+    /// 0.57.0).
+    senders: crate::bind::Senders,
     /// Changes seen by the watcher, per service, not yet in a candidate.
     changes: Mutex<BTreeMap<String, Changes>>,
     /// Built candidates waiting for `promote` (ADR-0013), per service;
@@ -576,6 +580,7 @@ impl Supervisor {
             events,
             rt,
             proxies: Mutex::new(BTreeMap::new()),
+            senders: crate::bind::Senders::default(),
             changes: Mutex::new(BTreeMap::new()),
             held: Mutex::new(held),
             stops,
