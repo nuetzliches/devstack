@@ -26,7 +26,8 @@ and listed with their assets on the
   stay silent because the hub does not run. A hub before this release
   leaves out all hooks of a skill with a `tool` on an older event: give
   tool hooks a skill of their own until members updated, and update the
-  pool's coordinator first.
+  pool's coordinator first. From this release a hub leaves out only a hook
+  with a key it does not know yet, the skill's other hooks stay.
 - **A lane on a node builds its Compose services again on restart** (#665,
   ADR-0123 addendum 2026-12-02). As on your machine since 0.56.0, a
   container with a `build` section is built before it restarts (with

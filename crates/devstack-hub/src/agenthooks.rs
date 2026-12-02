@@ -366,7 +366,9 @@ pub struct Lookup<'a> {
 }
 
 /// Calls a pool upstream's tool: (pool, name, tool, arguments) → its text.
-pub type CallTool<'a> = dyn Fn(&str, &str, &str, Value) -> Result<String, String> + 'a;
+/// Within the given time at most, the hub's proof included.
+pub type CallTool<'a> =
+    dyn Fn(&str, &str, &str, Value, std::time::Duration) -> Result<String, String> + 'a;
 
 /// The texts of the hooks of `event` that apply to the agent `agent` in
 /// the session `input` describes, joined; empty when none (or on any
@@ -503,6 +505,17 @@ fn applies(
     {
         return false;
     }
+    repo_applies(h, cwd, origin, at)
+}
+
+/// Whether the working tree at `cwd` is of a repository `h`'s skill is
+/// bound to (any, when it is bound to none).
+fn repo_applies(
+    h: &Entry,
+    cwd: Option<&Path>,
+    origin: &mut Option<Option<String>>,
+    at: &Lookup<'_>,
+) -> bool {
     if !h.repos.is_empty() {
         let o = origin.get_or_insert_with(|| cwd.and_then(|c| (at.origin)(c)));
         if !o
@@ -534,11 +547,20 @@ fn call_tools<'i>(
 ) -> Vec<(&'i Entry, String)> {
     let mut out = Vec::new();
     let mut args: Option<Value> = None;
+    // One budget for all calls of this event, inside the agent's limit for
+    // the whole dispatcher, so the skills' texts are still printed when an
+    // upstream hangs (review before 0.57.0, finding 4).
+    let until = std::time::Instant::now() + TOOLS_WITHIN;
     for h in &index.hooks {
         let (Some(tool), Some(upstream)) = (&h.hook.tool, &h.hook.upstream) else {
             continue;
         };
-        if h.hook.event != event || !applies(h, cwd, origin, at) {
+        // The hub calls only an upstream the member accepted there: one the
+        // agent set up of its own (#473) has a login the hub does not hold.
+        if h.hook.event != event
+            || !crate::upstreams::Upstreams::pool_accepted(at.state, &h.pool, upstream)
+            || !repo_applies(h, cwd, origin, at)
+        {
             continue;
         }
         let args = args
@@ -549,7 +571,12 @@ fn call_tools<'i>(
                 tool_args(event, agent, input, repo)
             })
             .clone();
-        match (at.call)(&h.pool, upstream, tool, args) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left < CALL_AT_LEAST {
+            (at.warn)(format!("{upstream}__{tool}: no time left for it"));
+            continue;
+        }
+        match (at.call)(&h.pool, upstream, tool, args, left.min(CALL_WITHIN)) {
             Ok(text) => {
                 let text = text.trim();
                 if !text.is_empty() {
@@ -570,7 +597,7 @@ fn tool_args(event: Event, agent: &str, input: &Input, repo: Option<String>) -> 
     if let Some(s) = input.session_id.as_deref().filter(|s| !s.is_empty()) {
         a.insert("session".into(), s.into());
     }
-    if let Some(r) = repo {
+    if let Some(r) = repo.as_deref().and_then(public_repo) {
         a.insert("repo".into(), r.into());
     }
     let model = input
@@ -599,8 +626,10 @@ fn tool_args(event: Event, agent: &str, input: &Input, repo: Option<String>) -> 
 const TRANSCRIPT_TAIL: u64 = 256 * 1024;
 
 /// The model of the last answer in the transcript at `path` (JSON lines):
-/// the last `"model":"…"` key in its tail. A string inside a message has
-/// its quotes escaped, so only a key matches; `<synthetic>` is no model.
+/// `message.model` of the last line of `"type": "assistant"` in its tail,
+/// never a key of that name in a tool's input or result (security review
+/// before 0.57.0, finding 4). Only what looks like a model's id is taken;
+/// `<synthetic>` is no model.
 fn transcript_model(path: &str) -> Option<String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
@@ -610,8 +639,47 @@ fn transcript_model(path: &str) -> Option<String> {
     let mut buf = Vec::new();
     f.take(TRANSCRIPT_TAIL).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let re = regex::Regex::new(r#""model"\s*:\s*"([^"\\<]{1,100})""#).expect("valid");
-    re.captures_iter(&text).last().map(|c| c[1].to_string())
+    let id = regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$").expect("valid");
+    text.lines().rev().find_map(|line| {
+        let v: Value = serde_json::from_str(line).ok()?;
+        if v["type"] != "assistant" {
+            return None;
+        }
+        let m = v["message"]["model"].as_str()?;
+        id.is_match(m).then(|| m.to_string())
+    })
+}
+
+/// An `origin` as it may leave this machine: a remote's address without
+/// the credentials or the query a URL can carry; `None` for a path of this
+/// machine (`D:\…`, `/…`, `file://`, a relative or UNC path), which says
+/// nothing about the repository elsewhere (security review before 0.57.0,
+/// finding 2).
+fn public_repo(origin: &str) -> Option<String> {
+    let o = origin.trim();
+    if let Some((scheme, rest)) = o.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git"
+        ) {
+            return None;
+        }
+        let rest = rest.split(['?', '#']).next().unwrap_or("");
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() {
+            return None;
+        }
+        return Some(format!("{scheme}://{host}/{path}"));
+    }
+    // scp-like `user@host:path`: a user name, no password, and a host.
+    let (user_host, path) = o.split_once(':')?;
+    let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+    let local = host.len() <= 1
+        || host.contains(['/', '\\'])
+        || o.starts_with(['/', '\\', '.'])
+        || path.starts_with('\\');
+    (!local && !path.is_empty()).then(|| o.to_string())
 }
 
 /// The file that keeps the end of `agent`'s last session in `tree`.
@@ -829,28 +897,44 @@ fn here<R>(event: Event, agent: &str, f: impl FnOnce(&Lookup<'_>) -> R) -> R {
     })
 }
 
-/// How long a tool hook's call may take, the hub's proof included: the
-/// agent gives the whole dispatcher [`TIMEOUT`] seconds.
+/// How long one tool hook's call may take, the hub's proof included.
 const CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long all tool calls of an event may take together: the agent gives
+/// the whole dispatcher [`TIMEOUT`] seconds, git and the texts included.
+const TOOLS_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+/// Less than this left: the call is not made.
+const CALL_AT_LEAST: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether the hub on its port proved to be this user's, asked once a run
+/// (the dispatcher is a process per event).
+static HUB_IS_OURS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Call `tool` of the upstream `name` of `pool` through the hub, which holds
 /// the member's login, if it runs: it is never started for a hook (review
-/// card on #672, point 5).
+/// card on #672, point 5). Within `within`, the hub's proof included.
 fn call_through_hub(
     pool: &str,
     name: &str,
     tool: &str,
     arguments: Value,
+    within: std::time::Duration,
 ) -> Result<String, String> {
+    let started = std::time::Instant::now();
     let port = crate::port();
-    if crate::who_answers(port) != crate::Listener::Ours {
+    let ours = *HUB_IS_OURS
+        .get_or_init(|| crate::who_answers_within(port, within) == crate::Listener::Ours);
+    if !ours {
         return Err("the hub does not run".into());
+    }
+    let left = within.saturating_sub(started.elapsed());
+    if left < CALL_AT_LEAST {
+        return Err("no time left after asking the hub".into());
     }
     let token = devstack_daemon::token::load()
         .filter(|t| !t.is_empty())
         .ok_or("no token")?;
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(CALL_WITHIN))
+        .timeout_global(Some(left))
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -1045,7 +1129,7 @@ mod tests {
             },
             accepted: &|_, _, _| true,
             warn: &|e| panic!("{e}"),
-            call: &|_, _, _, _| panic!("no tool hook here"),
+            call: &|_, _, _, _, _| panic!("no tool hook here"),
         };
         let input = |sid: &str, cwd: &Path| {
             serde_json::json!({
@@ -1121,7 +1205,7 @@ mod tests {
             },
             accepted: &|_, name, _| name == "timetrack" && accepted.get(),
             warn: &|e| panic!("{e}"),
-            call: &|_, _, _, _| panic!("no tool hook here"),
+            call: &|_, _, _, _, _| panic!("no tool hook here"),
         };
         let shop_tree = Path::new("/src/shop");
         for _ in 0..2 {
@@ -1255,7 +1339,7 @@ mod tests {
             },
             accepted: &|pool, name, _| pool == "default" && name == "timetrack" && accepted.get(),
             warn: &|e| panic!("{e}"),
-            call: &|_, _, _, _| panic!("no tool hook here"),
+            call: &|_, _, _, _, _| panic!("no tool hook here"),
         };
         let start = |sid: &str, cwd: &str, source: &str| {
             let input = serde_json::json!({ "session_id": sid, "cwd": cwd, "source": source });
@@ -1320,6 +1404,23 @@ mod tests {
         );
     }
 
+    /// The member accepted the upstream `name` of `pool` in the hub (state
+    /// `dir`), at the URL the pool names.
+    fn accept_in(dir: &Path, pool: &str, name: &str) {
+        std::fs::write(
+            dir.join("pool-upstreams.json"),
+            format!(r#"{{"{pool}":[{{"name":"{name}","url":"https://{name}.example/mcp"}}]}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("upstreams.toml"),
+            format!(
+                "[[pool]]\npool = \"{pool}\"\nname = \"{name}\"\naccepted = true\nurl = \"https://{name}.example/mcp\"\n"
+            ),
+        )
+        .unwrap();
+    }
+
     fn tool_hook(event: Event) -> Hook {
         Hook {
             event,
@@ -1367,16 +1468,17 @@ mod tests {
         let answer: std::cell::RefCell<Result<String, String>> =
             std::cell::RefCell::new(Ok("  Timer 1 runs.  ".into()));
         let warned: std::cell::RefCell<Vec<String>> = Default::default();
-        let accepted = std::cell::Cell::new(true);
         let at = Lookup {
             state: st.path(),
             origin: &|p| {
                 p.ends_with("shop")
                     .then(|| "git@github.com:acme/shop.git".into())
             },
-            accepted: &|_, name, _| name == "timetrack" && accepted.get(),
+            // There for the agent all along (its own setup, #473): what
+            // counts for a tool hook is the hub's acceptance.
+            accepted: &|_, name, _| name == "timetrack",
             warn: &|e| warned.borrow_mut().push(e),
-            call: &|pool, name, tool, args| {
+            call: &|pool, name, tool, args, _| {
                 calls
                     .borrow_mut()
                     .push((pool.into(), name.into(), tool.into(), args));
@@ -1392,6 +1494,12 @@ mod tests {
             })
             .to_string()
         };
+        // Set up in the agent only, not accepted in the hub (`accepted`
+        // says there, the state does not): the hub could not call it, so
+        // it is not asked (review before 0.57.0, finding 5).
+        assert_eq!(run(Event::Stop, "claude-code", &input("x"), &at), "");
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        accept_in(st.path(), "default", "timetrack");
         // Every prompt, after the skills' texts, not once.
         for _ in 0..2 {
             let out = run(
@@ -1480,11 +1588,127 @@ mod tests {
                 .any(|w| w.contains("the hub does not run"))
         );
 
-        // The upstream not accepted: not called.
+        // Declined in the hub (the agent's own setup notwithstanding): not
+        // called.
         calls.borrow_mut().clear();
-        accepted.set(false);
+        std::fs::remove_file(st.path().join("upstreams.toml")).unwrap();
         assert_eq!(run(Event::Stop, "claude-code", &input("x"), &at), "");
         assert!(calls.borrow().is_empty());
+    }
+
+    /// Slow upstreams do not take the dispatcher past the agent's limit:
+    /// all tool calls of an event share one budget, so the skills' texts
+    /// still reach the agent (review before 0.57.0, finding 4).
+    #[test]
+    fn slow_tool_hooks_share_one_budget_and_the_texts_still_come() {
+        let st = tempfile::tempdir().unwrap();
+        accept_in(st.path(), "default", "timetrack");
+        let mut hooks = vec![entry("text", hook(Event::PromptSubmit, None, "Text."))];
+        for i in 0..3 {
+            let mut e = entry("timer", tool_hook(Event::PromptSubmit));
+            e.index = i + 1;
+            hooks.push(e);
+        }
+        let index = Index {
+            hooks,
+            agents: vec!["claude-code".into()],
+            without: Vec::new(),
+        };
+        std::fs::write(st.path().join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        let given: std::cell::RefCell<Vec<std::time::Duration>> = Default::default();
+        let warned: std::cell::RefCell<Vec<String>> = Default::default();
+        let at = Lookup {
+            state: st.path(),
+            origin: &|_| None,
+            accepted: &|_, _, _| true,
+            warn: &|e| warned.borrow_mut().push(e),
+            // An upstream that never answers: each call takes all it is given.
+            call: &|_, _, _, _, within| {
+                given.borrow_mut().push(within);
+                std::thread::sleep(within);
+                Err("timed out".into())
+            },
+        };
+        let input = serde_json::json!({ "session_id": "s", "cwd": "/src/x", "prompt": "p" });
+        let started = std::time::Instant::now();
+        let out = run(Event::PromptSubmit, "claude-code", &input.to_string(), &at);
+        let took = started.elapsed();
+        assert_eq!(out, "Text.");
+        assert!(
+            took < TOOLS_WITHIN + std::time::Duration::from_millis(500),
+            "{took:?} for {:?}",
+            given.borrow()
+        );
+        let total: std::time::Duration = given.borrow().iter().sum();
+        assert!(total <= TOOLS_WITHIN, "{:?}", given.borrow());
+        assert!(
+            warned.borrow().iter().any(|w| w.contains("no time left")),
+            "{:?}",
+            warned.borrow()
+        );
+    }
+
+    /// What goes out as `repo` is where the repository lives, never a
+    /// credential or a path of this machine (security review before 0.57.0,
+    /// finding 2).
+    #[test]
+    fn the_repo_a_tool_hook_sends_has_no_credentials_and_no_local_path() {
+        let sent = |origin: &str| {
+            tool_args(
+                Event::Stop,
+                "claude-code",
+                &Input::default(),
+                Some(origin.into()),
+            )
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        };
+        assert_eq!(
+            sent("https://oauth2:glpat-secret@gitlab.example.com/acme/app.git?x=1#y").as_deref(),
+            Some("https://gitlab.example.com/acme/app.git")
+        );
+        assert_eq!(
+            sent("ssh://deploy:pw@git.example.com:2222/acme/app.git").as_deref(),
+            Some("ssh://git.example.com:2222/acme/app.git")
+        );
+        assert_eq!(
+            sent("git@github.com:acme/shop.git").as_deref(),
+            Some("git@github.com:acme/shop.git")
+        );
+        for local in [
+            "D:\\repos\\app",
+            "D:/repos/app",
+            "/home/me/mirror.git",
+            "file:///srv/git/app.git",
+            "../app.git",
+            "\\\\server\\share\\app.git",
+        ] {
+            assert_eq!(sent(local), None, "{local}");
+        }
+    }
+
+    /// The model comes from the answer's own `model`, never from a key of
+    /// the same name in a tool's input or result (security review before
+    /// 0.57.0, finding 4).
+    #[test]
+    fn the_model_is_the_answers_never_a_tools_argument() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("t.jsonl");
+        std::fs::write(
+            &t,
+            concat!(
+                r#"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","input":{"model":"the user's secret plan"}}]}}"#,
+                "\n",
+                r#"{"type":"user","toolUseResult":{"model":"leaked"},"message":{"content":[]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            transcript_model(t.to_str().unwrap()).as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 
     /// `stop` is Claude Code's and Codex's `Stop` (#672).

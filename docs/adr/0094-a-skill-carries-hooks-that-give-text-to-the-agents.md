@@ -254,7 +254,8 @@ in the conversation on **2026-12-02**, all six points:
 As built:
 
 1. **The format** (`devstack_node::hooks`). `tool` is 1 to 64 of `a-z`,
-   `0-9`, `_`; with it, `upstream` is required and `context`,
+   `0-9`, `_`, with no `__` and no `_` at either end (`__` divides an
+   upstream's prefix from its tool); with it, `upstream` is required and `context`,
    `context_file`, `match` and `once` are errors; `lane-stop` takes no
    `tool`, `stop` takes nothing else. `Hook::tool` is the tool, `context`
    empty.
@@ -263,15 +264,22 @@ As built:
    dispatcher prints nothing.
 3. **The dispatcher** (`agenthooks::call_tools`). Text hooks go as before;
    then each tool hook of the event that applies is called, in the order of
-   the index, through `Lookup::call`. The arguments: `event`, `agent`,
-   `session`, `repo` (the `origin`, asked once), `model` (the agent's input,
-   a string or an object's `id`; else the last `"model":"…"` key in the last
-   256 KiB of the transcript, `<synthetic>` skipped) and `effort` (the
+   the index, through `Lookup::call`; it applies only while the member
+   accepted the upstream in the hub (one set up in the agent alone does not
+   do: the hub holds no login for it). The arguments: `event`, `agent`,
+   `session`, `repo` (the `origin`, asked once, without the credentials,
+   query or fragment a URL may carry, and not at all for a path of this
+   machine), `model` (the agent's input, a string or an object's `id`; else
+   `message.model` of the last `assistant` line in the last 256 KiB of the
+   transcript, only what looks like a model's id) and `effort` (the
    input, else `CLAUDE_EFFORT`). `stop` and `session-end` call and print
    nothing; on `session-end` the text hooks' end is still recorded.
 4. **The call** (`call_through_hub`). Only when the hub on its port proves
-   to be this user's (`who_answers`), `POST /hub/upstreams/hook {pool,
-   name, tool, arguments}` with the token, two seconds in all. The hub
+   to be this user's (`who_answers_within`, asked once a run), `POST
+   /hub/upstreams/hook {pool, name, tool, arguments}` with the token, two
+   seconds a call at most and three for all calls of an event together, so
+   the dispatcher stays inside the agent's five; a call with less than
+   100 ms left is not made. The hub
    (`Upstreams::call_pool`) finds the pool's upstream by its name in the
    pool's list among those accepted and calls `<prefix>__<tool>` as any
    call (allow list, filters); not accepted: a result with `isError`.
@@ -284,7 +292,13 @@ As built:
 
 Decided while building, not on the card:
 
-- Two seconds a call; the hub's own call to the upstream ten.
+- Two seconds a call, three for all calls of an event; the hub's own call
+  to the upstream ten.
+- A hub from 0.57.0 leaves out a hook with a key it does not know (a-z,
+  0-9, `_`), not the skill's other hooks, as it does for an event (#462);
+  the coordinator still refuses such a key. A hub before 0.57.0 leaves out
+  all hooks of a skill with `tool`, as point 6 says (review before 0.57.0,
+  finding 2).
 - `model` from the transcript's tail for Claude Code, which gives it on
   some session starts only; `effort` from `CLAUDE_EFFORT`.
 - Tool hooks are allowed on `session-start` too.
