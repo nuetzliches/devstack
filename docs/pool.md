@@ -424,6 +424,15 @@ devstack promote --lane login-fix       # its services answer on the main ports 
 devstack promote --lane main            # back to the main working tree
 ```
 
+A lane's containers reach its native services at
+`${DEVSTACK_SERVICES_HOST}:${DEVSTACK_SERVICE_<NAME>_PORT}`, the lane
+container's name and the lane's port
+([stack-file.md](stack-file.md#a-container-calls-a-native-service)). There
+`{bind}` is `0.0.0.0`: a native service that takes it listens on every
+interface of the lane container, so every container on the lane's networks
+reaches it. No other lane does: each lane's networks are its own, and the
+lane container publishes nothing on the node's host.
+
 What a lane's Compose files may ask of a node is less than on your machine:
 the node runs them on its own Docker engine. It refuses, naming each, a
 service that is privileged, adds capabilities or devices (GPUs with the
@@ -1294,6 +1303,7 @@ What the node agent sets in a lane container, for the `devstack` daemon in it
 | `DEVSTACK_REMOTE_LANE` | the lane's name; marks the daemon as one in a lane container |
 | `DEVSTACK_LISTEN` | `0.0.0.0:7600`, or the next port up none of the lane's services and forwarded containers uses (#619; the container's label `devstack.daemon-port` names it): the daemon's API on the lane's network, for the agent (token and `Host` checked) |
 | `DEVSTACK_PORT_OFFSET` | the lane's port offset on the requester; the lane runs on those ports in the container too |
+| `DEVSTACK_SERVICES_HOST` | the lane container's name: where the lane's containers reach its native services (#660); its `exec` steps are told it as the agent's Compose calls are |
 | `DEVSTACK_DISPLAY_ROOT` | where the requester has the lane's files, so paths in compiler messages and logs show as the developer's |
 | `DEVSTACK_EXTERNAL_INFRA` | the file (`/src/.devstack/external-infra.json`) in which the agent describes the lane's containers, which it starts itself; it writes it before the lane container starts, each compose group `created`, then each group's `state` as it brings them up after the daemon answered (`starting`, `up`, `failed` with an `error`; no `state`: an agent of an earlier release, which wrote the file once all were up), which the daemon's `up` waits for; it writes their states, health and load (`cpu`, `memory`, `at`) into it every 5 s, and answers the lane's container routes (`/v1/infra/{group}/{service}/logs`, `logs/stream`, `start`/`stop`/`restart`) itself, for the lane's owner, since the lane has no Docker (at most 16 `logs/stream` at once per member, `429` beyond); the service routes that name containers (`/v1/services/app.web/restart`, a group's restart) it acts on before it passes them to the daemon ([dashboard-api.md](dashboard-api.md#actions)) |
 

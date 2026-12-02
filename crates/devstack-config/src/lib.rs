@@ -98,6 +98,10 @@ pub const EXTENDS_SINCE: &str = "0.56.0";
 /// The first devstack that knows `[profiles.<name>.limits]` (#666).
 pub const LIMITS_SINCE: &str = "0.56.0";
 
+/// The first devstack that knows the placeholder `{bind}` (#660): a file
+/// that uses it wants `requires` at least this.
+pub const BIND_SINCE: &str = "0.57.0";
+
 /// `"1.2.3"`, `"v1.2"`, `"1"` as numbers; `None` when malformed. A
 /// pre-release or build suffix (`1.2.3-rc1`, `1.2.3+abc`) is ignored here;
 /// [`version_order`] takes it into account.

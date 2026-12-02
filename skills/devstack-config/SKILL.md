@@ -175,6 +175,15 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   (`REFRESH_COOKIE: app_refresh${DEVSTACK_LANE_SUFFIX:-}`), never from
   `COMPOSE_PROJECT_NAME`. For a native service use `{lane_suffix}` in its
   `env`. Both give a lane on a pool node its own name too.
+- **A container that calls a native service** (a containerized API and a
+  native mock): never write `host.docker.internal:5211` in the Compose file,
+  a lane moves the port and a pool node has another host. Every `docker
+  compose` call (and every `exec` step) gets `DEVSTACK_SERVICES_HOST` and
+  `DEVSTACK_SERVICE_<NAME>_PORT` (`model-mock` -> `MODEL_MOCK`): write
+  `http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MODEL_MOCK_PORT:-5211}`.
+  The native service listens on `{bind}`, not `localhost`
+  (`ASPNETCORE_URLS = "http://{bind}:{port}"`), so Linux and pool nodes
+  reach it too. Add `requires = "0.57.0"` to `[stack]`.
 - **A container as a service** (`run = "docker run ..."`, for what needs
   Linux tools but should get `watch` and candidates) needs three things: a
   process in it that ends on `SIGINT` and `SIGTERM` (`docker run --init`,

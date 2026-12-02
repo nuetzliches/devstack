@@ -1459,3 +1459,134 @@ fn a_secret_reference_names_a_known_provider_and_a_plain_path() {
         "{issues:?}"
     );
 }
+
+#[test]
+fn every_compose_call_is_told_the_native_services_ports_and_their_host() {
+    use devstack_config::model::{native_variables, service_variable};
+    // #660: by the rules of `DEVSTACK_PORT_*`.
+    assert_eq!(
+        service_variable("model-mock"),
+        "DEVSTACK_SERVICE_MODEL_MOCK_PORT"
+    );
+    assert_eq!(service_variable("api.v2"), "DEVSTACK_SERVICE_API_V2_PORT");
+    let s = from_str(
+        &format!(
+            "{MINIMAL}\n[services.model-mock]\nrun = \"mock --urls http://{{bind}}:{{port}}\"\nport = 5211\n[services.worker]\nrun = \"w\"\n"
+        ),
+        Path::new("t"),
+    )
+    .unwrap();
+    let main = native_variables(&s.services, 0, "host.docker.internal");
+    assert_eq!(main["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5211");
+    assert_eq!(main["DEVSTACK_SERVICE_API_PORT"], "5000");
+    assert_eq!(main["DEVSTACK_SERVICES_HOST"], "host.docker.internal");
+    assert!(
+        !main.keys().any(|k| k.contains("WORKER")),
+        "a service without a port has none: {main:?}"
+    );
+    // On a node: the lane's ports, the lane container's name.
+    let node = native_variables(&s.services, 100, "devstack-lane-7");
+    assert_eq!(node["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5311");
+    assert_eq!(node["DEVSTACK_SERVICES_HOST"], "devstack-lane-7");
+    assert!(
+        !native_variables(&s.services, 65000, "h").contains_key("DEVSTACK_SERVICE_API_PORT"),
+        "beyond 65535"
+    );
+    assert!(s.services["model-mock"].takes_bind());
+    assert!(!s.services["api"].takes_bind());
+}
+
+#[test]
+fn native_services_whose_variables_would_collide_are_refused() {
+    // #660: `model-mock` and `model_mock` would share
+    // `DEVSTACK_SERVICE_MODEL_MOCK_PORT`. A service's name has no `_` (nor
+    // `.`), so `-` -> `_` keeps every name's variable its own.
+    let issues = invalid(&format!(
+        "{MINIMAL}\n[services.model-mock]\nrun = \"m\"\nport = 5211\n[services.model_mock]\nrun = \"m\"\nport = 5212\n"
+    ));
+    assert!(
+        has(
+            &issues,
+            "services.model_mock",
+            "names use lowercase letters, digits and `-`"
+        ),
+        "{issues:?}"
+    );
+}
+
+#[test]
+fn bind_is_a_services_placeholder_and_wants_requires_at_its_first_devstack() {
+    use devstack_config::{BIND_SINCE, validate::warnings};
+    let text = MINIMAL.replace(
+        "port = 5000\n",
+        "port = 5000\n[services.api.env]\nASPNETCORE_URLS = \"http://{bind}:{port}\"\n",
+    );
+    let mut s = from_str(&text, Path::new("t")).unwrap();
+    let w = warnings(&s);
+    assert!(
+        w.iter()
+            .any(|i| i.path == "services.api.env.ASPNETCORE_URLS"
+                && i.message.contains(BIND_SINCE)
+                && i.message.contains("{bind}")),
+        "{w:?}"
+    );
+    s.stack.requires = Some(BIND_SINCE.into());
+    assert!(warnings(&s).is_empty(), "{:?}", warnings(&s));
+
+    // A build is shared by every lane; a command is no service.
+    let issues = invalid(&MINIMAL.replace("build = \"dotnet build\"", "build = \"b {bind}\""));
+    assert!(
+        has(&issues, "services.api.build", "not known to a build"),
+        "{issues:?}"
+    );
+    let issues = invalid(&format!(
+        "{MINIMAL}\n[commands.c]\ndescription = \"d\"\nsteps = [{{ exec = \"echo {{bind}}\" }}]\n"
+    ));
+    assert!(
+        has(
+            &issues,
+            "commands.c.steps[0].exec",
+            "`{bind}`: is not available"
+        ),
+        "{issues:?}"
+    );
+}
+
+#[test]
+fn the_files_text_is_held_against_the_native_services() {
+    use devstack_config::validate::native_warnings;
+    let s = from_str(
+        &format!("{MINIMAL}\n[services.model-mock]\nrun = \"m\"\nport = 5211\n"),
+        Path::new("t"),
+    )
+    .unwrap();
+    let compose = r#"
+services:
+  db:
+    environment:
+      MODEL_URL: http://host.docker.internal:5211
+      API_URL: http://host.docker.internal:5000/v1
+      OTHER: http://host.docker.internal:9999
+      GOOD: http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MODEL_MOCK_PORT:-5211}
+      BARE: http://${DEVSTACK_SERVICES_HOST}:${DEVSTACK_SERVICE_API_PORT}
+      TYPO: ${DEVSTACK_SERVICE_MODEL_MOK_PORT:-5211}
+"#
+    .to_string();
+    let w: Vec<String> = native_warnings("app", &s, &[("compose.yml", compose)])
+        .iter()
+        .map(|i| i.to_string())
+        .collect();
+    let all = w.join("\n");
+    for want in [
+        "`compose.yml` reaches `model-mock` at `host.docker.internal:5211`",
+        "${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MODEL_MOCK_PORT:-5211}",
+        "`compose.yml` reaches `api` at `host.docker.internal:5000`",
+        "`compose.yml` reads `DEVSTACK_SERVICE_API_PORT` without a default",
+        "`compose.yml` reads `DEVSTACK_SERVICES_HOST` without a default",
+        "`compose.yml` uses `DEVSTACK_SERVICE_MODEL_MOK_PORT`, which no native service",
+    ] {
+        assert!(all.contains(want), "{want}\n{all}");
+    }
+    assert!(!all.contains("9999"), "{all}");
+    assert_eq!(w.len(), 5, "each once: {all}");
+}

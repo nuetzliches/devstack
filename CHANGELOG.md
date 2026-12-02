@@ -42,6 +42,21 @@ and listed with their assets on the
   shows **Rebuild** for such a container. A container's `rebuild` needs
   devstack 0.57.0 on the node: update the pool's nodes; an older one
   refuses it as before.
+- **A container reaches a native service of its tree** (#660, ADR-0125).
+  Every `docker compose` call and every `exec` step gets
+  `DEVSTACK_SERVICE_<NAME>_PORT` (the native service's port in this tree,
+  moved in a lane) and `DEVSTACK_SERVICES_HOST` (`host.docker.internal`; on
+  a pool node the lane container's name). The new placeholder `{bind}` is
+  where the native service listens so the containers reach it: `127.0.0.1`
+  on Windows and macOS, the Docker bridge's gateway on Linux (devstack's
+  overlay gives the containers `host.docker.internal` there), `0.0.0.0` in
+  a lane container on a node, where every container on the lane's networks
+  reaches it and no other lane does. Write
+  `http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MOCK_PORT:-5211}`
+  in the Compose file and `ASPNETCORE_URLS = "http://{bind}:{port}"` for the
+  service; `devstack check` warns about a literal
+  `host.docker.internal:<port>` of a native service. A file that uses
+  `{bind}` wants `requires = "0.57.0"`.
 
 ### Fixed
 

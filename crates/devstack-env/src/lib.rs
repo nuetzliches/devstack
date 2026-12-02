@@ -104,6 +104,10 @@ pub enum EnvError {
     NoComposeService { group: String, service: String },
 }
 
+/// `{bind}` where nothing else is known (#660): the loopback, which Docker
+/// Desktop forwards `host.docker.internal` to on Windows and macOS.
+pub const DEFAULT_BIND: &str = "127.0.0.1";
+
 /// Everything known at the moment a service is started.
 #[derive(Debug, Clone, Default)]
 pub struct Context {
@@ -123,6 +127,9 @@ pub struct Context {
     /// runs as a main tree, the lane's name as its developer calls it
     /// (ADR-0064 addendum).
     pub lane: String,
+    /// `{bind}` (#660): the address the service listens on so the
+    /// containers of its tree reach it; `None` gives [`DEFAULT_BIND`].
+    pub bind: Option<String>,
     /// Main-slot URL of every service with a port.
     pub service_urls: BTreeMap<String, String>,
     /// `{service.<name>.public_url}` with a named tunnel (ADR-0090); a
@@ -156,6 +163,7 @@ impl Resolve for Context {
             Placeholder::IsMain => Ok(self.is_main.to_string()),
             Placeholder::Lane => Ok(lane_name(&self.lane).to_string()),
             Placeholder::LaneSuffix => Ok(lane_suffix(&self.lane)),
+            Placeholder::Bind => Ok(self.bind.as_deref().unwrap_or(DEFAULT_BIND).to_string()),
             Placeholder::ServiceUrl(s) => self
                 .service_urls
                 .get(s)
@@ -830,6 +838,18 @@ mod tests {
         c.public_urls
             .insert("mock".into(), "https://mock-shop.dev.io".into());
         assert_eq!(url(&c), "https://mock-shop.dev.io");
+    }
+
+    #[test]
+    fn bind_is_the_trees_address_for_its_containers_or_the_loopback() {
+        // #660: what the daemon worked out, else the loopback.
+        let mut c = ctx();
+        let url = |c: &Context| interpolate::expand("http://{bind}:{port}", c, &|_| None).unwrap();
+        assert_eq!(url(&c), "http://127.0.0.1:5000");
+        c.bind = Some("172.17.0.1".into());
+        assert_eq!(url(&c), "http://172.17.0.1:5000");
+        c.bind = Some("0.0.0.0".into());
+        assert_eq!(url(&c), "http://0.0.0.0:5000");
     }
 
     fn ctx() -> Context {

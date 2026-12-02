@@ -207,3 +207,4 @@ stay.
 | [0122](0122-profiles-extend-each-other.md) | Profiles extend each other | Accepted (card in the pull request); built |
 | [0123](0123-a-built-compose-service-is-built-again-on-restart.md) | A Compose service with a `build` section is built again on restart | Accepted (card in the pull request); built; addendum 2026-12-02 (a lane on a node builds again, #665) |
 | [0124](0124-a-profile-caps-single-containers.md) | A profile caps single containers | Accepted (card in the pull request); built |
+| [0125](0125-a-native-service-is-reachable-from-the-containers-of-its-tree.md) | A native service is reachable from the containers of its tree | Accepted (card in the pull request); built |

@@ -4,6 +4,7 @@
 
 pub mod ansi;
 pub mod api;
+pub mod bind;
 pub mod commands;
 pub mod diag;
 pub mod external;

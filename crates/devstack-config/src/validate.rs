@@ -233,7 +233,10 @@ impl Check<'_> {
                 ) => Some("only a service started from a build has an artifact"),
                 (
                     Scope::Command,
-                    Placeholder::Port | Placeholder::Artifact | Placeholder::IsMain,
+                    Placeholder::Port
+                    | Placeholder::Artifact
+                    | Placeholder::IsMain
+                    | Placeholder::Bind,
                 ) => Some("is not available in a command"),
                 _ => None,
             };
@@ -293,6 +296,7 @@ impl Check<'_> {
                     Placeholder::ServicePort(_) | Placeholder::Port => "1".into(),
                     Placeholder::IsMain => "true".into(),
                     Placeholder::LaneSuffix => String::new(),
+                    Placeholder::Bind => "127.0.0.1".into(),
                     Placeholder::Repo
                     | Placeholder::Artifact
                     | Placeholder::Lane
@@ -1550,6 +1554,56 @@ pub fn warnings(stack: &Stack) -> Vec<Issue> {
             }
         }
     }
+    // `{bind}` (#660): an older devstack fails on the unknown placeholder.
+    if stack
+        .stack
+        .requires
+        .as_deref()
+        .is_none_or(|r| crate::version_order(r) < crate::version_order(crate::BIND_SINCE))
+    {
+        let mut paths = Vec::new();
+        let mut scan = |p: String, s: &str| {
+            if crate::model::takes_bind(s) {
+                paths.push(p);
+            }
+        };
+        for (n, s) in &stack.services {
+            scan(format!("services.{n}.run"), &s.run);
+            if let Some(stop) = &s.stop {
+                scan(format!("services.{n}.stop"), stop);
+            }
+            for (k, v) in &s.env {
+                scan(format!("services.{n}.env.{k}"), v);
+            }
+            for (k, v) in s.workers.iter().flat_map(|w| &w.env) {
+                scan(format!("services.{n}.workers.env.{k}"), v);
+            }
+        }
+        for (p, prof) in &stack.profiles {
+            for (k, v) in &prof.env {
+                scan(format!("profiles.{p}.env.{k}"), v);
+            }
+            for (n, s) in &prof.services {
+                for (key, v) in [("run", &s.run), ("stop", &s.stop)] {
+                    if let Some(v) = v {
+                        scan(format!("profiles.{p}.services.{n}.{key}"), v);
+                    }
+                }
+                for (k, v) in &s.env {
+                    scan(format!("profiles.{p}.services.{n}.env.{k}"), v);
+                }
+            }
+        }
+        for path in paths {
+            out.push(Issue {
+                path,
+                message: format!(
+                    "a devstack before {v} does not know `{{bind}}` and fails on it: `requires = \"{v}\"` makes it ask to be updated instead",
+                    v = crate::BIND_SINCE
+                ),
+            });
+        }
+    }
     if step == 0 {
         return out;
     }
@@ -1616,6 +1670,98 @@ pub fn repo_warnings(stack: &Stack, repo: &std::path::Path) -> Vec<Issue> {
             .collect();
         out.extend(announced_warnings(g, group, &texts));
         out.extend(lane_warnings(g, &texts));
+        out.extend(native_warnings(g, stack, &texts));
+    }
+    out
+}
+
+/// What the text of a group's Compose files and env files (`texts`, by
+/// path) says against the native services' variables (#660): a literal
+/// `host.docker.internal:<port>` with a native service's port (a lane
+/// moves that port, the address stays the main tree's), a
+/// `DEVSTACK_SERVICE_*` no service with a port defines (a typo), and one
+/// of them read without a default (the files would not run without
+/// devstack, ADR-0015).
+pub fn native_warnings(name: &str, stack: &Stack, texts: &[(&str, String)]) -> Vec<Issue> {
+    use crate::model::{
+        LOCAL_SERVICES_HOST, SERVICE_VARIABLE_PREFIX, SERVICES_HOST_VARIABLE, service_variable,
+    };
+    let path = format!("compose.{name}");
+    let ports: BTreeMap<String, (&str, u16)> = stack
+        .services
+        .iter()
+        .filter_map(|(n, s)| Some((service_variable(n), (n.as_str(), s.port?))))
+        .collect();
+    let mut out = Vec::new();
+    let mut said = BTreeSet::new();
+    let mut say = |file: &str, what: String, message: String| {
+        if said.insert((file.to_string(), what)) {
+            out.push(Issue {
+                path: path.clone(),
+                message,
+            });
+        }
+    };
+    for (file, text) in texts {
+        let literal = format!("{LOCAL_SERVICES_HOST}:");
+        let mut from = 0;
+        while let Some(at) = text[from..]
+            .find(&literal)
+            .map(|i| from + i + literal.len())
+        {
+            from = at;
+            let digits: String = text[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let Ok(port) = digits.parse::<u16>() else {
+                continue;
+            };
+            for (var, (svc, p)) in &ports {
+                if *p == port {
+                    say(
+                        file,
+                        format!("literal {port}"),
+                        format!(
+                            "`{file}` reaches `{svc}` at `{LOCAL_SERVICES_HOST}:{port}`: a lane moves the port, and on a pool node the host is another; write `${{{SERVICES_HOST_VARIABLE}:-{LOCAL_SERVICES_HOST}}}:${{{var}:-{port}}}`"
+                        ),
+                    );
+                }
+            }
+        }
+        for (var, how) in variable_uses(text, SERVICE_VARIABLE_PREFIX) {
+            if how == Mention::Sets {
+                continue;
+            }
+            match ports.get(&var) {
+                None => say(
+                    file,
+                    var.clone(),
+                    format!(
+                        "`{file}` uses `{var}`, which no native service with a `port` defines: it would be empty in every tree (a typo, or the service has no port)"
+                    ),
+                ),
+                Some((_, port)) if how == Mention::Bare => say(
+                    file,
+                    var.clone(),
+                    format!(
+                        "`{file}` reads `{var}` without a default: the files do not run without devstack; write `${{{var}:-{port}}}`"
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        for (var, how) in variable_uses(text, SERVICES_HOST_VARIABLE) {
+            if var == SERVICES_HOST_VARIABLE && how == Mention::Bare {
+                say(
+                    file,
+                    var.clone(),
+                    format!(
+                        "`{file}` reads `{var}` without a default: the files do not run without devstack; write `${{{var}:-{LOCAL_SERVICES_HOST}}}`"
+                    ),
+                );
+            }
+        }
     }
     out
 }

@@ -21,6 +21,12 @@ pub enum Placeholder {
     /// `{lane_suffix}`: empty in the main lane, `_<lane>` in another one: for
     /// per-lane resources that keep their name in the main lane (`app{lane_suffix}`).
     LaneSuffix,
+    /// `{bind}`: the address a native service listens on so the containers
+    /// of its tree reach it (#660): `127.0.0.1` on Windows and macOS (Docker
+    /// Desktop forwards `host.docker.internal` to the host's loopback), the
+    /// Docker bridge's gateway on Linux, `0.0.0.0` in a lane container on a
+    /// pool node.
+    Bind,
     /// `{service.<name>.url}`: URL of that service's main slot.
     ServiceUrl(String),
     /// `{service.<name>.port}`: the port of that service's main slot.
@@ -81,6 +87,7 @@ impl fmt::Display for Placeholder {
             Placeholder::IsMain => write!(f, "{{is_main}}"),
             Placeholder::Lane => write!(f, "{{lane}}"),
             Placeholder::LaneSuffix => write!(f, "{{lane_suffix}}"),
+            Placeholder::Bind => write!(f, "{{bind}}"),
             Placeholder::ServiceUrl(s) => write!(f, "{{service.{s}.url}}"),
             Placeholder::ServicePort(s) => write!(f, "{{service.{s}.port}}"),
             Placeholder::ServicePublicUrl(s) => write!(f, "{{service.{s}.public_url}}"),
@@ -116,7 +123,7 @@ pub enum Segment {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InterpError {
     #[error(
-        "unknown placeholder `{{{0}}}` (allowed: repo, artifact, port, is_main, lane, lane_suffix, service.<name>.url, service.<name>.port, compose.<group>.project, compose.<group>.<service>.<port> with an optional .host, .port or .address)"
+        "unknown placeholder `{{{0}}}` (allowed: repo, artifact, port, is_main, lane, lane_suffix, bind, service.<name>.url, service.<name>.port, compose.<group>.project, compose.<group>.<service>.<port> with an optional .host, .port or .address)"
     )]
     UnknownPlaceholder(String),
     #[error("unclosed `{0}`")]
@@ -229,6 +236,7 @@ fn placeholder(body: &str) -> Result<Placeholder, InterpError> {
         ["is_main"] => Ok(Placeholder::IsMain),
         ["lane"] => Ok(Placeholder::Lane),
         ["lane_suffix"] => Ok(Placeholder::LaneSuffix),
+        ["bind"] => Ok(Placeholder::Bind),
         ["service", name, "url"] if !name.is_empty() => {
             Ok(Placeholder::ServiceUrl(name.to_string()))
         }
@@ -329,6 +337,7 @@ mod tests {
                 Placeholder::IsMain => "true".into(),
                 Placeholder::Lane => "feat-x".into(),
                 Placeholder::LaneSuffix => "_feat-x".into(),
+                Placeholder::Bind => "172.17.0.1".into(),
                 Placeholder::ServiceUrl(s) => format!("http://127.0.0.1:1/{s}"),
                 Placeholder::ServicePort(_) => "1".into(),
                 Placeholder::ServicePublicUrl(s) => format!("https://{s}-shop.dev.io"),
@@ -363,6 +372,21 @@ mod tests {
             expand("{service.web.public_url}/callback", &R, &|_| None).unwrap(),
             "https://web-shop.dev.io/callback"
         );
+    }
+
+    #[test]
+    fn bind_is_a_placeholder_of_its_own() {
+        let segs = parse("http://{bind}:{port}").unwrap();
+        assert_eq!(
+            placeholders(&segs),
+            vec![&Placeholder::Bind, &Placeholder::Port]
+        );
+        assert_eq!(Placeholder::Bind.to_string(), "{bind}");
+        assert_eq!(x("http://{bind}:{port}").unwrap(), "http://172.17.0.1:5000");
+        assert!(matches!(
+            x("{bind.x}"),
+            Err(InterpError::UnknownPlaceholder(_))
+        ));
     }
 
     #[test]

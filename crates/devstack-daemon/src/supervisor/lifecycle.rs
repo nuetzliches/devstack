@@ -682,8 +682,11 @@ impl Supervisor {
             return Ok(p.clone());
         }
         let port = svc.port.expect("proxied services have a port");
+        // A service that takes `{bind}` is reached by the tree's containers
+        // on its fixed port too (#660).
+        let also = crate::bind::fixed_port_address(svc, crate::bind::address_for(svc));
         let p = match bind_when_free(port, Duration::from_secs(10), || {
-            Proxy::bind(name, port, &self.rt)
+            Proxy::bind_on(name, port, also, &self.rt)
         }) {
             (Ok(p), _) => p,
             (Err(e), _) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -707,9 +710,10 @@ impl Supervisor {
             return Ok(());
         }
         let port = svc.port.expect("a fronted dev server has a port");
+        let also = crate::bind::fixed_port_address(svc, crate::bind::address_for(svc));
         // A port that stays taken names its holder as before.
         let (bound, waited) = bind_when_free(port, Duration::from_secs(10), || {
-            crate::tcpfwd::Front::bind(port, &self.rt)
+            crate::tcpfwd::Front::bind_on(port, also, &self.rt)
         });
         if waited >= Duration::from_millis(250) {
             crate::diag::info(
@@ -1077,6 +1081,9 @@ impl Supervisor {
             // `{lane}`, `{lane_suffix}`, `DEVSTACK_LANE`: on a node the lane's
             // name, as its Compose calls are told (ADR-0064 addendum).
             lane: self.presented_lane(),
+            // `{bind}` (#660): where this instance listens for the tree's
+            // containers.
+            bind: Some(crate::bind::instance(svc, crate::bind::address_for(svc)).to_string()),
             published: infra.published.clone(),
             projects,
             pending: infra.pending.clone(),
@@ -1175,9 +1182,10 @@ impl Supervisor {
                                 code = crate::state::exit_code_text(code)
                             ));
                         }
+                        let also = crate::bind::health_address(svc, crate::bind::address_for(svc));
                         match self
                             .health
-                            .check(port, &h.http, h.insecure_tls, h.insecure_tls)
+                            .check(port, &h.http, h.insecure_tls, h.insecure_tls, also)
                         {
                             Ok(()) => return Ok(Status::Healthy),
                             Err(e) => last = e,
@@ -1304,9 +1312,10 @@ impl Supervisor {
                         // Set only while this instance is still the one the
                         // slot runs: a check that ended after a stop says
                         // nothing about the service now.
+                        let also = crate::bind::health_address(&svc, crate::bind::address_for(&svc));
                         let s = match me
                             .health
-                            .check(port, &h.http, h.insecure_tls, h.insecure_tls)
+                            .check(port, &h.http, h.insecure_tls, h.insecure_tls, also)
                         {
                             Ok(()) => Status::Healthy,
                             Err(reason) => Status::Unhealthy { reason },

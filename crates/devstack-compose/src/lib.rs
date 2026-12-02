@@ -1283,6 +1283,63 @@ pub fn limits_overlay(limits: &BTreeMap<String, Limit>) -> Option<String> {
     })
 }
 
+/// The overlay that lets the containers `services` of a tree reach its
+/// native services by `host.docker.internal` (#660): on Linux, where only
+/// Docker Desktop knows the name, `extra_hosts` maps it to the host's
+/// gateway (`host-gateway`). `None` elsewhere: Docker Desktop on Windows and
+/// macOS has the name already. The tree adds it after its other Compose
+/// files.
+pub fn hosts_overlay(services: &[String]) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        host_gateway_overlay(services)
+    } else {
+        None
+    }
+}
+
+/// [`hosts_overlay`] as Linux has it; `None` without a service.
+pub fn host_gateway_overlay(services: &[String]) -> Option<String> {
+    let mut o = Overlay::default();
+    for s in services {
+        o.services.insert(
+            s.clone(),
+            vec![
+                "    extra_hosts:".into(),
+                "      - \"host.docker.internal:host-gateway\"".into(),
+            ],
+        );
+    }
+    (!o.services.is_empty()).then(|| {
+        o.render_with(
+            "# Written by devstack: the containers reach the tree's native services at\n# host.docker.internal. Do not edit; it is written again at every start.\n".into(),
+        )
+    })
+}
+
+/// The gateway of Docker's default bridge in `docker network inspect
+/// bridge --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}'`: what
+/// `host-gateway` resolves to (#660), its first IPv4 address.
+pub fn parse_bridge_gateway(text: &str) -> Option<std::net::Ipv4Addr> {
+    text.split_whitespace().find_map(|w| w.parse().ok())
+}
+
+impl Docker {
+    /// The gateway of Docker's default bridge ([`parse_bridge_gateway`]):
+    /// where a container reaches the host through `host-gateway`. `None`
+    /// when Docker does not answer or has no IPv4 gateway there.
+    pub fn bridge_gateway(&self) -> Option<std::net::Ipv4Addr> {
+        let a: Vec<OsString> = vec![
+            "network".into(),
+            "inspect".into(),
+            "bridge".into(),
+            "--format".into(),
+            "{{range .IPAM.Config}}{{.Gateway}} {{end}}".into(),
+        ];
+        let out = self.run(Path::new("."), &a, budget::QUICK).ok()?;
+        parse_bridge_gateway(&String::from_utf8_lossy(&out.stdout))
+    }
+}
+
 /// The overlay for a lane on a node (ADR-0025): as [`lane_overlay`], but
 /// nothing is published on the node's host at all (the lane container
 /// reaches every service by its name on the lane's network, and two lanes on
@@ -2363,6 +2420,42 @@ mod tests {
             !y.contains("proxy"),
             "someone else's network stays as it is: {y}"
         );
+    }
+
+    #[test]
+    fn on_linux_the_containers_get_host_docker_internal_from_the_gateway() {
+        // #660: Docker Desktop knows the name; a Linux engine does not.
+        let services = vec!["api".to_string(), "web".to_string()];
+        let y = host_gateway_overlay(&services).unwrap();
+        for s in ["\"api\"", "\"web\""] {
+            assert!(
+                y.contains(&format!(
+                    "  {s}:\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n"
+                )),
+                "{y}"
+            );
+        }
+        assert!(y.starts_with("# Written by devstack"), "{y}");
+        assert!(host_gateway_overlay(&[]).is_none());
+        assert_eq!(
+            hosts_overlay(&services).is_some(),
+            cfg!(target_os = "linux"),
+            "only Linux gets it"
+        );
+    }
+
+    #[test]
+    fn the_bridges_gateway_is_its_first_ipv4_address() {
+        assert_eq!(
+            parse_bridge_gateway("172.17.0.1 \n"),
+            Some(std::net::Ipv4Addr::new(172, 17, 0, 1))
+        );
+        assert_eq!(
+            parse_bridge_gateway("fd00::1 10.0.0.1 "),
+            Some(std::net::Ipv4Addr::new(10, 0, 0, 1))
+        );
+        assert_eq!(parse_bridge_gateway(" \n"), None);
+        assert_eq!(parse_bridge_gateway("<no value>"), None);
     }
 
     #[test]

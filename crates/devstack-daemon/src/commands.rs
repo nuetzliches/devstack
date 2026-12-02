@@ -552,7 +552,9 @@ singleton = true
                 devstack_env::lane_suffix(lane),
                 "lane `{lane}`"
             );
-            assert_eq!(env.len(), 5, "{env:?}");
+            // Where the tree's native services are (#660): none has a port.
+            assert_eq!(env["DEVSTACK_SERVICES_HOST"], "host.docker.internal");
+            assert_eq!(env.len(), 6, "{env:?}");
         }
     }
 
