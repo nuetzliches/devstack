@@ -27,6 +27,9 @@ pub fn context_for(
         repo: repo.to_path_buf(),
         port: svc.port,
         is_main: true,
+        // Outside devstack the service listens on its fixed port itself:
+        // where the containers come (#660).
+        bind: Some(devstack_daemon::bind::address_for(svc).to_string()),
         ..Default::default()
     };
     // Without a daemon this is the main tree: each group's own project.

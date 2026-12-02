@@ -790,9 +790,18 @@ impl LaneRun {
     /// ports moved by the lane's offset, the numbers its requester forwards
     /// and relays (a `shared` service is the lane's own here); and
     /// `DEVSTACK_LANE` / `DEVSTACK_LANE_SUFFIX` of the lane as its requester
-    /// calls it (ADR-0064).
+    /// calls it (ADR-0064); and where the lane's native services are
+    /// (#660): `DEVSTACK_SERVICE_<NAME>_PORT` on the lane's ports, and
+    /// `DEVSTACK_SERVICES_HOST`, the lane container's name, which every
+    /// container on the lane's networks resolves.
     fn variables(&self, stack: &devstack_config::Stack, name: &str) -> BTreeMap<String, String> {
-        stack.compose[name].variables(&self.lane, self.port_offset, &[])
+        let mut env = devstack_config::model::native_variables(
+            &stack.services,
+            self.port_offset,
+            &self.container(),
+        );
+        env.extend(stack.compose[name].variables(&self.lane, self.port_offset, &[]));
+        env
     }
 
     /// A group as the node runs it: the model the agent checked and its
@@ -1328,6 +1337,10 @@ impl LaneRun {
         let port_label = format!("{PORT_LABEL}={port}");
         let lane_env = format!("DEVSTACK_REMOTE_LANE={}", self.lane);
         let offset = format!("DEVSTACK_PORT_OFFSET={}", self.port_offset);
+        // Where the lane's containers reach its native services (#660):
+        // this container, by its name on the lane's networks; its `exec`
+        // steps are told it as the agent's Compose calls are.
+        let services_host = format!("{}={name}", devstack_config::model::SERVICES_HOST_VARIABLE);
         let display = format!(
             "DEVSTACK_DISPLAY_ROOT={}",
             self.display_root.as_deref().unwrap_or("")
@@ -1392,6 +1405,8 @@ impl LaneRun {
             &display,
             "-e",
             &offset,
+            "-e",
+            &services_host,
         ];
         let profile_env = self
             .profile
@@ -2039,6 +2054,43 @@ mod tests {
                 at < args.iter().position(|a| a == "img").unwrap(),
                 "{args:?}"
             );
+        }
+    }
+
+    /// #660: the lane's containers reach its native services at the lane
+    /// container's name, on the lane's ports.
+    #[test]
+    fn a_lanes_containers_are_told_where_its_native_services_are() {
+        let lane = devstack_config::from_str(
+            "version = 1\n[stack]\nname = \"t\"\n[compose.app]\nproject = \"rtc\"\nfiles = [\"c.yml\"]\nservices = [\"media\"]\n[services.model-mock]\nrun = \"mock --urls http://{bind}:{port}\"\nport = 5211\n",
+            Path::new("t.toml"),
+        )
+        .unwrap();
+        let run = LaneRun {
+            id: "l1".into(),
+            slot: "l1".into(),
+            member: "m".into(),
+            lane: "feat-x".into(),
+            dir: PathBuf::from("/var/lib/node/lanes/l1"),
+            stack_file: "devstack.toml".into(),
+            display_root: None,
+            port_offset: 100,
+            profile: None,
+            relay_udp: false,
+            workers: false,
+            memory_limit: None,
+            cpu_limit: None,
+            gpus: Vec::new(),
+            network: Network::Lan,
+            secret: "s".into(),
+            store: None,
+            warm: false,
+        };
+        for g in [run.group(&lane, "app"), run.mirror_group(&lane, "app")] {
+            assert_eq!(g.env["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5311");
+            assert_eq!(g.env["DEVSTACK_SERVICES_HOST"], "devstack-lane-l1");
+            assert_eq!(g.env["DEVSTACK_SERVICES_HOST"], run.container());
+            assert_eq!(g.env["DEVSTACK_LANE"], "feat-x");
         }
     }
 

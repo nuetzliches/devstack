@@ -82,6 +82,10 @@ health = { http = "/health", timeout = "30s" }
 
 [services.payment-mock.env]
 Webhook__Target = "{compose.app.webhooks.8080}/webhooks/payments"
+# The `webhooks` container calls the mock back (#660): its Compose file reads
+# http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_PAYMENT_MOCK_PORT:-5310},
+# and the mock listens where the containers come.
+ASPNETCORE_URLS = "http://{bind}:{port}"
 
 [services.web]
 kind    = "devserver"                             # builds and serves in one process (plan §3.4)

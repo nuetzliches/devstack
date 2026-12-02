@@ -136,6 +136,28 @@ impl Front {
         Ok(Self::serve(port, std::iter::once(v4).chain(v6), rt))
     }
 
+    /// [`Self::bind`], and on `also` too, as a proxy's
+    /// ([`crate::proxy::Proxy::bind_on`]): where the containers of the tree
+    /// reach a dev server that takes `{bind}` (#660).
+    pub fn bind_on(
+        port: u16,
+        also: Option<std::net::IpAddr>,
+        rt: &tokio::runtime::Handle,
+    ) -> std::io::Result<Front> {
+        if also.is_none() {
+            return Self::bind(port, rt);
+        }
+        let (v4, extra) = crate::proxy::loopback_and(also, port)?;
+        let v6 = std::net::TcpListener::bind(("::1", port)).ok();
+        let _in = rt.enter();
+        let mut listeners = Vec::new();
+        for l in std::iter::once(v4).chain(v6).chain(extra) {
+            l.set_nonblocking(true)?;
+            listeners.push(TcpListener::from_std(l)?);
+        }
+        Ok(Self::serve(port, listeners.into_iter(), rt))
+    }
+
     /// Listen on `port` where Docker would publish it (ADR-0048): every
     /// interface without a `host` (IPv4, and IPv6 where it can), loopback
     /// for `127.0.0.1` (and `::1`), else that address. A container just let

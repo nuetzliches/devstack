@@ -855,24 +855,84 @@ impl AnnouncedPort {
     /// (and anything else a variable name cannot have) as `_`, the port as
     /// the files have it. TCP and UDP of one number share it.
     pub fn variable(&self) -> String {
-        let service: String = self
-            .service
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_uppercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!("{PORT_VARIABLE_PREFIX}{service}_{}", self.port)
+        format!(
+            "{PORT_VARIABLE_PREFIX}{}_{}",
+            variable_part(&self.service),
+            self.port
+        )
     }
+}
+
+/// A name as part of a variable's: upper-cased, anything a variable name
+/// cannot have (`-`, `.`) as `_`.
+fn variable_part(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// `s` has the placeholder `{bind}` (not the literal text `{{bind}}`).
+pub fn takes_bind(s: &str) -> bool {
+    use crate::interpolate::{Placeholder, parse, placeholders};
+    parse(s).is_ok_and(|segs| {
+        placeholders(&segs)
+            .iter()
+            .any(|p| matches!(p, Placeholder::Bind))
+    })
 }
 
 /// What every variable of an announced port starts with (ADR-0057):
 /// devstack's own.
 pub const PORT_VARIABLE_PREFIX: &str = "DEVSTACK_PORT_";
+
+/// What the variable of a native service's port starts with (#660):
+/// `DEVSTACK_SERVICE_<NAME>_PORT`.
+pub const SERVICE_VARIABLE_PREFIX: &str = "DEVSTACK_SERVICE_";
+
+/// The host under which the containers of a tree reach its native services
+/// (#660): `host.docker.internal` on this machine, the lane container's
+/// name on a pool node.
+pub const SERVICES_HOST_VARIABLE: &str = "DEVSTACK_SERVICES_HOST";
+
+/// [`SERVICES_HOST_VARIABLE`] on a developer's machine: Docker Desktop
+/// knows the name, devstack's overlay adds it on Linux.
+pub const LOCAL_SERVICES_HOST: &str = "host.docker.internal";
+
+/// The variable a `docker compose` call and an `exec` step are told native
+/// service `name`'s port in (#660): `DEVSTACK_SERVICE_<NAME>_PORT`, by the
+/// rules of `DEVSTACK_PORT_*`.
+pub fn service_variable(name: &str) -> String {
+    format!("{SERVICE_VARIABLE_PREFIX}{}_PORT", variable_part(name))
+}
+
+/// What every `docker compose` call and every `exec` step of a tree gets
+/// for its native services (#660): `DEVSTACK_SERVICE_<NAME>_PORT` of each
+/// service with a port, moved by `offset` (0 when `services` holds the
+/// tree's ports already), and `DEVSTACK_SERVICES_HOST` = `host`. A port
+/// moved beyond 65535 is left out: the tree refuses to start with it.
+pub fn native_variables(
+    services: &BTreeMap<String, Service>,
+    offset: u16,
+    host: &str,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = services
+        .iter()
+        .filter_map(|(n, s)| {
+            Some((
+                service_variable(n),
+                s.port?.checked_add(offset)?.to_string(),
+            ))
+        })
+        .collect();
+    env.insert(SERVICES_HOST_VARIABLE.to_string(), host.to_string());
+    env
+}
 
 /// The lane a `docker compose` call of a group runs for (ADR-0064): `main`
 /// in the main tree, as a native process's `DEVSTACK_LANE`.
@@ -1450,6 +1510,17 @@ impl Service {
             && self.port.is_some()
             && self.proxy.unwrap_or(true)
             && self.run_takes_port()
+    }
+
+    /// The service listens where the containers of its tree reach it: its
+    /// `run`, `stop`, `env` or worker switches take `{bind}` (#660). Its
+    /// fixed port is then held on that address too.
+    pub fn takes_bind(&self) -> bool {
+        std::iter::once(&self.run)
+            .chain(&self.stop)
+            .chain(self.env.values())
+            .chain(self.workers.iter().flat_map(|w| w.env.values()))
+            .any(|s| takes_bind(s))
     }
 
     /// `run` has the placeholder `{port}` (not the literal text `{{port}}`).

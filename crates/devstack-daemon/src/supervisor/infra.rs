@@ -260,6 +260,7 @@ impl Supervisor {
             if (!cfg.main_ports.is_empty() || self.shift() > 0) && overlay.is_file() {
                 g.files.push(overlay);
             }
+            g.files.extend(self.hosts_overlay(name, &g.services));
             g.files.extend(limits);
             return g;
         }
@@ -274,8 +275,35 @@ impl Supervisor {
         if overlay.is_file() {
             g.files.push(overlay);
         }
+        g.files.extend(self.hosts_overlay(name, &g.services));
         g.files.extend(limits);
         g
+    }
+
+    /// The overlay that maps `host.docker.internal` to the host's gateway
+    /// for `services` of `group` (#660), on Linux only
+    /// ([`devstack_compose::hosts_overlay`]); none elsewhere or when it
+    /// cannot be written (the containers then miss the name, nothing else).
+    /// Written only when its text changed.
+    fn hosts_overlay(&self, group: &str, services: &[String]) -> Option<PathBuf> {
+        let file = self
+            .state_dir
+            .join("compose")
+            .join(format!("{group}.hosts.yml"));
+        // On a node the containers reach the lane container by its name.
+        let text = match self.external_infra() {
+            None => devstack_compose::hosts_overlay(services),
+            Some(_) => None,
+        };
+        let Some(text) = text else {
+            let _ = std::fs::remove_file(&file);
+            return None;
+        };
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            std::fs::create_dir_all(file.parent()?).ok()?;
+            std::fs::write(&file, text).ok()?;
+        }
+        Some(file)
     }
 
     /// What every `docker compose` call of `group` gets in this tree: the
@@ -287,6 +315,7 @@ impl Supervisor {
     fn group_variables(&self, group: &str) -> BTreeMap<String, String> {
         let cfg = &self.stack().compose[group];
         let lane = self.presented_lane();
+        let mut env = self.native_variables();
         if self.external_infra().is_some() {
             // A lane on a node runs as a main tree on its developer's
             // ports: the offset its agent gave it.
@@ -294,14 +323,15 @@ impl Supervisor {
                 .ok()
                 .and_then(|v| v.trim().parse::<u16>().ok())
                 .unwrap_or(0);
-            return cfg.variables(&lane, offset, &[]);
+            env.extend(cfg.variables(&lane, offset, &[]));
+            return env;
         }
         let fixed: &[String] = if self.lane.is_empty() {
             &[]
         } else {
             &cfg.shared
         };
-        let mut env = cfg.variables(&lane, self.files_offset(), fixed);
+        env.extend(cfg.variables(&lane, self.files_offset(), fixed));
         // A lane's `shared` containers are the main tree's: on its shifted
         // ports when it runs shifted (ADR-0082).
         if !fixed.is_empty() && self.shift() > 0 {
@@ -318,12 +348,29 @@ impl Supervisor {
         env
     }
 
+    /// What every `docker compose` call and `exec` step of this tree gets
+    /// for its native services (#660): `DEVSTACK_SERVICE_<NAME>_PORT` with
+    /// the port each runs on in this tree (the stack it runs is moved by
+    /// the lane's offset, on a node too), and `DEVSTACK_SERVICES_HOST`:
+    /// `host.docker.internal` here, on a node the lane container's name,
+    /// which its agent gives it.
+    pub(crate) fn native_variables(&self) -> BTreeMap<String, String> {
+        let on_node = std::env::var(devstack_config::model::SERVICES_HOST_VARIABLE)
+            .ok()
+            .filter(|h| self.external_infra().is_some() && !h.trim().is_empty());
+        let host = on_node
+            .as_deref()
+            .unwrap_or(devstack_config::model::LOCAL_SERVICES_HOST);
+        devstack_config::model::native_variables(&self.stack().services, 0, host.trim())
+    }
+
     /// What the `docker compose` calls of every group get as this tree
     /// runs them: what an `exec` step of a command gets, so `docker
     /// compose` there keeps the moved ports (ADR-0057) and is told the
     /// lane (ADR-0064), also in a stack without a group.
     pub(crate) fn compose_variables(&self) -> BTreeMap<String, String> {
         let mut env = devstack_config::model::lane_variables(&self.presented_lane());
+        env.extend(self.native_variables());
         env.extend(
             self.stack()
                 .compose
@@ -2083,6 +2130,71 @@ mod tests {
         let g = sup.compose_group("app");
         assert!(!g.files.contains(&file), "{:?}", g.files);
         assert!(!file.exists(), "removed");
+    }
+
+    /// #660: every Compose call and `exec` step is told the port each
+    /// native service runs on in this tree, and the host the containers
+    /// reach it at; on Linux the containers get that name.
+    #[test]
+    fn compose_is_told_where_the_trees_native_services_are() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stack = devstack_config::from_str(
+            "version = 1\n[stack]\nname = \"t\"\n[compose.app]\nproject = \"rtc\"\nfiles = [\"c.yml\"]\nservices = [\"media\"]\n[services.model-mock]\nrun = \"mock --urls http://{bind}:{port}\"\nport = 5211\n",
+            Path::new("t.toml"),
+        )
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let tree = |lane: &str| {
+            let file = d.path().join("devstack.toml");
+            let state = d.path().join(format!(".devstack-{lane}"));
+            if lane.is_empty() {
+                Supervisor::new(
+                    stack.clone(),
+                    file,
+                    d.path().to_path_buf(),
+                    state,
+                    devstack_proc::Options::default(),
+                    rt.handle().clone(),
+                )
+            } else {
+                Supervisor::new_lane(
+                    crate::lanes::lane_stack(&stack, 100).unwrap(),
+                    file,
+                    d.path().to_path_buf(),
+                    state,
+                    devstack_proc::Options::default(),
+                    rt.handle().clone(),
+                    lane.into(),
+                    100,
+                    std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    None,
+                )
+            }
+            .unwrap()
+        };
+        let main = tree("");
+        let g = main.compose_group("app");
+        assert_eq!(g.env["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5211");
+        assert_eq!(g.env["DEVSTACK_SERVICES_HOST"], "host.docker.internal");
+        let hosts = |g: &devstack_compose::Group| {
+            g.files
+                .iter()
+                .any(|f| f.to_string_lossy().ends_with("app.hosts.yml"))
+        };
+        assert_eq!(hosts(&g), cfg!(target_os = "linux"), "{:?}", g.files);
+
+        let lane = tree("feat-x");
+        let g = lane.compose_group("app");
+        assert_eq!(g.env["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5311");
+        assert_eq!(hosts(&g), cfg!(target_os = "linux"), "{:?}", g.files);
+        // An `exec` step: the same, with the lane.
+        let exec = lane.compose_variables();
+        assert_eq!(exec["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5311");
+        assert_eq!(exec["DEVSTACK_SERVICES_HOST"], "host.docker.internal");
+        assert_eq!(exec["DEVSTACK_LANE"], "feat-x");
     }
 
     #[test]

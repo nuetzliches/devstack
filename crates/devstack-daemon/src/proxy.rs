@@ -111,6 +111,25 @@ impl Drop for Active {
     }
 }
 
+/// The IPv4 listener on a fixed port: the loopback, or every interface for
+/// `also` = `0.0.0.0`; and, for a specific `also`, one there besides
+/// (#660: where the tree's containers come to a service that takes
+/// `{bind}`).
+pub(crate) fn loopback_and(
+    also: Option<std::net::IpAddr>,
+    port: u16,
+) -> std::io::Result<(std::net::TcpListener, Option<std::net::TcpListener>)> {
+    use std::net::TcpListener;
+    match also {
+        Some(a) if a.is_unspecified() => Ok((TcpListener::bind((a, port))?, None)),
+        Some(a) if !a.is_loopback() => {
+            let v4 = TcpListener::bind(("127.0.0.1", port))?;
+            Ok((v4, Some(TcpListener::bind((a, port))?)))
+        }
+        _ => Ok((TcpListener::bind(("127.0.0.1", port))?, None)),
+    }
+}
+
 /// A running proxy. Dropping it does not stop the listener (it lives as long
 /// as the daemon); `close` does.
 #[derive(Clone)]
@@ -122,8 +141,21 @@ impl Proxy {
     /// Listen on the fixed port, on IPv4 loopback and, where available, IPv6
     /// loopback (a client may resolve `localhost` to `::1` first).
     pub fn bind(name: &str, port: u16, rt: &tokio::runtime::Handle) -> std::io::Result<Self> {
-        let v4 = std::net::TcpListener::bind(("127.0.0.1", port))?;
+        Self::bind_on(name, port, None, rt)
+    }
+
+    /// [`Self::bind`], and on `also` too: where the containers of the tree
+    /// reach a service that takes `{bind}` (#660). `0.0.0.0` listens on
+    /// every IPv4 interface instead of the loopback.
+    pub fn bind_on(
+        name: &str,
+        port: u16,
+        also: Option<std::net::IpAddr>,
+        rt: &tokio::runtime::Handle,
+    ) -> std::io::Result<Self> {
+        let (v4, extra) = loopback_and(also, port)?;
         let v6 = std::net::TcpListener::bind(("::1", port)).ok();
+        let v6 = v6.into_iter().chain(extra);
         let shared = Arc::new(Shared {
             name: name.into(),
             port,

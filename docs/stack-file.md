@@ -197,6 +197,67 @@ services:
 stack file; a devstack before 0.23.0 does not set them, and the files then
 give the main tree's value in every tree.
 
+#### A container calls a native service
+
+A container that calls a native service of the same stack (an API in Compose
+that talks to a native mock) is told where that service is in its tree
+([#660](https://github.com/nuetzliches/devstack/issues/660)). Every `docker
+compose` call for a group, and every `exec` step of a command, gets
+
+- `DEVSTACK_SERVICE_<NAME>_PORT` for each native service with a `port`: the
+  port it runs on in this tree, moved by the lane's offset in a lane (the
+  name upper-cased, `-` as `_`, as `DEVSTACK_PORT_*`);
+- `DEVSTACK_SERVICES_HOST`: the host under which the tree's containers reach
+  its native services. On your machine `host.docker.internal`: Docker
+  Desktop on Windows and macOS knows the name; on Linux devstack's overlay
+  gives the group's containers `extra_hosts:
+  ["host.docker.internal:host-gateway"]`. In a lane on a pool node it is the
+  lane container's name on the lane's networks.
+
+Read both with a default, so the files run without devstack:
+
+```yaml
+services:
+  api:
+    environment:
+      MODEL_URL: http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MODEL_MOCK_PORT:-5211}
+```
+
+The native service has to listen where the containers come. Bind it to
+`{bind}`, not to `localhost`:
+
+```toml
+[services.model-mock]
+run  = "dotnet run --project mock"
+port = 5211
+env  = { ASPNETCORE_URLS = "http://{bind}:{port}" }
+```
+
+`{bind}` is `127.0.0.1` on Windows and macOS (Docker Desktop forwards
+`host.docker.internal` to the host's loopback). On Linux it is the gateway
+of Docker's default bridge, what `host-gateway` resolves to (normally
+docker0's address, `172.17.0.1`): the containers reach it, the LAN does not.
+When Docker does not tell it, or it is no address of the machine (an engine
+in a VM), `{bind}` is `127.0.0.1` and the daemon's log says why. Behind
+devstack's proxy (a `service` or `static` with a `port`) and a dev server's
+front, the instance keeps `127.0.0.1` there and devstack listens on the
+gateway with the fixed port as well; a service with `proxy = false` listens
+on the gateway itself, and its health check goes there. In a lane on a node
+`{bind}` is `0.0.0.0`: every interface of the lane container, so every
+container on the lane's networks reaches the service, and no other lane
+does (the lane's networks are its own, and the lane container publishes
+nothing). Only a service whose `run`, `stop`, `env` or worker switches take
+`{bind}` gets its fixed port on that address; any other stays on the
+loopback.
+
+`devstack check` warns about a literal `host.docker.internal:<port>` in a
+group's Compose files or env files whose port is a native service's (a lane
+moves the port, a node has another host), about a `DEVSTACK_SERVICE_*` no
+service with a port defines (a typo), and about one of the variables read
+without a default. A file that uses `{bind}` should say `requires =
+"0.57.0"` in `[stack]`; the variables take no key, and a devstack before
+0.57.0 does not set them (the defaults apply).
+
 The dashboard links every published port of a container to
 `http://localhost:<port>`, as Docker Desktop does. `urls` sets the link of a
 service where that is wrong: HTTPS, a path, or `""` for no link (a database,
@@ -484,9 +545,13 @@ compose       = { group = "app", service = "api" }   # base: that Compose servic
 rewrite_hosts = ["db", "cache"]                       # db:5432 -> 127.0.0.1:<published port>
 
 [services.api.env]
-ASPNETCORE_URLS = "http://127.0.0.1:{port}"
+ASPNETCORE_URLS = "http://{bind}:{port}"           # where the stack's containers reach it too
 Telemetry__Endpoint = "http://127.0.0.1:4317"
 ```
+
+On Windows and macOS `{bind}` is `127.0.0.1` anyway; a service no container
+calls can keep `http://127.0.0.1:{port}` (see "A container calls a native
+service").
 
 - With `compose = {…}` the native process gets the environment the container
   would get, with container host names rewritten to the published addresses.
@@ -1372,6 +1437,7 @@ A skill the project wrote itself is never touched.
 | `{is_main}` | `true` in the main slot, `false` in a candidate and in a lane without the main slot |
 | `{lane}` | the lane's name, `main` in the main working tree; in a lane on a node the lane's name as you call it, as on your machine |
 | `{lane_suffix}` | empty in the main working tree, `_<lane>` in a lane (on a node too): `app{lane_suffix}` keeps the main tree's name |
+| `{bind}` | the address a native service listens on so the containers of its tree reach it (see "A container calls a native service"): `127.0.0.1` on Windows and macOS, the Docker bridge's gateway on Linux (`127.0.0.1` behind devstack's proxy), `0.0.0.0` in a lane on a node. `ASPNETCORE_URLS = "http://{bind}:{port}"`. Since 0.57.0 |
 | `{service.<name>.url}` | URL of that service's main slot (`http(s)://127.0.0.1:<port>`) |
 | `{service.<name>.port}` | that service's port |
 | `{service.<name>.public_url}` | its public link's stable address with a named tunnel (`https://{service}-{lane}-{stack}.<domain>`, see "Public links"), else as `{service.<name>.url}` |
@@ -1390,6 +1456,7 @@ Where they have a value: `{port}` only in a service with a `port`,
 for a service its group starts (`{compose.<group>.project}`: for a group
 the file has). `build` and `output` take `{repo}` and
 `${VAR}` only (every lane shares the artifact); commands (their `exec`, an
-`exec` step's `cwd` included) no `{port}`, `{artifact}` or `{is_main}`; a
+`exec` step's `cwd` included) no `{port}`, `{artifact}`, `{is_main}` or
+`{bind}`; a
 service's `cwd`, `prepare.run`, `prepare.cwd` and `hot_reload.cwd` none at
 all.
