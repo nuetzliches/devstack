@@ -205,5 +205,5 @@ stay.
 | [0120](0120-a-dev-servers-failed-first-build-shows-while-it-starts.md) | A dev server's failed first build shows while it starts, and what waits for it says so | Accepted (card in the pull request); built |
 | [0121](0121-secret-references-in-a-services-env.md) | Secret references in a service's env, resolved by pluggable providers | Accepted (card in the pull request); built |
 | [0122](0122-profiles-extend-each-other.md) | Profiles extend each other | Accepted (card in the pull request); built |
-| [0123](0123-a-built-compose-service-is-built-again-on-restart.md) | A Compose service with a `build` section is built again on restart | Accepted (card in the pull request); built |
+| [0123](0123-a-built-compose-service-is-built-again-on-restart.md) | A Compose service with a `build` section is built again on restart | Accepted (card in the pull request); built; addendum 2026-12-02 (a lane on a node builds again, #665) |
 | [0124](0124-a-profile-caps-single-containers.md) | A profile caps single containers | Accepted (card in the pull request); built |

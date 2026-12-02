@@ -27,6 +27,21 @@ and listed with their assets on the
   leaves out all hooks of a skill with a `tool` on an older event: give
   tool hooks a skill of their own until members updated, and update the
   pool's coordinator first.
+- **A lane on a node builds its Compose services again on restart** (#665,
+  ADR-0123 addendum 2026-12-02). As on your machine since 0.56.0, a
+  container with a `build` section is built before it restarts (with
+  Docker's build cache), `rebuild` builds it without the cache, and a
+  group's rebuild builds its built containers; then the container is
+  created anew, and a failed build leaves the running one. The node reads
+  the lane's Compose files again for it and checks them as at the lane's
+  start, and builds without a network (unless the node's is `lan`), without
+  privileges, under the member's image name. `restart_on` of a container
+  works in a lane on a node too: the lane's daemon asks the node through a
+  file in its `.devstack/`, the node restarts (and builds) only the lane's
+  own containers, and the lane's events say how it went. The dashboard
+  shows **Rebuild** for such a container. A container's `rebuild` needs
+  devstack 0.57.0 on the node: update the pool's nodes; an older one
+  refuses it as before.
 
 ### Fixed
 

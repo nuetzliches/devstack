@@ -2188,7 +2188,7 @@ impl RemoteLane {
             return None;
         }
         Some(format!(
-            "the node {} runs this lane's containers, and its devstack is too old to start, stop or restart them ({}; {min} or later does): update devstack on the node",
+            "the node {} runs this lane's containers, and its devstack is too old to do that to them ({}; {min} or later does): update devstack on the node",
             self.node.name,
             version::describe(self.node_release.as_ref())
         ))
@@ -2231,7 +2231,8 @@ impl RemoteLane {
 /// (`/v1/...` of the lane daemon's API): `/v1/infra/{group}/{service}/…`
 /// since #101, a service route that names containers (a group's restart,
 /// a Compose service by its name) since #128, a group's start, stop and
-/// rebuild that name containers since 0.28.0. `None`: it names none.
+/// rebuild that name containers since 0.28.0, one container's rebuild
+/// (built again on the node) since [`NODE_REBUILDS`]. `None`: it names none.
 fn containers_need(
     stack: &devstack_config::Stack,
     method: &axum::http::Method,
@@ -2244,6 +2245,7 @@ fn containers_need(
     let rest = path.strip_prefix("/v1/")?;
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
+        ["infra", _, _, "rebuild"] => Some(NODE_REBUILDS),
         ["infra", _, _, a] if matches!(*a, "start" | "stop" | "restart") => Some("0.11.0"),
         [kind @ ("services" | "groups"), name, action] => {
             let route = if *kind == "services" {
@@ -2255,10 +2257,13 @@ fn containers_need(
                 return None;
             }
             // A group's start and stop took its containers along from
-            // 0.28.0 on, and its rebuild was new then.
+            // 0.28.0 on, and its rebuild was new then (an older node than
+            // NODE_REBUILDS restarts its containers from their images).
             let group = stack.groups.contains_key(*name);
             Some(if group && *action != "restart" {
                 "0.28.0"
+            } else if *action == "rebuild" {
+                NODE_REBUILDS
             } else {
                 "0.12.0"
             })
@@ -2266,6 +2271,10 @@ fn containers_need(
         _ => None,
     }
 }
+
+/// The release whose node builds a lane's built container again on its
+/// rebuild (#665); an older one refuses a container's rebuild.
+const NODE_REBUILDS: &str = "0.57.0";
 
 /// The files a node could not write in a lane's mirror, for its trouble
 /// and the log: the first few by name, how many more.
@@ -3038,8 +3047,17 @@ members = ["api"]
         ] {
             assert_eq!(need(&Method::POST, p), Some("0.28.0"), "{p}");
         }
+        // One container's rebuild: built again on the node (#665).
+        for p in [
+            "/v1/infra/app/web/rebuild",
+            "/v1/services/compose.app.web/rebuild",
+            "/v1/services/web/rebuild",
+        ] {
+            assert_eq!(need(&Method::POST, p), Some(super::NODE_REBUILDS), "{p}");
+        }
         for (m, p) in [
             (Method::POST, "/v1/services/api/restart"),
+            (Method::POST, "/v1/services/api/rebuild"),
             (Method::POST, "/v1/groups/front/restart"),
             (Method::GET, "/v1/infra/app/db/logs"),
             (Method::GET, "/v1/services/web/restart"),

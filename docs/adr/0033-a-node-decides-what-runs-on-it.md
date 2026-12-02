@@ -1,6 +1,6 @@
 # ADR-0033: A node decides who runs lanes on it, and what a lane there may do
 
-- **Status:** Accepted (2026-10-16), amended 2026-10-17 (what a lane's Compose files may ask; limits on every container; the node's own policy), amended 2026-10-20 (the node runs the model it checked; known keys only; a lane's projects end with it); noted 2026-10-21 (what holds while a lane's containers start under its running daemon, #164); extended by [ADR-0092](0092-public-links-through-the-pool.md) point 7 (the policy's `public_links`, off by default)
+- **Status:** Accepted (2026-10-16), amended 2026-10-17 (what a lane's Compose files may ask; limits on every container; the node's own policy), amended 2026-10-20 (the node runs the model it checked; known keys only; a lane's projects end with it); noted 2026-10-21 (what holds while a lane's containers start under its running daemon, #164); noted 2026-12-02 (a container's restart and rebuild build again, [ADR-0123](0123-a-built-compose-service-is-built-again-on-restart.md)'s addendum, #665); extended by [ADR-0092](0092-public-links-through-the-pool.md) point 7 (the policy's `public_links`, off by default)
 - **Date:** 2026-10-16
 - **Deciders:** project owner
 - **Related:** [ADR-0025](0025-a-lane-can-run-on-another-node.md), [ADR-0026](0026-placement-by-the-requester-admission-by-the-node.md) (point 4: the node admits), [ADR-0027](0027-trust-between-nodes.md), [ADR-0031](0031-a-coordinator-places-lanes.md), [ADR-0032](0032-the-pool-is-administered-in-the-dashboard.md)
@@ -133,6 +133,17 @@ when the daemon answers: from then on the node takes syncs again, which
 change nothing Compose still reads. A stop, the lease's end or a new start
 ends the containers' start before the lane's containers are taken down or
 its files read again (point 13).
+
+*Noted 2026-12-02 (#665), on the note of 2026-10-21.* "Builds nothing once
+the daemon answered" no longer holds for a container's `restart` and
+`rebuild`: [ADR-0123](0123-a-built-compose-service-is-built-again-on-restart.md)'s
+addendum of 2026-12-02 replaces it for these two actions. The agent then
+reads the lane's Compose files again and checks them as at the start
+(points 7, 11 and 12), writes the model it checked beside the mirror, and
+builds from it as at the start (point 9: offline unless `lan`, the member's
+image names); the lane's `restart_on` asks it through a file in the mirror,
+for the lane's own containers only. The start itself still builds before
+the daemon answers and nothing after.
 
 Images a node pulls (`[lanes] image`, a service's `image:`) are pulled with
 the node's credentials and can be run by any lane there by name; only images
