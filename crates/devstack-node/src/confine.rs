@@ -14,13 +14,18 @@
 //! refused until it is known to be safe).
 //!
 //! The node then runs exactly the model it checked ([`render`]), written
-//! where the lane cannot write: Compose on the node never reads the lane's
-//! files again, so the lane cannot change them between the check and the
-//! start, and nothing in the model is left for the agent's environment to
-//! fill in.
+//! where the lane cannot write, and nothing in the model is left for the
+//! agent's environment to fill in. Compose on the node reads no file of the
+//! mirror again: bind mounts are subpaths Docker resolves beneath the
+//! mirror at every start, secrets and configs are copies, and what a build
+//! reads (its contexts, its Dockerfile) is a copy the agent made without
+//! following a link ([`copy_builds`]) and removes once built. The lane's
+//! code runs and writes the mirror while a restart builds (#665); a context
+//! it swapped for a link after the check would otherwise have been built as
+//! what the link names (security review before 0.57.0, finding 1).
 
 use crate::policy::Network;
-use crate::safefs::resolve_beneath;
+use crate::safefs::{CopyBudget, resolve_beneath};
 use devstack_compose::{Group, Model};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -893,6 +898,191 @@ fn finish_gpus(bad: Vec<String>) -> Result<(), String> {
 /// The most bytes of a secret's or config's file the agent copies.
 const MAX_FILE: u64 = 4 << 20;
 
+/// The most a node copies of a group's build contexts for one check
+/// ([`copy_builds`]): bytes of files, and entries.
+pub const MAX_BUILD_BYTES: u64 = 2 << 30;
+pub const MAX_BUILD_ENTRIES: u64 = 200_000;
+
+/// The build contexts of the services the lane starts, copied from the
+/// mirror into `dest` (the agent's, where the lane cannot write), and `raw`
+/// (as [`check`] passed it) pointed at the copy, before [`render`]: Docker
+/// then builds what the agent read, whatever the lane's code does to the
+/// mirror meanwhile (security review before 0.57.0, finding 1).
+///
+/// - Each context, and each local `additional_contexts` entry, is copied
+///   whole without following a link ([`crate::safefs::copy_dir_beneath`]):
+///   a context that is a link, or reached through one, is refused; a link
+///   inside it is copied as a link, which Docker sends as one and resolves
+///   within the context.
+/// - The Dockerfile and the context's `.dockerignore`, which the Docker CLI
+///   reads by their paths (following links), must be files in the copy,
+///   reached without a link; a Dockerfile outside the context is copied on
+///   its own.
+/// - All of a group's copies together hold at most [`MAX_BUILD_BYTES`] and
+///   [`MAX_BUILD_ENTRIES`].
+pub fn copy_builds(
+    raw: &mut Value,
+    model: &Model,
+    src: &Path,
+    services: &[String],
+    dest: &Path,
+) -> Result<(), String> {
+    copy_builds_within(
+        raw,
+        model,
+        src,
+        services,
+        dest,
+        CopyBudget {
+            bytes: MAX_BUILD_BYTES,
+            entries: MAX_BUILD_ENTRIES,
+        },
+    )
+}
+
+fn copy_builds_within(
+    raw: &mut Value,
+    model: &Model,
+    src: &Path,
+    services: &[String],
+    dest: &Path,
+    mut budget: CopyBudget,
+) -> Result<(), String> {
+    let root = std::fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let run = started(model, services);
+    let _ = std::fs::remove_dir_all(dest);
+    let Some(svcs) = raw.get_mut("services").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let remote = |c: &str| c.contains("://") || c.starts_with("git@");
+    let runs = svcs
+        .iter_mut()
+        .filter(|(n, _)| run.contains(n.as_str()))
+        .enumerate();
+    for (i, (name, s)) in runs {
+        let Some(b) = s.get_mut("build").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let what = format!("service `{name}`");
+        // Named by number: nothing the lane wrote becomes a path here.
+        let out = dest.join(format!("s{i}"));
+        std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let mut copy = |from: &Path, to: &Path, which: &str| -> Result<(), String> {
+            let rel =
+                beneath_lexically(src, &root, from).map_err(|e| format!("{what}, {which}: {e}"))?;
+            crate::safefs::copy_dir_beneath(&root, &rel, to, &mut budget).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::FileTooLarge {
+                    format!(
+                        "{what}: the build contexts are larger than the node copies ({} GiB, {} entries); the node copies a context whole (a `.dockerignore` does not make the copy smaller): narrow the context",
+                        MAX_BUILD_BYTES >> 30,
+                        MAX_BUILD_ENTRIES
+                    )
+                } else {
+                    format!("{what}, {which}: {e}")
+                }
+            })
+        };
+        let context = b
+            .get("context")
+            .and_then(Value::as_str)
+            .filter(|c| !remote(c))
+            .map(PathBuf::from);
+        if let Some(ctx) = &context {
+            let to = out.join("context");
+            copy(ctx, &to, "its build context")?;
+            b.insert("context".into(), to.to_string_lossy().into_owned().into());
+            if b.get("dockerfile_inline").is_none_or(Value::is_null) {
+                let df = b
+                    .get("dockerfile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Dockerfile")
+                    .to_string();
+                let full = ctx.join(&df);
+                let in_copy = match beneath_lexically(ctx, ctx, &full) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => {
+                        crate::safefs::read_beneath(&to, &rel, MAX_FILE)
+                            .map_err(|e| format!("{what}, its Dockerfile `{df}`: {e}"))?;
+                        b.insert(
+                            "dockerfile".into(),
+                            rel.to_string_lossy().replace('\\', "/").into(),
+                        );
+                        to.join(rel)
+                    }
+                    // Beside the context: a copy of its own.
+                    _ => {
+                        let rel = beneath_lexically(src, &root, &full)
+                            .map_err(|e| format!("{what}, its Dockerfile `{df}`: {e}"))?;
+                        let text = crate::safefs::read_beneath(&root, &rel, MAX_FILE)
+                            .map_err(|e| format!("{what}, its Dockerfile `{df}`: {e}"))?;
+                        let file = out.join("Dockerfile");
+                        std::fs::write(&file, text)
+                            .map_err(|e| format!("{}: {e}", file.display()))?;
+                        b.insert(
+                            "dockerfile".into(),
+                            file.to_string_lossy().into_owned().into(),
+                        );
+                        file
+                    }
+                };
+                // What the CLI reads beside them, by path.
+                let mut ignore = in_copy.into_os_string();
+                ignore.push(".dockerignore");
+                for f in [to.join(".dockerignore"), PathBuf::from(ignore)] {
+                    if std::fs::symlink_metadata(&f).is_ok_and(|m| !m.is_file()) {
+                        return Err(format!(
+                            "{what}: `{}` in its build context is not a file (a link the Docker CLI would follow)",
+                            f.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(extra) = b
+            .get_mut("additional_contexts")
+            .and_then(Value::as_object_mut)
+        {
+            for (j, (key, v)) in extra.iter_mut().enumerate() {
+                let Some(c) = v.as_str() else { continue };
+                // Images, other services' targets, remote ones: nothing of
+                // the mirror (`check` refused an OCI layout).
+                if c.contains("://") || c.starts_with("service:") || c.starts_with("target:") {
+                    continue;
+                }
+                let from = match &context {
+                    Some(ctx) if Path::new(c).is_relative() => ctx.join(c),
+                    _ => PathBuf::from(c),
+                };
+                let to = out.join(format!("extra-{j}"));
+                copy(&from, &to, &format!("its build context `{key}`"))?;
+                *v = to.to_string_lossy().into_owned().into();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `path` relative to the mirror (as `src`, or as `root`, the same
+/// resolved), by its components alone: `.` dropped, `..` taken back, never
+/// above it. Nothing is resolved: the copy then opens exactly these
+/// components, none of them a link.
+fn beneath_lexically(src: &Path, root: &Path, path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let rest = path
+        .strip_prefix(src)
+        .or_else(|_| path.strip_prefix(root))
+        .map_err(|_| format!("`{}` is outside the lane", path.display()))?;
+    let mut out = PathBuf::new();
+    for c in rest.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::CurDir => {}
+            Component::ParentDir if out.pop() => {}
+            _ => return Err(format!("`{}` leaves the lane", path.display())),
+        }
+    }
+    Ok(out)
+}
+
 /// The model a node runs for a group, from `raw` as `config` wrote it and
 /// [`check`] passed it (`model` is the same, typed), as a Compose file of
 /// its own the lane cannot write:
@@ -1415,6 +1605,179 @@ mod tests {
         let model: Model = serde_json::from_value(raw.clone()).unwrap();
         let e = render(raw, &model, &src, &[], &d.path().join("files")).unwrap_err();
         assert!(e.contains("outside the lane"), "{e}");
+    }
+
+    /// Security review before 0.57.0, finding 1 (`toctou-build-context`):
+    /// the rendered model named the build context in the mirror, which the
+    /// running lane writes; it could swap the context for a link between the
+    /// check and `docker compose build`, and Docker built what the link
+    /// named. The node builds a copy of what it checked instead.
+    #[test]
+    fn the_node_builds_a_copy_of_the_checked_context() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::create_dir_all(src.join("web/sub")).unwrap();
+        std::fs::create_dir_all(src.join("extra")).unwrap();
+        std::fs::write(src.join("web/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(src.join("web/app.txt"), "v1").unwrap();
+        std::fs::write(src.join("web/sub/x.txt"), "x").unwrap();
+        std::fs::write(src.join("extra/data.txt"), "e").unwrap();
+        std::fs::write(src.join("Dockerfile.api"), "FROM alpine\n").unwrap();
+        let s = |rel: &str| src.join(rel).to_string_lossy().into_owned();
+        let mut raw = serde_json::json!({"services": {
+            "web": {"build": {"context": s("web"), "dockerfile": "Dockerfile",
+                    "additional_contexts": {"assets": s("extra"), "base": "docker-image://alpine",
+                                            "dep": "service:api"}}},
+            "api": {"build": {"context": s("web"), "dockerfile": "../Dockerfile.api"}},
+            "remote": {"build": {"context": "https://example.com/x/y.git"}},
+            "left": {"build": {"context": s("web")}}
+        }});
+        let model: Model = serde_json::from_value(raw.clone()).unwrap();
+        let run: Vec<String> = ["web", "api", "remote"].map(String::from).into();
+        let dest = d.path().join("lane/build/t1");
+        copy_builds(&mut raw, &model, &src, &run, &dest).unwrap();
+        let build = |svc: &str| raw["services"][svc]["build"].clone();
+        let ctx = build("web")["context"].as_str().unwrap().to_string();
+        assert!(Path::new(&ctx).starts_with(&dest), "{ctx}");
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(Path::new(&ctx).join("app.txt")), "v1");
+        assert_eq!(read(Path::new(&ctx).join("sub/x.txt")), "x");
+        assert_eq!(build("web")["dockerfile"], "Dockerfile");
+        let assets = build("web")["additional_contexts"]["assets"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(Path::new(&assets).starts_with(&dest), "{assets}");
+        assert_eq!(read(Path::new(&assets).join("data.txt")), "e");
+        assert_eq!(
+            build("web")["additional_contexts"]["base"],
+            "docker-image://alpine"
+        );
+        assert_eq!(build("web")["additional_contexts"]["dep"], "service:api");
+        // A Dockerfile beside the context: a copy of its own.
+        let api = build("api");
+        assert!(
+            Path::new(api["context"].as_str().unwrap()).starts_with(&dest),
+            "{api}"
+        );
+        let df = api["dockerfile"].as_str().unwrap();
+        assert!(Path::new(df).starts_with(&dest), "{df}");
+        assert_eq!(read(PathBuf::from(df)), "FROM alpine\n");
+        // Nothing to copy of a remote context; nothing of what the lane
+        // does not start.
+        assert_eq!(build("remote")["context"], "https://example.com/x/y.git");
+        assert_eq!(build("left")["context"], s("web"));
+
+        // The lane changes the mirror after the check: what is built does
+        // not change.
+        std::fs::write(src.join("web/app.txt"), "v2").unwrap();
+        std::fs::remove_dir_all(src.join("web/sub")).unwrap();
+        assert_eq!(read(Path::new(&ctx).join("app.txt")), "v1");
+        assert_eq!(read(Path::new(&ctx).join("sub/x.txt")), "x");
+        // The model the node runs builds the copy.
+        let text = render(raw.clone(), &model, &src, &run, &d.path().join("files")).unwrap();
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["services"]["web"]["build"]["context"], ctx.as_str());
+        assert_eq!(
+            out["services"]["web"]["build"]["additional_contexts"]["assets"],
+            assets.as_str()
+        );
+    }
+
+    #[test]
+    fn a_build_context_larger_than_the_node_copies_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::create_dir_all(src.join("web")).unwrap();
+        std::fs::write(src.join("web/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(src.join("web/big"), vec![0u8; 4096]).unwrap();
+        let ctx = src.join("web").to_string_lossy().into_owned();
+        let raw = serde_json::json!({"services": {"web": {"build": {"context": ctx}}}});
+        let model: Model = serde_json::from_value(raw.clone()).unwrap();
+        let dest = d.path().join("build");
+        for budget in [
+            CopyBudget {
+                bytes: 1024,
+                entries: 100,
+            },
+            CopyBudget {
+                bytes: 1 << 20,
+                entries: 1,
+            },
+        ] {
+            let e =
+                copy_builds_within(&mut raw.clone(), &model, &src, &[], &dest, budget).unwrap_err();
+            assert!(e.contains("larger than the node copies"), "{e}");
+            assert!(e.contains("service `web`"), "{e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_build_context_is_copied_as_a_link_or_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        let outside = d.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "key").unwrap();
+        let dir = |rel: &str| {
+            std::fs::create_dir_all(src.join(rel)).unwrap();
+            std::fs::write(src.join(rel).join("Dockerfile"), "FROM scratch\n").unwrap();
+        };
+        let s = |rel: &str| src.join(rel).to_string_lossy().into_owned();
+        let copy = |ctx: &str, dockerfile: &str| {
+            let mut raw = serde_json::json!({"services": {"web": {"build": {
+                "context": s(ctx), "dockerfile": dockerfile}}}});
+            let model: Model = serde_json::from_value(raw.clone()).unwrap();
+            copy_builds(&mut raw, &model, &src, &[], &d.path().join("build")).map(|()| raw)
+        };
+
+        // Inside the context, a link stays a link (Docker sends it as one
+        // and resolves it within the context): never followed by the copy.
+        dir("web");
+        symlink("../../outside/secret", src.join("web/token")).unwrap();
+        symlink("../../outside", src.join("web/out")).unwrap();
+        let raw = copy("web", "Dockerfile").unwrap();
+        let ctx = PathBuf::from(raw["services"]["web"]["build"]["context"].as_str().unwrap());
+        for (link, to) in [("token", "../../outside/secret"), ("out", "../../outside")] {
+            let m = std::fs::symlink_metadata(ctx.join(link)).unwrap();
+            assert!(m.file_type().is_symlink(), "{link}");
+            assert_eq!(std::fs::read_link(ctx.join(link)).unwrap(), Path::new(to));
+        }
+
+        // The context itself a link, or a link on the way to it: refused.
+        symlink("../outside", src.join("linked")).unwrap();
+        let e = copy("linked", "Dockerfile").unwrap_err();
+        assert!(e.contains("symlink"), "{e}");
+        dir("web2/sub");
+        symlink("web2", src.join("alias")).unwrap();
+        let e = copy("alias/sub", "Dockerfile").unwrap_err();
+        assert!(e.contains("symlink"), "{e}");
+
+        // A Dockerfile that is a link, or reached through one: the Docker
+        // CLI reads it by its path, following links.
+        std::fs::create_dir_all(src.join("w3")).unwrap();
+        symlink("../../outside/secret", src.join("w3/Dockerfile")).unwrap();
+        let e = copy("w3", "Dockerfile").unwrap_err();
+        assert!(e.contains("Dockerfile"), "{e}");
+        dir("w4");
+        symlink("../../outside", src.join("w4/docker")).unwrap();
+        let e = copy("w4", "docker/secret").unwrap_err();
+        assert!(e.contains("symlink"), "{e}");
+        // So does it read `.dockerignore`.
+        dir("w5");
+        symlink("../../outside/secret", src.join("w5/.dockerignore")).unwrap();
+        let e = copy("w5", "Dockerfile").unwrap_err();
+        assert!(e.contains(".dockerignore"), "{e}");
+
+        // Neither a file, a directory nor a link.
+        dir("w6");
+        let fifo =
+            std::ffi::CString::new(src.join("w6/pipe").to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let e = copy("w6", "Dockerfile").unwrap_err();
+        assert!(e.contains("neither a file"), "{e}");
     }
 
     #[test]

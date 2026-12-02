@@ -145,6 +145,26 @@ image names); the lane's `restart_on` asks it through a file in the mirror,
 for the lane's own containers only. The start itself still builds before
 the daemon answers and nothing after.
 
+*Noted 2026-12-02 (security review before 0.57.0, finding 1), on point 11
+and the note above.* Point 11 left one file of the mirror for Compose to
+read after the check: the model named the build context, its Dockerfile
+and its additional contexts in the mirror. On a restart the lane runs and
+writes the mirror while the node builds; its code could swap a checked
+context for a symlink, and Docker built the directory the link named (a
+file of the node's in the lane's image; verified on a pool node). Now the
+agent copies each context it checked into the lease's directory beside the
+mirror (`build/<random>/`), opening every directory beneath the one before
+with `O_NOFOLLOW`: a context that is a link or lies behind one is refused, a
+link inside it is copied as a link (Docker sends it as one and resolves it
+within the context), anything that is not a file, a directory or a link is
+refused, and the copies of a group hold at most 2 GiB and 200,000 entries.
+The Dockerfile and the `.dockerignore`, which the Docker CLI reads by path,
+must be files in the copy reached without a link; a Dockerfile beside the
+context is copied on its own. The rendered model names the copy, and the
+copy is removed once built, whether the build succeeded or not. The start
+copies too, so point 11 now holds without exception: Compose on the node
+reads no file the lane can write.
+
 Images a node pulls (`[lanes] image`, a service's `image:`) are pulled with
 the node's credentials and can be run by any lane there by name; only images
 it builds are named per member (point 9). `pool.md` says so.
