@@ -260,7 +260,7 @@ impl Supervisor {
             if (!cfg.main_ports.is_empty() || self.shift() > 0) && overlay.is_file() {
                 g.files.push(overlay);
             }
-            g.files.extend(self.hosts_overlay(name, &g.services));
+            g.files.extend(self.hosts_overlay(name));
             g.files.extend(limits);
             return g;
         }
@@ -275,35 +275,86 @@ impl Supervisor {
         if overlay.is_file() {
             g.files.push(overlay);
         }
-        g.files.extend(self.hosts_overlay(name, &g.services));
+        g.files.extend(self.hosts_overlay(name));
         g.files.extend(limits);
         g
     }
 
-    /// The overlay that maps `host.docker.internal` to the host's gateway
-    /// for `services` of `group` (#660), on Linux only
-    /// ([`devstack_compose::hosts_overlay`]); none elsewhere or when it
-    /// cannot be written (the containers then miss the name, nothing else).
-    /// Written only when its text changed.
-    fn hosts_overlay(&self, group: &str, services: &[String]) -> Option<PathBuf> {
-        let file = self
-            .state_dir
+    fn hosts_overlay_file(&self, group: &str) -> PathBuf {
+        self.state_dir
             .join("compose")
-            .join(format!("{group}.hosts.yml"));
-        // On a node the containers reach the lane container by its name.
-        let text = match self.external_infra() {
-            None => devstack_compose::hosts_overlay(services),
-            Some(_) => None,
-        };
+            .join(format!("{group}.hosts.yml"))
+    }
+
+    /// The overlay [`Self::write_hosts_overlay`] wrote at the group's last
+    /// start, if it did.
+    fn hosts_overlay(&self, group: &str) -> Option<PathBuf> {
+        let file = self.hosts_overlay_file(group);
+        (self.external_infra().is_none() && file.is_file()).then_some(file)
+    }
+
+    /// The tree wants `host.docker.internal` mapped for its containers
+    /// (#660): it has a native service with a port, which is what
+    /// `DEVSTACK_SERVICE_<SVC>_PORT` names; and it does not run on a node,
+    /// where the containers reach the lane container by its name. A stack
+    /// without one keeps its Compose files as they are.
+    fn wants_hosts_overlay(&self) -> bool {
+        self.external_infra().is_none() && self.stack().services.values().any(|s| s.port.is_some())
+    }
+
+    /// Write the overlay that maps `host.docker.internal` to the host's
+    /// gateway for every container of `group` that can take it (#660), on
+    /// Linux only ([`devstack_compose::hosts_overlay`]), from the group's
+    /// model as Compose reads it now: a container Compose starts for
+    /// another (`depends_on`) needs the name as much. Removed first, so the
+    /// model is read without the last one.
+    fn write_hosts_overlay(&self, group: &str) -> Result<(), String> {
+        let _ = std::fs::remove_file(self.hosts_overlay_file(group));
+        if !cfg!(target_os = "linux") || !self.wants_hosts_overlay() {
+            return Ok(());
+        }
+        let model = self
+            .docker
+            .config(&self.compose_group(group))
+            .map_err(|e| e.to_string())?;
+        self.write_hosts_overlay_of(group, devstack_compose::hosts_overlay(&model))
+    }
+
+    /// Note who may call this tree's `{bind}` services on the gateway
+    /// (#660, security review before 0.57.0): the subnets of the networks
+    /// `group`'s containers are on as they run now. After the group
+    /// started (a lane's networks exist from then on) and after it went
+    /// down. On Linux only, where the tree's address is the bridge's
+    /// gateway; not on a node, where `0.0.0.0` in the lane container is
+    /// behind the lane's own networks. Docker is asked without a lock
+    /// held. A failed read keeps what was known.
+    pub(super) fn note_senders(&self, group: &str) {
+        if !cfg!(target_os = "linux")
+            || self.external_infra().is_some()
+            || !self.stack().services.values().any(|s| s.takes_bind())
+        {
+            return;
+        }
+        let project = self.compose_group(group).project;
+        match self.docker.project_subnets(&project) {
+            Ok(subnets) => self.senders.set(group, subnets),
+            Err(e) => crate::diag::warn(
+                "bind_senders_unknown",
+                serde_json::json!({ "lane": self.lane, "group": group,
+                    "error": e.to_string() }),
+            ),
+        }
+    }
+
+    /// Write `text` as `group`'s hosts overlay; `None` leaves none.
+    fn write_hosts_overlay_of(&self, group: &str, text: Option<String>) -> Result<(), String> {
+        let file = self.hosts_overlay_file(group);
         let Some(text) = text else {
             let _ = std::fs::remove_file(&file);
-            return None;
+            return Ok(());
         };
-        if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
-            std::fs::create_dir_all(file.parent()?).ok()?;
-            std::fs::write(&file, text).ok()?;
-        }
-        Some(file)
+        std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&file, text).map_err(|e| e.to_string())
     }
 
     /// What every `docker compose` call of `group` gets in this tree: the
@@ -545,6 +596,9 @@ impl Supervisor {
                 group: g.clone(),
                 message: "starting".into(),
             });
+            // The other overlays read the model without the last start's
+            // hosts overlay: it may name a service the files no longer have.
+            let _ = std::fs::remove_file(self.hosts_overlay_file(&g));
             if !self.lane.is_empty()
                 && let Err(e) = self.write_lane_overlay(&g)
             {
@@ -568,7 +622,10 @@ impl Supervisor {
             } else {
                 Vec::new()
             };
-            if let Err(e) = self.limits_overlay(&g) {
+            if let Err(e) = self
+                .limits_overlay(&g)
+                .and_then(|_| self.write_hosts_overlay(&g))
+            {
                 self.emit(EventBody::Infra {
                     group: g.clone(),
                     message: format!("failed: {e}"),
@@ -619,6 +676,7 @@ impl Supervisor {
             if self.lane.is_empty() {
                 self.hold_ports(&g, &held);
             }
+            self.note_senders(&g);
             self.emit(EventBody::Infra {
                 group: g.clone(),
                 message: "ready".into(),
@@ -1599,6 +1657,14 @@ impl Supervisor {
                     &cache.node_restarts,
                 ));
             }
+            // What was told stays known: a file that comes back older, or
+            // without the restart for a moment, does not bring it back.
+            for (k, r) in &before.node_restarts {
+                let now = cache.node_restarts.entry(k.clone()).or_insert(r.clone());
+                if r.at > now.at {
+                    *now = r.clone();
+                }
+            }
             out
         };
         *self.infra.lock().unwrap() = cache;
@@ -1609,14 +1675,15 @@ impl Supervisor {
 }
 
 /// The restarts a lane's node carried out for its `restart_on` since the
-/// last read of its file (`before`; `now` what it says now), as `(group,
-/// message)` in the words of a local one (#665).
+/// last one told (`before`, the latest per container; `now` what its file
+/// says now), as `(group, message)` in the words of a local one (#665).
+/// Only a later one: the file can come back older than a read before.
 fn node_restarts_told(
     before: &BTreeMap<(String, String), crate::external::NodeRestart>,
     now: &BTreeMap<(String, String), crate::external::NodeRestart>,
 ) -> Vec<GroupEvent> {
     now.iter()
-        .filter(|(k, r)| before.get(*k).is_none_or(|b| b.at != r.at))
+        .filter(|(k, r)| before.get(*k).is_none_or(|b| r.at > b.at))
         .map(|((g, s), r)| {
             let message = match (&r.error, r.built) {
                 (Some(e), _) => format!("{s}: restart after a change failed: {e}"),
@@ -2117,6 +2184,54 @@ mod tests {
         );
     }
 
+    /// #665: the agent's file may come back older than a read before (a
+    /// write of the lane's file that started before the restart's ended
+    /// after it), or without the restart for a moment: a restart is told
+    /// once, a later one again.
+    #[test]
+    fn a_node_restart_is_told_once_whatever_order_the_file_comes_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (d, sup) = rtc("x", &rt);
+        let mut events = sup.events.subscribe();
+        let file = d.path().join("external-infra.json");
+        let read = |at: Option<u64>| {
+            let restarted = at.map_or(String::new(), |at| {
+                format!(r#","restarted":{{"at":{at},"built":true}}"#)
+            });
+            std::fs::write(
+                &file,
+                format!(
+                    r#"{{"groups":{{"app":{{"project":"rtc-x","state":"up","services":{{
+                        "media":{{"state":"running","built":true{restarted}}}}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            sup.refresh_external(&file);
+        };
+        let mut told = || {
+            let mut n = 0;
+            while let Ok(e) = events.try_recv() {
+                if let EventBody::Infra { message, .. } = e.body
+                    && message.contains("restarted after a change")
+                {
+                    n += 1;
+                }
+            }
+            n
+        };
+        read(None);
+        read(Some(4));
+        assert_eq!(told(), 1, "the restart");
+        read(Some(3));
+        read(Some(4));
+        assert_eq!(told(), 0, "an older file and the newer again: nothing new");
+        read(None);
+        read(Some(4));
+        assert_eq!(told(), 0, "a file without it for a moment: nothing new");
+        read(Some(5));
+        assert_eq!(told(), 1, "the next restart");
+    }
+
     /// The limits overlay comes from the profile the tree runs with now: one
     /// a start under another profile left behind is not used, so a restart
     /// does not bring its caps back (#666).
@@ -2184,12 +2299,29 @@ mod tests {
                 .iter()
                 .any(|f| f.to_string_lossy().ends_with("app.hosts.yml"))
         };
-        assert_eq!(hosts(&g), cfg!(target_os = "linux"), "{:?}", g.files);
+        // The overlay is written at the group's start from its model (on
+        // Linux), for every container of it; the group's calls add it then.
+        assert!(main.wants_hosts_overlay());
+        assert!(!hosts(&g), "not before the group's start: {:?}", g.files);
+        // A stack without a native service with a port keeps its files.
+        let (_d2, plain) = rtc("", &rt);
+        assert!(!plain.wants_hosts_overlay());
+        let model = devstack_compose::parse_config(r#"{"services":{"media":{},"db":{}}}"#).unwrap();
+        main.write_hosts_overlay_of("app", devstack_compose::host_gateway_overlay(&model))
+            .unwrap();
+        let g = main.compose_group("app");
+        assert!(hosts(&g), "{:?}", g.files);
+        let text = std::fs::read_to_string(main.hosts_overlay_file("app")).unwrap();
+        assert!(text.contains("\"db\":"), "{text}");
+        main.write_hosts_overlay_of("app", None).unwrap();
+        assert!(!hosts(&main.compose_group("app")));
 
         let lane = tree("feat-x");
         let g = lane.compose_group("app");
         assert_eq!(g.env["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5311");
-        assert_eq!(hosts(&g), cfg!(target_os = "linux"), "{:?}", g.files);
+        lane.write_hosts_overlay_of("app", devstack_compose::host_gateway_overlay(&model))
+            .unwrap();
+        assert!(hosts(&lane.compose_group("app")));
         // An `exec` step: the same, with the lane.
         let exec = lane.compose_variables();
         assert_eq!(exec["DEVSTACK_SERVICE_MODEL_MOCK_PORT"], "5311");

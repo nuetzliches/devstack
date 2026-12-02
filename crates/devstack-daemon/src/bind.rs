@@ -5,9 +5,14 @@
 //!   `host.docker.internal` to the host's loopback.
 //! - Linux: the gateway of Docker's default bridge, what `host-gateway`
 //!   resolves to (devstack's overlay maps `host.docker.internal` to it). Not
-//!   every interface: the service stays off the LAN. When Docker does not
-//!   tell it, or it is no address of this machine (an engine in a VM), the
-//!   loopback, with a warning.
+//!   every interface, but not private either: every container on the
+//!   machine reaches the gateway, and a device beside the machine that
+//!   routes Docker's subnets to it may, unless a firewall drops it. The
+//!   proxy and the front there take only the tree's containers
+//!   ([`Senders`]); a `proxy = false` service listens itself and takes
+//!   anyone who reaches it. When Docker does not tell it, or it is no
+//!   address of this machine (an engine in a VM), the loopback, with a
+//!   warning.
 //! - A lane container on a pool node: `0.0.0.0`. The lane's containers reach
 //!   it by the container's name on the lane's own networks; nothing of it is
 //!   published, so no other lane reaches it.
@@ -126,9 +131,165 @@ pub fn health_address(svc: &Service, tree: IpAddr) -> Option<IpAddr> {
     (svc.takes_bind() && !own.is_loopback() && !own.is_unspecified()).then_some(own)
 }
 
+/// Who may call a fixed port on the tree's specific address (the bridge's
+/// gateway on Linux): the containers of this tree's Compose projects, by
+/// the subnets of the networks they are on, per group. Every container on
+/// the machine reaches the gateway, and so may a device beside it that
+/// routes Docker's subnets to the machine; the proxy and the front take
+/// only these (security review before 0.57.0). Shared by the proxies and
+/// fronts of a tree, updated as its groups start.
+#[derive(Clone, Default)]
+pub struct Senders(
+    std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<String, Vec<Ipv4Subnet>>>>,
+);
+
+pub use devstack_compose::Ipv4Subnet;
+
+impl Senders {
+    /// The subnets of `group`'s containers as they run now.
+    pub fn set(&self, group: &str, subnets: Vec<Ipv4Subnet>) {
+        self.0.write().unwrap().insert(group.to_string(), subnets);
+    }
+
+    /// Whether a connection from `peer` to `local` (the listener's own
+    /// address) is taken: from a subnet of the tree's containers, or from
+    /// the machine itself (a process or a host-network container calls
+    /// its own address; a packet from outside cannot carry that sender
+    /// and still be answered).
+    pub fn allows(&self, peer: IpAddr, local: IpAddr) -> bool {
+        let peer = match peer {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => return peer == local,
+            },
+            v4 => v4,
+        };
+        if peer == local {
+            return true;
+        }
+        let IpAddr::V4(p) = peer else { return false };
+        self.0
+            .read()
+            .unwrap()
+            .values()
+            .flatten()
+            .any(|s| s.contains(p))
+    }
+}
+
+/// A connection [`Senders`] refused, said in the daemon's log once a
+/// while per sender.
+pub fn refused(port: u16, peer: IpAddr) {
+    crate::diag::warn_limited(
+        &format!("bind_refused_{peer}"),
+        "bind_refused",
+        serde_json::json!({
+            "port": port,
+            "from": peer.to_string(),
+            "why": "not a container of this tree's Compose projects",
+        }),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_trees_containers_and_the_machine_may_call_the_gateway() {
+        let gw: IpAddr = "172.17.0.1".parse().unwrap();
+        let s = Senders::default();
+        let from = |a: &str| a.parse::<IpAddr>().unwrap();
+        assert!(!s.allows(from("172.18.0.5"), gw), "nothing known yet");
+        assert!(s.allows(gw, gw), "the machine itself");
+        s.set("app", vec![Ipv4Subnet::parse("172.18.0.0/16").unwrap()]);
+        assert!(s.allows(from("172.18.0.5"), gw));
+        assert!(s.allows(from("::ffff:172.18.0.5"), gw));
+        assert!(!s.allows(from("172.19.0.5"), gw), "another stack's network");
+        assert!(!s.allows(from("192.168.1.20"), gw), "a device on the LAN");
+        s.set("app", Vec::new());
+        assert!(
+            !s.allows(from("172.18.0.5"), gw),
+            "the group's networks went"
+        );
+    }
+
+    /// The proxy and the front on the tree's address take a connection
+    /// from the tree's containers and refuse any other; the loopback stays
+    /// open to every process of the machine. Loopback addresses stand in:
+    /// 127.0.0.2 for the gateway, 127.0.0.3 for a container of the tree,
+    /// 127.0.0.4 for anyone else. Where the machine has no second loopback
+    /// address (macOS without an alias), there is nothing to try.
+    #[test]
+    fn the_gateway_listeners_take_only_the_trees_containers() {
+        let at = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (gw, tree, other) = (at("127.0.0.2"), at("127.0.0.3"), at("127.0.0.4"));
+        if [gw, tree, other]
+            .iter()
+            .any(|a| std::net::TcpListener::bind((*a, 0)).is_err())
+        {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let free = || {
+            std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let senders = Senders::default();
+        senders.set("app", vec![Ipv4Subnet::parse("127.0.0.3/32").unwrap()]);
+        // An answer means taken: the proxy answers a request (503, nothing
+        // started), the front relays to an echo.
+        let answered = |from: IpAddr, to: IpAddr, port: u16| {
+            rt.block_on(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let s = tokio::net::TcpSocket::new_v4().unwrap();
+                s.bind(std::net::SocketAddr::new(from, 0)).unwrap();
+                let Ok(mut c) = s.connect(std::net::SocketAddr::new(to, port)).await else {
+                    return false;
+                };
+                let _ = c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+                let mut buf = [0u8; 16];
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(3), c.read(&mut buf)).await,
+                    Ok(Ok(n)) if n > 0
+                )
+            })
+        };
+
+        let p = free();
+        let proxy =
+            crate::proxy::Proxy::bind_on("api", p, None, senders.clone(), rt.handle()).unwrap();
+        proxy.listen_also(gw, rt.handle()).unwrap();
+        assert!(answered(tree, gw, p), "a container of the tree");
+        assert!(!answered(other, gw, p), "the proxy refuses anyone else");
+        assert!(answered(other, at("127.0.0.1"), p), "the loopback is open");
+
+        let echo = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let to = echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in echo.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut c = c;
+                    let _ = std::io::copy(&mut c.try_clone().unwrap(), &mut c);
+                });
+            }
+        });
+        let f = free();
+        let mut front =
+            crate::tcpfwd::Front::bind_on(f, None, senders.clone(), rt.handle()).unwrap();
+        front.set(crate::tcpfwd::FrontState::To(to));
+        front.listen_also(gw, rt.handle()).unwrap();
+        assert!(answered(tree, gw, f), "a container of the tree");
+        assert!(!answered(other, gw, f), "the front refuses anyone else");
+        proxy.close();
+        front.close();
+    }
 
     const GW: Ipv4Addr = Ipv4Addr::new(172, 17, 0, 1);
 

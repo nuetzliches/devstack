@@ -1283,24 +1283,41 @@ pub fn limits_overlay(limits: &BTreeMap<String, Limit>) -> Option<String> {
     })
 }
 
-/// The overlay that lets the containers `services` of a tree reach its
-/// native services by `host.docker.internal` (#660): on Linux, where only
-/// Docker Desktop knows the name, `extra_hosts` maps it to the host's
+/// The overlay that lets the containers of a group's `model` reach the
+/// tree's native services by `host.docker.internal` (#660): on Linux, where
+/// only Docker Desktop knows the name, `extra_hosts` maps it to the host's
 /// gateway (`host-gateway`). `None` elsewhere: Docker Desktop on Windows and
 /// macOS has the name already. The tree adds it after its other Compose
 /// files.
-pub fn hosts_overlay(services: &[String]) -> Option<String> {
+pub fn hosts_overlay(model: &Model) -> Option<String> {
     if cfg!(target_os = "linux") {
-        host_gateway_overlay(services)
+        host_gateway_overlay(model)
     } else {
         None
     }
 }
 
-/// [`hosts_overlay`] as Linux has it; `None` without a service.
-pub fn host_gateway_overlay(services: &[String]) -> Option<String> {
+/// Whether Docker takes `extra_hosts` for a container with this
+/// `network_mode`: not for one in the host's or another container's
+/// network namespace (`host`, `container:…`, Compose's `service:…`), whose
+/// `/etc/hosts` is not its own; Docker refuses to create it.
+fn takes_extra_hosts(network_mode: Option<&str>) -> bool {
+    !network_mode.is_some_and(|m| {
+        let m = m.trim();
+        m == "host" || m.starts_with("container:") || m.starts_with("service:")
+    })
+}
+
+/// [`hosts_overlay`] as Linux has it: for every service of the group's
+/// model, so a container Compose starts for another (`depends_on`) has it
+/// too, except one that cannot take `extra_hosts` ([`takes_extra_hosts`]);
+/// `None` without one.
+pub fn host_gateway_overlay(model: &Model) -> Option<String> {
     let mut o = Overlay::default();
-    for s in services {
+    for (s, svc) in &model.services {
+        if !takes_extra_hosts(svc.network_mode.as_deref()) {
+            continue;
+        }
         o.services.insert(
             s.clone(),
             vec![
@@ -1314,6 +1331,61 @@ pub fn host_gateway_overlay(services: &[String]) -> Option<String> {
             "# Written by devstack: the containers reach the tree's native services at\n# host.docker.internal. Do not edit; it is written again at every start.\n".into(),
         )
     })
+}
+
+/// An IPv4 network, `172.18.0.0/16`: where the containers of a Docker
+/// network have their addresses (#660, who may call a native service on
+/// the bridge's gateway).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ipv4Subnet {
+    pub addr: std::net::Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Ipv4Subnet {
+    /// `a.b.c.d/n`; `None` for anything else (an IPv6 network among them).
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, p) = s.trim().split_once('/')?;
+        let prefix: u8 = p.parse().ok().filter(|p| *p <= 32)?;
+        Some(Self {
+            addr: a.parse().ok()?,
+            prefix,
+        })
+    }
+
+    /// Whether `ip` lies in it.
+    pub fn contains(&self, ip: std::net::Ipv4Addr) -> bool {
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix))
+            .unwrap_or(0);
+        u32::from(ip) & mask == u32::from(self.addr) & mask
+    }
+}
+
+/// The IPv4 subnets in `docker network inspect --format '{{range
+/// .IPAM.Config}}{{.Subnet}} {{end}}'` of some networks.
+pub fn parse_subnets(text: &str) -> Vec<Ipv4Subnet> {
+    let mut out: Vec<Ipv4Subnet> = text
+        .split_whitespace()
+        .filter_map(Ipv4Subnet::parse)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The network names in `docker ps --format '{{.Networks}}'`, one line
+/// per container, names split by `,`; `host` and `none` have no subnet.
+pub fn parse_ps_networks(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "host" && *n != "none")
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The gateway of Docker's default bridge in `docker network inspect
@@ -1337,6 +1409,37 @@ impl Docker {
         ];
         let out = self.run(Path::new("."), &a, budget::QUICK).ok()?;
         parse_bridge_gateway(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// The IPv4 subnets of the networks the containers of Compose project
+    /// `project` are on, as they run now ([`parse_ps_networks`],
+    /// [`parse_subnets`]): where a container of it comes from when it
+    /// calls the host (#660). The project's own networks, the external
+    /// ones it joins, the default bridge for one on it; nothing for a
+    /// container in another's network namespace (it has that one's).
+    pub fn project_subnets(&self, project: &str) -> Result<Vec<Ipv4Subnet>> {
+        let a: Vec<OsString> = vec![
+            "ps".into(),
+            "--filter".into(),
+            format!("label=com.docker.compose.project={project}").into(),
+            "--format".into(),
+            "{{.Networks}}".into(),
+        ];
+        let out = self.run(Path::new("."), &a, budget::QUICK)?;
+        let names = parse_ps_networks(&String::from_utf8_lossy(&out.stdout));
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut a: Vec<OsString> = vec![
+            "network".into(),
+            "inspect".into(),
+            "--format".into(),
+            "{{range .IPAM.Config}}{{.Subnet}} {{end}}".into(),
+            "--".into(),
+        ];
+        a.extend(names.into_iter().map(OsString::from));
+        let out = self.run(Path::new("."), &a, budget::QUICK)?;
+        Ok(parse_subnets(&String::from_utf8_lossy(&out.stdout)))
     }
 }
 
@@ -2425,8 +2528,8 @@ mod tests {
     #[test]
     fn on_linux_the_containers_get_host_docker_internal_from_the_gateway() {
         // #660: Docker Desktop knows the name; a Linux engine does not.
-        let services = vec!["api".to_string(), "web".to_string()];
-        let y = host_gateway_overlay(&services).unwrap();
+        let model = parse_config(r#"{"services":{"api":{},"web":{}}}"#).unwrap();
+        let y = host_gateway_overlay(&model).unwrap();
         for s in ["\"api\"", "\"web\""] {
             assert!(
                 y.contains(&format!(
@@ -2436,12 +2539,65 @@ mod tests {
             );
         }
         assert!(y.starts_with("# Written by devstack"), "{y}");
-        assert!(host_gateway_overlay(&[]).is_none());
+        assert!(host_gateway_overlay(&Model::default()).is_none());
         assert_eq!(
-            hosts_overlay(&services).is_some(),
+            hosts_overlay(&model).is_some(),
             cfg!(target_os = "linux"),
             "only Linux gets it"
         );
+    }
+
+    #[test]
+    fn the_hosts_overlay_covers_every_container_that_can_take_extra_hosts() {
+        // The group names `api` and `vpn`; Compose starts `db` too
+        // (`depends_on`). `vpn` shares `api`'s network namespace, `probe` the
+        // host's, `side` another container's: Docker refuses `extra_hosts`
+        // there.
+        let model = parse_config(
+            r#"{"services":{
+                "api":{"depends_on":{"db":{"condition":"service_started"}}},
+                "db":{},
+                "vpn":{"network_mode":"service:api"},
+                "probe":{"network_mode":"host"},
+                "side":{"network_mode":"container:abc"},
+                "jail":{"network_mode":"none"}}}"#,
+        )
+        .unwrap();
+        let y = host_gateway_overlay(&model).unwrap();
+        let has = |s: &str| y.contains(&format!("  \"{s}\":\n    extra_hosts:"));
+        for s in ["vpn", "probe", "side"] {
+            assert!(!has(s), "{s} cannot take extra_hosts: {y}");
+        }
+        assert!(has("db"), "a dependency Compose starts gets it too: {y}");
+        assert!(has("api") && has("jail"), "{y}");
+        let only_shared =
+            parse_config(r#"{"services":{"vpn":{"network_mode":"service:api"}}}"#).unwrap();
+        assert!(host_gateway_overlay(&only_shared).is_none());
+    }
+
+    #[test]
+    fn a_projects_networks_and_their_subnets_are_read_from_docker() {
+        assert_eq!(
+            parse_ps_networks("shop_default,edge\nshop_default\n\nhost\nnone\r\n"),
+            vec!["edge".to_string(), "shop_default".to_string()]
+        );
+        let s = parse_subnets("172.18.0.0/16 fd00:1::/64 \n10.5.0.0/24 172.18.0.0/16 junk");
+        assert_eq!(
+            s,
+            vec![
+                Ipv4Subnet::parse("10.5.0.0/24").unwrap(),
+                Ipv4Subnet::parse("172.18.0.0/16").unwrap()
+            ]
+        );
+        let net = Ipv4Subnet::parse("172.18.0.0/16").unwrap();
+        assert!(net.contains("172.18.4.2".parse().unwrap()));
+        assert!(!net.contains("172.19.0.2".parse().unwrap()));
+        let all = Ipv4Subnet::parse("0.0.0.0/0").unwrap();
+        assert!(all.contains("8.8.8.8".parse().unwrap()));
+        let one = Ipv4Subnet::parse("127.0.0.3/32").unwrap();
+        assert!(one.contains("127.0.0.3".parse().unwrap()));
+        assert!(!one.contains("127.0.0.4".parse().unwrap()));
+        assert!(Ipv4Subnet::parse("10.0.0.0/33").is_none());
     }
 
     #[test]

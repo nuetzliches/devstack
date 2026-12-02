@@ -209,9 +209,13 @@ compose` call for a group, and every `exec` step of a command, gets
   name upper-cased, `-` as `_`, as `DEVSTACK_PORT_*`);
 - `DEVSTACK_SERVICES_HOST`: the host under which the tree's containers reach
   its native services. On your machine `host.docker.internal`: Docker
-  Desktop on Windows and macOS knows the name; on Linux devstack's overlay
-  gives the group's containers `extra_hosts:
-  ["host.docker.internal:host-gateway"]`. In a lane on a pool node it is the
+  Desktop on Windows and macOS knows the name; on Linux, in a stack with a
+  native service with a `port`, devstack's overlay gives every container of
+  the group's Compose files `extra_hosts:
+  ["host.docker.internal:host-gateway"]` (those Compose starts for another
+  through `depends_on` too), except one with `network_mode: host`,
+  `service:…` or `container:…`, for which Docker refuses it (it uses the
+  other container's or the host's names). In a lane on a pool node it is the
   lane container's name on the lane's networks.
 
 Read both with a default, so the files run without devstack:
@@ -236,12 +240,13 @@ env  = { ASPNETCORE_URLS = "http://{bind}:{port}" }
 `{bind}` is `127.0.0.1` on Windows and macOS (Docker Desktop forwards
 `host.docker.internal` to the host's loopback). On Linux it is the gateway
 of Docker's default bridge, what `host-gateway` resolves to (normally
-docker0's address, `172.17.0.1`): the containers reach it, the LAN does not.
+docker0's address, `172.17.0.1`), not every interface of the machine.
 When Docker does not tell it, or it is no address of the machine (an engine
-in a VM), `{bind}` is `127.0.0.1` and the daemon's log says why. Behind
-devstack's proxy (a `service` or `static` with a `port`) and a dev server's
-front, the instance keeps `127.0.0.1` there and devstack listens on the
-gateway with the fixed port as well; a service with `proxy = false` listens
+in a VM), `{bind}` is `127.0.0.1` and the daemon's log says why; devstack
+asks Docker again at a later start. Behind devstack's proxy (a `service` or
+`static` with a `port`) and a dev server's front, the instance keeps
+`127.0.0.1` there and devstack listens on the gateway with the fixed port as
+well, from the first start that knows the gateway on; a service with `proxy = false` listens
 on the gateway itself, and its health check goes there. In a lane on a node
 `{bind}` is `0.0.0.0`: every interface of the lane container, so every
 container on the lane's networks reaches the service, and no other lane
@@ -249,6 +254,19 @@ does (the lane's networks are its own, and the lane container publishes
 nothing). Only a service whose `run`, `stop`, `env` or worker switches take
 `{bind}` gets its fixed port on that address; any other stays on the
 loopback.
+
+Who reaches the gateway on Linux: every container on the machine, of
+every stack, lane and user, and a device on the same network segment
+that routes Docker's subnets to your machine, unless a host firewall drops
+it. devstack's proxy and front there take only the containers of this
+tree (the subnets of the networks its Compose projects' containers run on,
+read as each group starts) and the machine itself, and close any other
+connection (the daemon's log names the sender, `bind_refused`). A service
+with `proxy = false` that binds `{bind}` itself listens on the gateway
+without that filter: anyone who reaches the address reaches it. Keep such a
+service to what any container may call, or put it behind the proxy; and
+use a host firewall that drops traffic to Docker's subnets from outside the
+machine.
 
 `devstack check` warns about a literal `host.docker.internal:<port>` in a
 group's Compose files or env files whose port is a native service's (a lane

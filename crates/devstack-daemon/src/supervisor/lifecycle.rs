@@ -404,6 +404,7 @@ impl Supervisor {
                 if let Err(e) = res {
                     failed.push(format!("compose group `{g}`: {e}"));
                 }
+                self.note_senders(&g);
             }
             self.refresh_infra();
         }
@@ -428,6 +429,7 @@ impl Supervisor {
                 if let Err(e) = self.docker.down(&self.compose_group(&g)) {
                     failed.push(format!("compose group `{g}`: {e}"));
                 }
+                self.note_senders(&g);
             }
             self.refresh_infra();
         }
@@ -677,16 +679,32 @@ impl Supervisor {
 
     /// The proxy on the service's fixed port, bound on first use (ADR-0010).
     pub(super) fn ensure_proxy(&self, name: &str, svc: &Service) -> Result<Proxy, String> {
+        // A service that takes `{bind}` is reached by the tree's containers
+        // on its fixed port too (#660). Asked before the lock: on Linux it
+        // may ask Docker.
+        let also = crate::bind::fixed_port_address(svc, crate::bind::address_for(svc));
+        self.ensure_proxy_on(name, svc, also)
+    }
+
+    /// [`Self::ensure_proxy`] with the address besides the loopback.
+    fn ensure_proxy_on(
+        &self,
+        name: &str,
+        svc: &Service,
+        also: Option<std::net::IpAddr>,
+    ) -> Result<Proxy, String> {
         let mut proxies = self.proxies.lock().unwrap();
         if let Some(p) = proxies.get(name) {
+            // The tree's address may have become known since its first
+            // start (it fell back to the loopback while Docker was down).
+            if let Some(a) = also {
+                listen_late(&self.lane, name, a, p.listen_also(a, &self.rt));
+            }
             return Ok(p.clone());
         }
         let port = svc.port.expect("proxied services have a port");
-        // A service that takes `{bind}` is reached by the tree's containers
-        // on its fixed port too (#660).
-        let also = crate::bind::fixed_port_address(svc, crate::bind::address_for(svc));
         let p = match bind_when_free(port, Duration::from_secs(10), || {
-            Proxy::bind_on(name, port, also, &self.rt)
+            Proxy::bind_on(name, port, also, self.senders.clone(), &self.rt)
         }) {
             (Ok(p), _) => p,
             (Err(e), _) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -705,15 +723,29 @@ impl Supervisor {
     /// The front on a dev server's fixed port (ADR-0043), bound on its first
     /// start; a port another process holds names it.
     pub(super) fn ensure_front(&self, name: &str, svc: &Service) -> Result<(), String> {
+        // Asked before the lock, as for the proxy.
+        let also = crate::bind::fixed_port_address(svc, crate::bind::address_for(svc));
+        self.ensure_front_on(name, svc, also)
+    }
+
+    /// [`Self::ensure_front`] with the address besides the loopback.
+    fn ensure_front_on(
+        &self,
+        name: &str,
+        svc: &Service,
+        also: Option<std::net::IpAddr>,
+    ) -> Result<(), String> {
         let mut fronts = self.fronts.lock().unwrap();
-        if fronts.contains_key(name) {
+        if let Some(f) = fronts.get_mut(name) {
+            if let Some(a) = also {
+                listen_late(&self.lane, name, a, f.listen_also(a, &self.rt));
+            }
             return Ok(());
         }
         let port = svc.port.expect("a fronted dev server has a port");
-        let also = crate::bind::fixed_port_address(svc, crate::bind::address_for(svc));
         // A port that stays taken names its holder as before.
         let (bound, waited) = bind_when_free(port, Duration::from_secs(10), || {
-            crate::tcpfwd::Front::bind_on(port, also, &self.rt)
+            crate::tcpfwd::Front::bind_on(port, also, self.senders.clone(), &self.rt)
         });
         if waited >= Duration::from_millis(250) {
             crate::diag::info(
@@ -743,7 +775,22 @@ impl Supervisor {
             f.set(state);
         }
     }
+}
 
+/// What became of listening on the tree's address `at` late (#660): a
+/// failure is said in the daemon's log; the service still answers on the
+/// loopback, so its start goes on.
+fn listen_late(lane: &str, service: &str, at: std::net::IpAddr, result: std::io::Result<()>) {
+    if let Err(e) = result {
+        crate::diag::warn(
+            "bind_listen_failed",
+            serde_json::json!({ "lane": lane, "service": service,
+                "address": at.to_string(), "error": e.to_string() }),
+        );
+    }
+}
+
+impl Supervisor {
     fn start_locked(
         self: &Arc<Self>,
         name: &str,
@@ -1065,6 +1112,10 @@ impl Supervisor {
         is_main: bool,
     ) -> Context {
         let projects = self.compose_projects();
+        // `{bind}` (#660): where this instance listens for the tree's
+        // containers. Asked before the infra lock: on Linux it may ask
+        // Docker.
+        let bind = crate::bind::instance(svc, crate::bind::address_for(svc)).to_string();
         let infra = self.infra.lock().unwrap();
         let mut ctx = Context {
             repo: self.run_root(),
@@ -1081,9 +1132,7 @@ impl Supervisor {
             // `{lane}`, `{lane_suffix}`, `DEVSTACK_LANE`: on a node the lane's
             // name, as its Compose calls are told (ADR-0064 addendum).
             lane: self.presented_lane(),
-            // `{bind}` (#660): where this instance listens for the tree's
-            // containers.
-            bind: Some(crate::bind::instance(svc, crate::bind::address_for(svc)).to_string()),
+            bind: Some(bind),
             published: infra.published.clone(),
             projects,
             pending: infra.pending.clone(),
@@ -1889,5 +1938,67 @@ mod tests {
         assert!(used, "measured while it ran");
         assert_eq!(status(&sup), Status::Completed { exit_code: 0 });
         assert!(!measured(&sup), "no usage once done");
+    }
+
+    /// #660: the tree's address fell back to the loopback at a `{bind}`
+    /// service's first start (Docker not up yet) and is the gateway at a
+    /// later one: the proxy and the front on its fixed port listen there
+    /// from then on, without a restart of the daemon. A second loopback
+    /// address stands in for the gateway; where the machine has none
+    /// (macOS without an alias), there is nothing to try.
+    #[test]
+    fn a_fixed_port_listens_on_the_trees_address_once_it_is_known() {
+        let gateway: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+        if std::net::TcpListener::bind((gateway, 0)).is_err() {
+            return;
+        }
+        let free = || {
+            std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let (api, web) = (free(), free());
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("devstack.toml");
+        let text = format!(
+            "version = 1\n[stack]\nname = \"s\"\n[services.api]\nrun = \"api --urls http://{{bind}}:{{port}}\"\nport = {api}\n[services.web]\nkind = \"devserver\"\nrun = \"vite --host {{bind}} --port {{port}}\"\nport = {web}\n"
+        );
+        let stack = devstack_config::from_str(&text, &file).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sup = Supervisor::new(
+            stack.clone(),
+            file,
+            d.path().to_path_buf(),
+            d.path().join(".devstack"),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let (a, w) = (&stack.services["api"], &stack.services["web"]);
+        assert!(a.proxied() && w.fronted());
+        let reached = |port: u16| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::new(gateway, port),
+                Duration::from_secs(2),
+            )
+            .is_ok()
+        };
+        // The first start: the loopback only.
+        sup.ensure_proxy_on("api", a, None).unwrap();
+        sup.ensure_front_on("web", w, None).unwrap();
+        assert!(!reached(api) && !reached(web));
+        // A later start knows the gateway.
+        sup.ensure_proxy_on("api", a, Some(gateway)).unwrap();
+        sup.ensure_front_on("web", w, Some(gateway)).unwrap();
+        assert!(reached(api), "the proxy listens on the tree's address now");
+        assert!(reached(web), "the front listens on the tree's address now");
+        // Once is enough: a start after that does not bind again.
+        sup.ensure_proxy_on("api", a, Some(gateway)).unwrap();
+        sup.ensure_front_on("web", w, Some(gateway)).unwrap();
     }
 }

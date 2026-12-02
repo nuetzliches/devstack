@@ -49,8 +49,12 @@ and listed with their assets on the
   moved in a lane) and `DEVSTACK_SERVICES_HOST` (`host.docker.internal`; on
   a pool node the lane container's name). The new placeholder `{bind}` is
   where the native service listens so the containers reach it: `127.0.0.1`
-  on Windows and macOS, the Docker bridge's gateway on Linux (devstack's
-  overlay gives the containers `host.docker.internal` there), `0.0.0.0` in
+  on Windows and macOS, the Docker bridge's gateway on Linux (in a stack
+  with a native service with a port, devstack's overlay gives the
+  containers `host.docker.internal` there, except one with `network_mode:
+  host`, `service:…` or `container:…`; devstack's proxy and front there
+  take only this tree's containers, a `proxy = false` service anyone who
+  reaches the gateway, so use a host firewall), `0.0.0.0` in
   a lane container on a node, where every container on the lane's networks
   reaches it and no other lane does. Write
   `http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MOCK_PORT:-5211}`

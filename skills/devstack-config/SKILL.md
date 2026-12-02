@@ -183,7 +183,10 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   `http://${DEVSTACK_SERVICES_HOST:-host.docker.internal}:${DEVSTACK_SERVICE_MODEL_MOCK_PORT:-5211}`.
   The native service listens on `{bind}`, not `localhost`
   (`ASPNETCORE_URLS = "http://{bind}:{port}"`), so Linux and pool nodes
-  reach it too. Add `requires = "0.57.0"` to `[stack]`.
+  reach it too. Add `requires = "0.57.0"` to `[stack]`. Keep such a
+  service behind devstack's proxy (no `proxy = false`): on Linux the proxy
+  on the gateway takes only this stack's containers, a `proxy = false`
+  service every container on the machine.
 - **A container as a service** (`run = "docker run ..."`, for what needs
   Linux tools but should get `watch` and candidates) needs three things: a
   process in it that ends on `SIGINT` and `SIGTERM` (`docker run --init`,

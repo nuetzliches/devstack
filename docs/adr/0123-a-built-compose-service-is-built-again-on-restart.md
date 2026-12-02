@@ -115,7 +115,10 @@ note of 2026-10-21 ("Compose builds nothing once the daemon answered"):
   restart's outcome goes into the lane's file per service, `restarted:
   {at, built?, error?}`; the lane's daemon tells each new one as an `infra`
   event in a local one's words (`built and restarted after a change`,
-  `restart after a change failed: …`).
+  `restart after a change failed: …`). New means a later `at` than the last
+  one it told for that container: the node's periodic refresh may write the
+  lane's file from an agent file it read before the restart, so an older
+  `at` can come back for a round.
 
 ### Decided while building, not on the card
 
