@@ -208,10 +208,13 @@ const mismatch = computed(() => {
   margin-left: -6px;
   flex: none;
 }
+/* The lockup of docs/brand/README.md: the mark's height 1.26 × the cap
+   height (a 22 px mark, Inter's caps at 0.727 em: 24 px), centred on the
+   capitals, one cap height × 0.55 away (about 10 px). */
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   color: var(--text);
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -222,7 +225,18 @@ const mismatch = computed(() => {
   text-decoration: none;
 }
 .brand-name {
-  font-size: 15px;
+  font-size: 24px;
+  line-height: 1;
+  /* The box is the capitals: flex centres them on the mark, not the em box. */
+  text-box: trim-both cap alphabetic;
+}
+@media (max-width: 640px) {
+  .brand {
+    gap: 8px;
+  }
+  .brand-name {
+    font-size: 20px;
+  }
 }
 /* The wordmark: `dev` at 55 % opacity (docs/brand/README.md). */
 .brand-dev {
