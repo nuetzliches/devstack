@@ -50,7 +50,46 @@ pub(crate) struct Glance {
     pub starting: bool,
     /// Jobs running (#611): neither ready nor starting.
     pub jobs: usize,
+    /// Services that run, start or failed (the dashboard's buckets other
+    /// than idle), and of them those the main tree keeps for its lanes
+    /// (`kept_for_lanes`, ADR-0080).
+    pub busy: usize,
+    pub busy_kept: usize,
     pub attention: Vec<Item>,
+}
+
+/// One tree of a stack (its main tree, or a started lane) as its stream
+/// shows it now: what the sidebar's dot says of it, for every stack, not
+/// only the one a dashboard shows (ADR-0126).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Tree {
+    /// The lane; `None`: the main working tree.
+    pub lane: Option<String>,
+    pub ready: usize,
+    pub total: usize,
+    pub starting: bool,
+    pub jobs: usize,
+    /// It runs something: a service of its own runs, starts or failed. Of
+    /// the main tree, a service it keeps for its lanes does not count while
+    /// a lane runs (the dashboard's `mainActive`); a tree without services
+    /// runs while its stream does.
+    pub active: bool,
+}
+
+fn tree(lane: &Option<String>, g: &Glance, lanes_run: bool) -> Tree {
+    let own = if lane.is_none() && lanes_run {
+        g.busy.saturating_sub(g.busy_kept)
+    } else {
+        g.busy
+    };
+    Tree {
+        lane: lane.clone(),
+        ready: g.ready,
+        total: g.total,
+        starting: g.starting,
+        jobs: g.jobs,
+        active: g.total == 0 || own > 0,
+    }
 }
 
 /// Each followed stream's last [`Glance`], by stack id and lane.
@@ -153,6 +192,9 @@ pub(crate) struct StackSummary {
     /// in a lane while its main tree is stopped does not look idle.
     pub lane_ready: usize,
     pub lane_total: usize,
+    /// Each tree whose stream the hub follows, the main tree first; none
+    /// while the stack does not run.
+    pub trees: Vec<Tree>,
     pub attention: Vec<Item>,
 }
 
@@ -197,12 +239,24 @@ fn stack(
                 lane_ready += g.ready;
                 lane_total += g.total;
             }
+            // A lane's failed start comes in the main tree's stream and
+            // names its lane already: it stays the lane's.
             attention.extend(g.attention.iter().cloned().map(|mut i| {
-                i.lane = lane.clone();
+                i.lane = i.lane.or_else(|| lane.clone());
                 i
             }));
         }
     }
+    let lanes_run = streams.keys().any(Option::is_some);
+    // The main tree sorts first: `None` is the map's least key.
+    let trees = if e.running {
+        streams
+            .iter()
+            .map(|(lane, g)| tree(lane, g, lanes_run))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let state = match phase {
         Some(Phase::Starting) => "starting",
         Some(Phase::Stopping) => "stopping",
@@ -223,6 +277,7 @@ fn stack(
         jobs,
         lane_ready,
         lane_total,
+        trees,
         attention,
     }
 }
@@ -294,6 +349,7 @@ pub(crate) struct StackGlance {
     pub jobs: usize,
     pub lane_ready: usize,
     pub lane_total: usize,
+    pub trees: Vec<Tree>,
 }
 
 /// Every stack's figures in `sum`, for `/hub/events`.
@@ -309,6 +365,7 @@ pub(crate) fn glances(sum: &Summary) -> Vec<StackGlance> {
             jobs: st.jobs,
             lane_ready: st.lane_ready,
             lane_total: st.lane_total,
+            trees: st.trees.clone(),
         })
         .collect()
 }
@@ -367,6 +424,28 @@ mod tests {
         assert_eq!((s.ready, s.total, s.lanes), (2, 3, 1));
         assert_eq!(s.attention[0].lane.as_deref(), Some("feat-x"));
         assert_eq!(overall(&[s]), "attention");
+    }
+
+    /// A lane's failed start is in the main tree's stream (its `lanes`
+    /// events): it was shown as the main tree's, whose dot then went red.
+    #[test]
+    fn a_lanes_failed_start_in_the_main_stream_stays_the_lanes() {
+        let failed = Item {
+            lane: Some("run-7".into()),
+            service: None,
+            text: "lane run-7: start failed".into(),
+            detail: String::new(),
+            level: Level::Error,
+        };
+        let streams = BTreeMap::from([(
+            None,
+            Glance {
+                attention: vec![failed],
+                ..Default::default()
+            },
+        )]);
+        let s = stack(&entry("ab12", true), None, &streams);
+        assert_eq!(s.attention[0].lane.as_deref(), Some("run-7"));
     }
 
     /// #611: a job running for hours in a lane, while the main tree is
@@ -487,12 +566,66 @@ mod tests {
             jobs: 1,
             lane_ready: 1,
             lane_total: 4,
+            trees: vec![Tree {
+                lane: None,
+                ready: 2,
+                total: 3,
+                starting: false,
+                jobs: 0,
+                active: true,
+            }],
         })
         .unwrap();
         assert_eq!(
             v,
             serde_json::json!({ "id": "ab12", "state": "ok", "ready": 2, "total": 3, "lanes": 1,
-                "jobs": 1, "lane_ready": 1, "lane_total": 4 })
+                "jobs": 1, "lane_ready": 1, "lane_total": 4,
+                "trees": [{ "lane": null, "ready": 2, "total": 3, "starting": false, "jobs": 0, "active": true }] })
+        );
+    }
+
+    /// The sidebar showed a stack's main tree as running while only a lane
+    /// did: the main tree keeps its singletons for the lanes, and they do
+    /// not make it run (ADR-0080).
+    #[test]
+    fn each_tree_says_whether_it_runs_and_kept_services_do_not_count_for_main() {
+        let main = Glance {
+            ready: 1,
+            total: 3,
+            busy: 1,
+            busy_kept: 1,
+            ..Default::default()
+        };
+        let lane = Glance {
+            ready: 2,
+            total: 3,
+            busy: 2,
+            attention: vec![held("api")],
+            ..Default::default()
+        };
+        let streams = BTreeMap::from([(None, main.clone()), (Some("face-4".to_string()), lane)]);
+        let s = stack(&entry("ab12", true), None, &streams);
+        let t: Vec<_> = s
+            .trees
+            .iter()
+            .map(|t| (t.lane.as_deref(), t.active))
+            .collect();
+        assert_eq!(t, [(None, false), (Some("face-4"), true)]);
+        // Without a lane running, what it keeps is its own again.
+        let s = stack(&entry("ab12", true), None, &BTreeMap::from([(None, main)]));
+        assert!(s.trees[0].active);
+        // A tree without services runs while its stream does.
+        let s = stack(
+            &entry("ab12", true),
+            None,
+            &BTreeMap::from([(None, Glance::default())]),
+        );
+        assert!(s.trees[0].active);
+        // A stopped stack's stale streams are no trees.
+        assert!(
+            stack(&entry("ab12", false), None, &streams)
+                .trees
+                .is_empty()
         );
     }
 

@@ -220,28 +220,35 @@ function lanesOf(s: StackEntry): LaneView[] {
 }
 
 /**
- * Whether the main working tree runs something, as last seen while it was
- * shown; a stack not shown yet counts as running while its daemon does.
+ * A tree's state comes live from the hub for every stack (ADR-0126): whether it runs
+ * (the `summary` event's `trees`) and what needs attention in it (the
+ * `attention` event: a failure red, a candidate held for promote yellow).
+ * The sidebar kept the main tree's state as last seen while it was shown,
+ * and counted a stack not shown yet as running while its daemon did: a
+ * stack whose daemon ran for a lane showed `main` green until opened. A
+ * candidate that builds or starts colours nothing: every save would flicker.
  */
-const mainActive = ref<Record<string, boolean>>({});
-/** Whether a service of the main working tree fails, as last seen while it was shown. */
-const mainFails = ref<Record<string, boolean>>({});
-// The store's own answer, as the header and the stack page show it: a
-// service the main tree keeps for its lanes (a singleton, ADR-0080) does not
-// make it run. The sidebar counted it, and showed a stopped `main` green.
-watch(
-  () => [stack.id, stack.running, stack.mainView, stack.mainActive] as const,
-  ([id, running, view, active]) => {
-    if (id && running && view) {
-      mainActive.value[id] = active;
-      mainFails.value[id] = view.services.some((x) => statusBucket(x) === 'failed');
-    }
-  },
-  { immediate: true },
-);
+const treeOf = (s: StackEntry, lane: string | null) => hub.glances[s.id]?.trees?.find((t) => t.lane === lane) ?? null;
+function attentionIn(s: StackEntry, lane: string | null): 'err' | 'warn' | null {
+  const items = hub.attention.filter((i) => i.stack === s.id && i.lane === lane);
+  if (items.some((i) => i.level === 'error')) return 'err';
+  return items.length ? 'warn' : null;
+}
+/**
+ * Whether the main working tree runs something: the hub's word; before it
+ * has one (an older hub, its stream not followed yet), the store's for the
+ * stack shown, which does not count a service the main tree keeps for its
+ * lanes (a singleton, ADR-0080); else while its daemon runs.
+ */
+function mainRuns(s: StackEntry): boolean {
+  const t = treeOf(s, null);
+  if (t) return t.active;
+  if (s.id === stack.id && stack.running && stack.mainView) return stack.mainActive;
+  return s.running;
+}
 type Dot = 'on' | 'off' | 'warn' | 'err' | 'unknown';
 /** Its daemon runs but nothing else: the main tree idle, no lane started. */
-const stackIdle = (s: StackEntry) => s.running && mainActive.value[s.id] === false && !(known.value[s.id] ?? []).some(started);
+const stackIdle = (s: StackEntry) => s.running && !mainRuns(s) && !(known.value[s.id] ?? []).some(started);
 /**
  * All of a stack's trees in one dot, for when they are not listed under it
  * (folded, or none): a problem first (a failed start, a failing service of
@@ -261,8 +268,9 @@ function mainDot(s: StackEntry): Dot {
   if (!hub.reachable) return 'unknown';
   // A stack that does not run runs nothing, whatever was seen last.
   if (!s.running) return 'off';
-  if (mainFails.value[s.id]) return 'err';
-  return mainActive.value[s.id] === false ? 'off' : 'on';
+  // The shown main tree's own services, from its stream, before the hub's word.
+  if (s.id === stack.id && stack.lane === null && stack.live && stack.services.some((x) => statusBucket(x) === 'failed')) return 'err';
+  return attentionIn(s, null) ?? (mainRuns(s) ? 'on' : 'off');
 }
 const servedBy = (s: StackEntry) => (known.value[s.id] ?? []).find((l) => l.owns_main) ?? null;
 /**
@@ -285,11 +293,16 @@ function laneDot(s: StackEntry, l: LaneView): Dot {
   if (l.moving?.error) return 'err';
   // The shown lane's own services, from its stream.
   // (A lane not started has no stream: the one shown is the main tree's.)
-  if (started(l) && s.id === stack.id && stack.lane === l.name && stack.live && stack.services.some((x) => statusBucket(x) === 'failed')) return 'err';
-  if (started(l) && (l.node_error || l.notices?.length)) return 'warn';
   if (!started(l)) return 'off';
+  if (s.id === stack.id && stack.lane === l.name && stack.live && stack.services.some((x) => statusBucket(x) === 'failed')) return 'err';
+  const attention = attentionIn(s, l.name);
+  if (attention === 'err') return 'err';
+  if (attention || l.node_error || l.notices?.length) return 'warn';
   const [cr, c] = laneContainers(s, l);
-  return runsAnything({ running: laneRuns(s, l), services: l.services, containersRunning: cr, containers: c }) ? 'on' : 'warn';
+  // The hub's word whether it runs (its containers it does not count), else the list's.
+  const t = treeOf(s, l.name);
+  const runs = t ? t.active || cr > 0 : runsAnything({ running: laneRuns(s, l), services: l.services, containersRunning: cr, containers: c });
+  return runs ? 'on' : 'warn';
 }
 function laneCounts(s: StackEntry, l: LaneView): string {
   const [cr, c] = laneContainers(s, l);
@@ -624,7 +637,7 @@ function toggleFavourite(s: StackEntry) {
             >
               <span class="dot" :class="mainDot(s)" aria-hidden="true" />
               <span class="label truncate">main</span>
-              <span v-if="s.running && mainActive[s.id] !== false && !servedBy(s)" class="pill sm ok" title="The main working tree serves the main ports" data-testid="sidebar-main-ports">main ports</span>
+              <span v-if="s.running && mainRuns(s) && !servedBy(s)" class="pill sm ok" title="The main working tree serves the main ports" data-testid="sidebar-main-ports">main ports</span>
             </button>
           </li>
           <li v-for="l in lanesShown(s)" :key="l.name">

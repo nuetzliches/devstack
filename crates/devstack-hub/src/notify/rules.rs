@@ -104,6 +104,21 @@ struct Svc {
     candidate: Option<(String, Option<String>)>,
     /// The candidate's `reason`.
     candidate_reason: String,
+    /// The main tree keeps it while lanes run (`kept_for_lanes`; older
+    /// daemons mark the singletons only), from the snapshot.
+    kept: bool,
+}
+
+impl Svc {
+    /// It runs, starts or failed: not idle, as the dashboard's
+    /// `statusBucket` counts (an exit with 0 and a stop are idle).
+    fn busy(&self) -> bool {
+        match self.state.as_str() {
+            "healthy" | "running" | "starting" | "building" | "failed" | "unhealthy" => true,
+            "exited" => self.exit_code != Some(0),
+            _ => false,
+        }
+    }
 }
 
 /// What one event stream (the main tree's, or one lane's) showed last, per
@@ -132,6 +147,10 @@ impl Scope {
                                 exit_code: s["status"]["exit_code"].as_i64(),
                                 candidate: candidate_of(&s["candidate"]),
                                 candidate_reason: reason_of(&s["candidate"]),
+                                kept: s["kept_for_lanes"]
+                                    .as_bool()
+                                    .or(s["singleton"].as_bool())
+                                    .unwrap_or(false),
                             },
                         ))
                     })
@@ -180,6 +199,10 @@ impl Scope {
         names.sort();
         for name in names {
             let svc = &self.services[name];
+            if svc.busy() {
+                g.busy += 1;
+                g.busy_kept += usize::from(svc.kept);
+            }
             match svc.state.as_str() {
                 // A job runs until it ends (#544): not ready (#575), and not
                 // a start either, which a run of hours would show (#611).
@@ -552,6 +575,22 @@ mod tests {
         ));
         let g = s.glance();
         assert_eq!((g.ready, g.starting, g.jobs), (2, false, 0));
+    }
+
+    /// What runs, starts or failed is busy, as the dashboard counts it; the
+    /// main tree's services kept for its lanes are counted apart.
+    #[test]
+    fn the_glance_counts_busy_services_and_those_kept_for_lanes() {
+        let mut s = Scope::default();
+        s.apply(&snapshot(json!([
+            { "name": "db", "status": { "state": "healthy" }, "kept_for_lanes": true },
+            { "name": "cache", "status": { "state": "running" }, "singleton": true },
+            { "name": "api", "status": { "state": "stopped" }, "kept_for_lanes": false },
+            { "name": "seed", "status": { "state": "exited", "exit_code": 0 } },
+            { "name": "web", "status": { "state": "exited", "exit_code": 1 } }
+        ])));
+        let g = s.glance();
+        assert_eq!((g.busy, g.busy_kept), (3, 2));
     }
 
     #[test]

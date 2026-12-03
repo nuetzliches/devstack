@@ -73,7 +73,7 @@ export type HubEvent =
  * the attention items): `ready` of `total` of the main tree's services run,
  * healthy or done; `lanes` started; `jobs` running in the main tree and the
  * lanes; `lane_ready` of `lane_total` the lanes' services, summed. Older hubs
- * leave the last three out.
+ * leave the last three out. `trees`: each tree whose stream the hub follows.
  */
 export type StackGlance = {
   id: string;
@@ -84,6 +84,23 @@ export type StackGlance = {
   jobs?: number;
   lane_ready?: number;
   lane_total?: number;
+  /** None while the stack does not run; older hubs leave it out. */
+  trees?: TreeGlance[];
+};
+
+/**
+ * One tree of a stack (the main tree, or a started lane) as its stream shows
+ * it now, for the sidebar's dots of every stack.
+ */
+export type TreeGlance = {
+  /** The lane; `null`: the main working tree. */
+  lane: string | null;
+  ready: number;
+  total: number;
+  starting: boolean;
+  jobs: number;
+  /** It runs something of its own: of the main tree, not the services it keeps for running lanes. */
+  active: boolean;
 };
 
 /**

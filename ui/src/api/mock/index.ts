@@ -369,6 +369,18 @@ class MockHub {
       const services = s.entry.running ? s.view.services : [];
       const attention = items.some((a) => a.stack === s.entry.id);
       const lanes = s.entry.running ? s.laneFigures : { ready: 0, total: 0, jobs: 0 };
+      // The main tree runs something of its own: what it keeps for started lanes does not count.
+      const lanesRun = s.startedLanes.size > 0;
+      const mainTree = {
+        lane: null,
+        ready: services.filter((v) => statusBucket(v) === 'healthy').length,
+        total: services.length,
+        starting: services.some((v) => statusBucket(v) === 'starting'),
+        jobs: services.filter((v) => statusBucket(v) === 'job').length,
+        active: !services.length || services.some((v) => statusBucket(v) !== 'idle' && !(lanesRun && (v.kept_for_lanes ?? v.singleton))),
+      };
+      // The mock keeps the lanes' figures summed only: each started lane runs.
+      const laneTrees = [...s.startedLanes].sort().map((lane) => ({ lane, ready: 0, total: 0, starting: false, jobs: 0, active: true }));
       return {
         id: s.entry.id,
         state: attention ? 'attention' : s.entry.running ? 'ok' : 'stopped',
@@ -378,6 +390,7 @@ class MockHub {
         jobs: services.filter((v) => statusBucket(v) === 'job').length + lanes.jobs,
         lane_ready: lanes.ready,
         lane_total: lanes.total,
+        trees: s.entry.running ? [mainTree, ...laneTrees] : [],
       };
     });
   }
