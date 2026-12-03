@@ -40,6 +40,10 @@ describe('the flow tab', () => {
     expect(tool).toContain('at the end of every answer');
     expect(tool).toContain('is accepted, and the hub runs');
     expect(tool).toContain('Calls the tool `session_event`');
+    // What it sends, where the answer goes, and what limits it (#682).
+    expect(tool).toContain('the repository (its origin, without credentials), the model and the effort');
+    expect(tool).toContain('nothing reaches the agent');
+    expect(tool).toContain('only those the allow list of timetrack lets through');
     unmount();
   });
 
