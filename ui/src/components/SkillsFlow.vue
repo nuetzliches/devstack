@@ -5,7 +5,7 @@
 // themselves, in time, are on a lane's Activity (view Timeline).
 import { computed } from 'vue';
 import type { ActivityRecord, ActivityView, PoolSkillsState } from '@/api/types';
-import { conditionText, firings, flowNodes, onceText, phases, toolsByUpstream, type FlowNode } from '@/lib/flow';
+import { answerText, conditionText, firings, flowNodes, onceText, phases, reachText, TOOL_HOOK_SENDS, toolsByUpstream, type FlowNode } from '@/lib/flow';
 import { ago } from '@/lib/format';
 
 const props = defineProps<{
@@ -83,6 +83,11 @@ function when(n: FlowNode): string {
                     <span class="tip-row"><span class="k">Condition</span><span>{{ conditionText(n.hook) }}</span></span>
                     <span class="tip-row"><span class="k">How often</span><span>{{ onceText(n.hook) }}</span></span>
                     <span class="tip-row"><span class="k">Agents</span><span>{{ n.hook.event === 'lane-stop' ? 'every agent that reads the stop\'s output' : n.hook.agents.join(', ') || 'none switched on' }}</span></span>
+                    <template v-if="n.hook.tool">
+                      <span class="tip-row" data-testid="skills-flow-sends"><span class="k">Sends</span><span>{{ TOOL_HOOK_SENDS }}</span></span>
+                      <span class="tip-row"><span class="k">Answer</span><span>{{ answerText(n.hook) }}</span></span>
+                      <span class="tip-row"><span class="k">Reaches</span><span>{{ reachText(n.hook) }}</span></span>
+                    </template>
                     <span v-if="!n.hook.applies" class="tip-row warn-text"><span class="k">Not given</span><span>{{ n.hook.why }}</span></span>
                     <span class="tip-text">“{{ n.hook.preview }}”</span>
                   </span>

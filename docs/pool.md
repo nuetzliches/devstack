@@ -1076,6 +1076,12 @@ skills' texts, up to 2000 characters; on `stop` and `session-end` nothing
 reaches the agent. A call gets two seconds at most, all calls of an event
 three together; one that fails or runs out of time gives nothing and goes
 to the hub's diagnostic log, and the skills' texts still reach the agent.
+The member's control over a tool hook is the upstream itself: the hub calls
+only a tool the upstream's allowlist lets through (`--allow` above; the
+dashboard's MCP upstreams page counts its tools), the same check as for the
+agent's own calls through `devstack mcp`, and "Stop using" there ends every
+call of the pool's hooks to it. The Skills page names, in a skill's detail
+and in the flow's tooltip, what a tool hook sends and where its answer goes.
 `stop` is Claude Code's and Codex's `Stop`, and takes tool hooks only; a
 tool hook on `session-end` is called at the end itself, not at the next
 start. A hub before 0.57.0 skips a `stop` hook but leaves out all hooks of

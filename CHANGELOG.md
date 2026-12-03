@@ -11,6 +11,11 @@ and listed with their assets on the
 
 ### Added
 
+- **The Skills page says what a tool hook sends** (#682): in a skill's
+  detail and the flow's tooltip, the fields that go to the upstream's tool,
+  where its answer goes, and that the upstream's allowlist limits the tools
+  it reaches, with a link to the MCP upstreams page.
+
 - **The hub's summary has each tree's state.** `GET /hub/summary` and the
   `summary` event on `/hub/events` carry `trees`: the main tree and every
   started lane, with its services ready of all, whether one starts, its

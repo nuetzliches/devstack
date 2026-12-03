@@ -82,6 +82,22 @@ export function onceText(h: HookDetail): string {
   return h.once === 'match' ? 'once a session for each match' : 'once a session';
 }
 
+/**
+ * What a tool hook sends to its upstream's tool, every call (#672, #682):
+ * never the prompt, the transcript or a local path.
+ */
+export const TOOL_HOOK_SENDS = 'the event, the session id, the agent, the repository (its origin, without credentials), the model and the effort';
+
+/** Where a tool hook's answer goes, in words. */
+export function answerText(h: HookDetail): string {
+  return h.event === 'session-start' || h.event === 'prompt-submit' ? "into the agent's context, up to 2000 characters" : 'nowhere: nothing reaches the agent';
+}
+
+/** Which tools of its upstream a tool hook can reach, in words. */
+export function reachText(h: HookDetail): string {
+  return `only those the allow list of ${h.upstream} lets through (MCP upstreams); ${h.tool} must be among them`;
+}
+
 /** What a hook waits for, in words. */
 export function conditionText(h: HookDetail): string {
   const parts: string[] = [];

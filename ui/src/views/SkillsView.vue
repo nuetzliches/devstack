@@ -19,6 +19,7 @@ import type { ActivityView, PoolSkillsState, SkillSetState, SkillState } from '@
 import { act } from '@/lib/actions';
 import { persist } from '@/lib/persist';
 import { ago, useNow } from '@/lib/format';
+import { answerText, TOOL_HOOK_SENDS } from '@/lib/flow';
 import { counts, filtered, groupOf, groups, NO_FILTER, rows, setKey, STATUS_LABEL, type SkillFilter, type SkillRow, type SkillStatus } from '@/lib/skills';
 import { useHub } from '@/stores/hub';
 import Icon from '@/components/icons/Icon.vue';
@@ -410,6 +411,15 @@ const hookAgents = computed(() => (state.value?.agents ?? []).filter((a) => a.en
                     <template v-if="r.skill.hooks">
                       <dt>Hooks</dt>
                       <dd>{{ r.skill.hooks }}, given to {{ hookAgents.length ? hookAgents.join(', ') : 'no agent switched on' }}</dd>
+                      <!-- A tool hook: what goes out, where its answer goes, and the member's control over it (#682). -->
+                      <template v-for="h in (r.skill.hook_details ?? []).filter((x) => x.tool)" :key="h.index">
+                        <dt>Tool hook {{ h.index + 1 }}</dt>
+                        <dd data-testid="skills-skill-tool-hook">
+                          Calls <code>{{ h.tool }}</code> of {{ h.upstream }} ({{ h.event }}) and sends {{ TOOL_HOOK_SENDS }}; never a prompt, the transcript or a local
+                          path. Its answer goes {{ answerText(h) }}. It reaches only the tools the allow list of {{ h.upstream }} lets through:
+                          <RouterLink :to="{ name: 'upstreams' }" data-testid="skills-skill-allow-link">MCP upstreams</RouterLink>; stop using {{ h.upstream }} there to end its calls.
+                        </dd>
+                      </template>
                     </template>
                     <template v-if="r.skill.repos?.length">
                       <dt>Bound to</dt>
