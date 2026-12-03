@@ -2,14 +2,14 @@
 // One stack on the start page: its state, a few figures the hub knows for
 // every stack (the `summary` event: services ready of all in the main tree,
 // lanes started; the list: up since, last commit, port shift), what needs
-// attention, and the favourite programs to open its main tree with. The
+// attention (each line opens the tree it is in), and the favourite programs to open its main tree with. The
 // name is the link to the stack's page and covers the tile; the buttons sit
 // above it.
 import { computed } from 'vue';
 import type { StackEntry } from '@/api/types';
 import { commitAge, duration, useNow } from '@/lib/format';
 import { stackFigures } from '@/lib/stackFigures';
-import { stackPage } from '@/lib/stackRoutes';
+import { laneView, stackPage } from '@/lib/stackRoutes';
 import { useHub } from '@/stores/hub';
 import Icon from './icons/Icon.vue';
 import StatusPill from './StatusPill.vue';
@@ -102,8 +102,11 @@ const moreItems = computed(() => items.value.length - shownItems.value.length);
     <ul v-if="items.length || stack.no_file" class="notes">
       <li v-if="stack.no_file" class="note warn"><Icon name="alert" :size="13" /> Its stack file is missing</li>
       <li v-for="(i, n) in shownItems" :key="n" class="note" :class="i.level" :title="i.detail || undefined" data-testid="tile-attention">
-        <Icon :name="i.level === 'warn' ? 'pause' : 'xCircle'" :size="13" />
-        <span class="text"><span v-if="i.lane" class="faint">{{ i.lane }}: </span>{{ i.text }}</span>
+        <!-- Opens the tree it is in: the lane's overview, or the main tree's. -->
+        <RouterLink :to="laneView(stack.id, i.lane)" class="note-link" data-testid="tile-attention-link">
+          <Icon :name="i.level === 'warn' ? 'pause' : 'xCircle'" :size="13" />
+          <span class="text"><span v-if="i.lane" class="faint">{{ i.lane }}: </span>{{ i.text }}</span>
+        </RouterLink>
       </li>
       <li v-if="moreItems > 0" class="note faint">+{{ moreItems }} more</li>
     </ul>
@@ -284,6 +287,17 @@ const moreItems = computed(() => items.value.length - shownItems.value.length);
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+.note-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+}
+.note-link:hover .text {
+  text-decoration: underline;
 }
 .note .text {
   min-width: 0;

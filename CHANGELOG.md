@@ -9,6 +9,30 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- **The hub's summary has each tree's state.** `GET /hub/summary` and the
+  `summary` event on `/hub/events` carry `trees`: the main tree and every
+  started lane, with its services ready of all, whether one starts, its
+  jobs, and `active`, whether it runs something of its own (the main
+  tree's services kept for its lanes do not count while a lane runs).
+- **An attention line on a stack's tile opens its tree**: the lane it names,
+  or the main tree.
+
+### Fixed
+
+- **The sidebar's dots say what every tree does, live.** A lane whose
+  candidate is held for promote shows yellow, a failed service or build
+  red, in every stack, not only the one shown. A stack's `main` no longer
+  shows green while its daemon runs only for a lane, until the stack was
+  opened, nor keeps the state it had when it was last shown.
+- **A lane's failed start or move is the lane's in the hub's attention
+  items**, not the main tree's.
+- **An unhealthy service needs attention**: the hub lists it (the mark's
+  dot, the tray, the start page), and the sidebar's dot is red whether its
+  tree is shown or not. A service the user stopped, or one held back by
+  another's failure, no longer turns the shown tree's dot red.
+
 ## [0.57.0] - 2026-12-02
 
 A pool skill's hook can call a tool of an upstream you accepted, on every

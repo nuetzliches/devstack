@@ -123,6 +123,53 @@ describe('the sidebar', () => {
     await settle();
     expect(main.querySelector('.dot')!.classList.contains('on')).toBe(true);
     expect(main.querySelector('[data-testid="sidebar-main-ports"]')).not.toBeNull();
+
+    // A service held back by another's failure is not red of its own: the
+    // hub's items are the only rule for red, the shown tree's too.
+    events.handlers.onMessage({ type: 'snapshot', stack: view([svc('api', 'running'), svc('web', 'failed', { status: { state: 'failed', reason: 'not started: api failed' } })]) } as never);
+    await settle();
+    expect(main.querySelector('.dot')!.classList.contains('err')).toBe(false);
+    fake.stream('/hub/events').handlers.onMessage({ type: 'attention', items: [{ stack: 'ab12', lane: null, service: 'mailer', text: 'mailer: unhealthy', detail: '', level: 'error' }] });
+    await settle();
+    expect(main.querySelector('.dot')!.classList.contains('err')).toBe(true);
+    unmount();
+  });
+
+  // A stack not shown: its daemon ran for a lane, and the sidebar showed
+  // `main` green until the stack was opened; a lane's candidate held for
+  // promote left its dot green.
+  it("takes every tree's dot from the hub, for a stack not shown", async () => {
+    await router.push('/pool');
+    const { el, unmount } = await mounted();
+    const events = fake.stream('/hub/events').handlers;
+    events.onState?.('open');
+    const dot = (sel: string) => q(el, sel).querySelector('.dot')!.className;
+    const tree = (lane: string | null, active: boolean) => ({ lane, ready: 1, total: 2, starting: false, jobs: 0, active });
+    const glance = (trees: unknown[]) => ({ type: 'summary', stacks: [{ id: 'ab12', state: 'ok', ready: 0, total: 2, lanes: 1, trees }] });
+    events.onMessage(glance([tree(null, false), tree('feat', true)]) as never);
+    await settle();
+    expect(dot('[data-testid="sidebar-lane-main"]')).toContain('off');
+    expect(q(el, '[data-testid="sidebar-lane-main"]').querySelector('[data-testid="sidebar-main-ports"]')).toBeNull();
+    expect(dot('[data-testid="sidebar-lane"][data-lane="feat"]')).toContain('on');
+
+    const item = (lane: string | null, level: 'error' | 'warn') => ({ stack: 'ab12', lane, service: 'api', text: 'api: …', detail: '', level });
+    events.onMessage({ type: 'attention', items: [item('feat', 'warn')] });
+    await settle();
+    expect(dot('[data-testid="sidebar-lane"][data-lane="feat"]')).toContain('warn');
+    expect(dot('[data-testid="sidebar-lane-main"]')).toContain('off');
+
+    // A failure wins, and stays in its tree.
+    events.onMessage({ type: 'attention', items: [item('feat', 'warn'), item('feat', 'error')] });
+    await settle();
+    expect(dot('[data-testid="sidebar-lane"][data-lane="feat"]')).toContain('err');
+    expect(dot('[data-testid="sidebar-lane-main"]')).toContain('off');
+
+    // The main tree runs something of its own again.
+    events.onMessage({ type: 'attention', items: [] });
+    events.onMessage(glance([tree(null, true), tree('feat', true)]) as never);
+    await settle();
+    expect(dot('[data-testid="sidebar-lane-main"]')).toContain('on');
+    expect(dot('[data-testid="sidebar-lane"][data-lane="feat"]')).toContain('on');
     unmount();
   });
 
