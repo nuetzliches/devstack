@@ -9,6 +9,17 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-03
+
+The sidebar's dots say live what every tree of every stack does: the hub
+now reports each tree's state, a candidate held for promote shows yellow, a
+failed or unhealthy service red, and a stack's `main` is no longer guessed
+green while only a lane runs. `devstack check --compose` warns about a
+build context a pool node would refuse, and `devstack up --on` refuses such
+a lane before the lease. The Skills page says what a tool hook sends and
+what limits it; a stack tile's attention line opens its tree. Fixed: a
+lane's failed start was the main tree's in the hub's attention items.
+
 ### Added
 
 - **A build context a pool node would refuse shows before a lane goes
@@ -4415,7 +4426,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.57.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/nuetzliches/devstack/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/nuetzliches/devstack/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/nuetzliches/devstack/compare/v0.55.1...v0.56.0
 [0.55.1]: https://github.com/nuetzliches/devstack/compare/v0.55.0...v0.55.1
