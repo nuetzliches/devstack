@@ -639,10 +639,10 @@ fn builds_refused(file: &Path, worktree: &Path, profile: Option<&str>) -> Option
     let docker = devstack_compose::Docker::default();
     for (name, g) in &stack.compose {
         let mut group = devstack_compose::Group::from_config(name, g, worktree);
-        // What the lane starts there: its profile's skipped ones left out.
-        group
-            .services
-            .retain(|s| !skip.contains(&(name.clone(), s.clone())));
+        let Some(services) = started_of_group(name, &group.services, &skip) else {
+            continue;
+        };
+        group.services = services;
         let Ok(model) = docker.config(&group) else {
             continue;
         };
@@ -657,6 +657,24 @@ fn builds_refused(file: &Path, worktree: &Path, profile: Option<&str>) -> Option
         }
     }
     None
+}
+
+/// The services of group `name` a lane with the profile's `skip` starts, as
+/// the node takes them (`lanerun.rs`, `started`): `services` (a group names
+/// one at least) without the skipped ones. `None` when the profile skips
+/// every one: the node leaves the group out, and the empty list left would
+/// mean all to `measure_builds` (code review before 0.58.0, finding 1).
+fn started_of_group(
+    name: &str,
+    services: &[String],
+    skip: &std::collections::BTreeSet<(String, String)>,
+) -> Option<Vec<String>> {
+    let left: Vec<String> = services
+        .iter()
+        .filter(|s| !skip.contains(&(name.to_string(), (*s).clone())))
+        .cloned()
+        .collect();
+    (!left.is_empty()).then_some(left)
 }
 
 /// [`not_in_pool`] for the lane `lane` of the stack in `main_file`, by
@@ -3787,12 +3805,12 @@ impl Lanes {
                 return Err(e);
             }
         };
-        let leased = {
+        let leased = self.builds_fit(&entry).and_then(|()| {
             let step = self.step_fn(&name);
             self.with_spec(&entry, on, &need, true, &step, |spec| {
                 RemoteLane::lease(&self.rt, &spec)
             })
-        };
+        });
         let leased = match leased {
             Ok(l) => l,
             Err(e) => {
@@ -3955,9 +3973,26 @@ impl Lanes {
         forward: bool,
         step: &(dyn Fn(u8, &str) + Send + Sync),
     ) -> Result<Arc<RemoteLane>, String> {
+        self.builds_fit(entry)?;
         self.with_spec(entry, on, &need, forward, step, |spec| {
             RemoteLane::start(&self.rt, spec)
         })
+    }
+
+    /// Build contexts larger than a node copies refuse the lane of `entry`
+    /// before its lease (#685, ADR-0127 point 5). Once per start, not in
+    /// [`Lanes::with_spec`], which runs again after the lease (code review
+    /// before 0.58.0, finding 3).
+    fn builds_fit(&self, entry: &LaneEntry) -> Result<(), String> {
+        let profile = self.profiles.lock().unwrap().get(&entry.name).cloned();
+        match builds_refused(
+            &self.stack_file_of(&entry.path),
+            &entry.path,
+            profile.as_deref(),
+        ) {
+            Some(why) => Err(format!("lane `{}`: {why}", entry.name)),
+            None => Ok(()),
+        }
     }
 
     /// `f` with what the lane of `entry` on `on` is to be.
@@ -3983,14 +4018,6 @@ impl Lanes {
             .unwrap_or_else(|_| self.main.stack().lane_need(profile.as_deref()));
         // No node can run it without an image: said before the lease.
         if let Some(why) = not_in_pool(&self.stack_file_of(&entry.path)) {
-            return Err(format!("lane `{}`: {why}", entry.name));
-        }
-        // Nor build contexts larger than a node copies (#685).
-        if let Some(why) = builds_refused(
-            &self.stack_file_of(&entry.path),
-            &entry.path,
-            profile.as_deref(),
-        ) {
             return Err(format!("lane `{}`: {why}", entry.name));
         }
         let worktree = devstack_proc::long_path(&entry.path);
@@ -4266,6 +4293,26 @@ mod tests {
         // A file an earlier daemon wrote has none.
         let old: CarriedLane = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
         assert_eq!(old.gpus, None);
+    }
+
+    /// Code review before 0.58.0, finding 1: a profile that skips every
+    /// service a group names leaves the group out, as the node does; the
+    /// empty list left was read as "all" and measured the whole group.
+    #[test]
+    fn a_group_its_profile_skips_whole_is_not_measured() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let skip: std::collections::BTreeSet<(String, String)> =
+            [("tools".to_string(), "builder".to_string())].into();
+        assert_eq!(started_of_group("tools", &names(&["builder"]), &skip), None);
+        assert_eq!(
+            started_of_group("tools", &names(&["builder", "api"]), &skip),
+            Some(names(&["api"]))
+        );
+        // Another group keeps its own.
+        assert_eq!(
+            started_of_group("app", &names(&["builder"]), &skip),
+            Some(names(&["builder"]))
+        );
     }
 
     #[test]

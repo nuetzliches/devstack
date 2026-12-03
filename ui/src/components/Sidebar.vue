@@ -246,7 +246,9 @@ function attentionIn(s: StackEntry, lane: string | null): 'err' | 'warn' | null 
  */
 function mainRuns(s: StackEntry): boolean {
   const t = treeOf(s, null);
-  if (t) return t.active;
+  // The hub counts native services only: a tree without any runs by its
+  // containers, which the store sees (code review before 0.58.0, finding 2).
+  if (t && t.total > 0) return t.active;
   if (s.id === stack.id && stack.running && stack.mainView) return stack.mainActive;
   return s.running;
 }
@@ -255,9 +257,9 @@ type Dot = 'on' | 'off' | 'warn' | 'err' | 'unknown';
 const stackIdle = (s: StackEntry) => s.running && !mainRuns(s) && !(known.value[s.id] ?? []).some(started);
 /**
  * All of a stack's trees in one dot, for when they are not listed under it
- * (folded, or none): a problem first (a failed start, a failing service of
- * the shown tree, a lane that failed or has trouble on its node), then
- * whether anything runs.
+ * (folded, or none): a failed start, else the worst of its trees' dots
+ * (`mainDot`, `laneDot`), whose red and yellow come from the hub's
+ * attention items, never from a tree's own stream (ADR-0126 point 6).
  */
 function stackDot(s: StackEntry): Dot {
   if (!hub.reachable) return 'unknown';
@@ -302,7 +304,8 @@ function laneDot(s: StackEntry, l: LaneView): Dot {
   const [cr, c] = laneContainers(s, l);
   // The hub's word whether it runs (its containers it does not count), else the list's.
   const t = treeOf(s, l.name);
-  const runs = t ? t.active || cr > 0 : runsAnything({ running: laneRuns(s, l), services: l.services, containersRunning: cr, containers: c });
+  // A lane without native services runs by its containers, as `mainRuns` says.
+  const runs = t && t.total > 0 ? t.active || cr > 0 : runsAnything({ running: laneRuns(s, l), services: l.services, containersRunning: cr, containers: c });
   return runs ? 'on' : 'warn';
 }
 function laneCounts(s: StackEntry, l: LaneView): string {

@@ -16,7 +16,8 @@ and listed with their assets on the
   group's build contexts as a node copies them (whole, `.dockerignore` not
   applied) and warns when they are over its limits (2 GiB, 200,000
   entries), with a note at four fifths; `devstack up --on` refuses such a
-  lane before the lease, with the node's words. Both need Docker on this
+  lane before the lease, with the node's words, leaving out a group the
+  lane's profile skips whole, as the node does. Both need Docker on this
   machine.
 - **The Skills page says what a tool hook sends** (#682): in a skill's
   detail and the flow's tooltip, the fields that go to the upstream's tool,
@@ -34,7 +35,8 @@ and listed with their assets on the
 
 - **The sidebar's dots say what every tree does, live.** A lane whose
   candidate is held for promote shows yellow, a failed service or build
-  red, in every stack, not only the one shown. A stack's `main` no longer
+  red, in every stack, not only the one shown (a tree with Compose
+  containers only goes by its containers). A stack's `main` no longer
   shows green while its daemon runs only for a lane, until the stack was
   opened, nor keeps the state it had when it was last shown.
 - **A lane's failed start or move is the lane's in the hub's attention

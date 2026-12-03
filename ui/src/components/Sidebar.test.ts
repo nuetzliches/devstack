@@ -173,6 +173,26 @@ describe('the sidebar', () => {
     unmount();
   });
 
+  // Code review before 0.58.0, finding 2: the hub counts native services
+  // only, and called a tree without any active; a lane whose containers all
+  // stopped showed green.
+  it('takes a tree without native services by its containers, not the hub', async () => {
+    // The first route wins: a transport of its own, its lane with containers only.
+    fake = new FakeTransport();
+    t.current = fake;
+    fake.on('/hub/session', ok({ version: '0.9.8' }));
+    fake.on('/hub/stacks/ab12/api/v1/lanes', ok([{ ...feat, running: 0, services: 0, containers: 1, containers_running: 0 }]));
+    await router.push('/pool');
+    const { el, unmount } = await mounted();
+    const events = fake.stream('/hub/events').handlers;
+    events.onState?.('open');
+    const tree = (lane: string | null) => ({ lane, ready: 0, total: 0, starting: false, jobs: 0, active: true });
+    events.onMessage({ type: 'summary', stacks: [{ id: 'ab12', state: 'ok', ready: 0, total: 0, lanes: 1, trees: [tree(null), tree('feat')] }] } as never);
+    await settle();
+    expect(q(el, '[data-testid="sidebar-lane"][data-lane="feat"]').querySelector('.dot')!.className).toContain('warn');
+    unmount();
+  });
+
   it('opens the stack page from the stack, a lane view from a tree, on the tab shown', async () => {
     await router.push('/s/ab12/l/feat/events');
     const { el, unmount } = await mounted();
