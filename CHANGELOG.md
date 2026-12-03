@@ -32,6 +32,8 @@ and listed with their assets on the
   dot, the tray, the start page), and the sidebar's dot is red whether its
   tree is shown or not. A service the user stopped, or one held back by
   another's failure, no longer turns the shown tree's dot red.
+- **The wordmark in the dashboard's top bar** is larger and centred on the
+  mark, as the brand's lockup draws it.
 
 ## [0.57.0] - 2026-12-02
 
