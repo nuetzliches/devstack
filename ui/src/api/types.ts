@@ -99,7 +99,7 @@ export type TreeGlance = {
   total: number;
   starting: boolean;
   jobs: number;
-  /** It runs something of its own: of the main tree, not the services it keeps for running lanes. */
+  /** It runs something of its own: of the main tree, not the services it keeps for running lanes. The hub counts native services only: with `total` 0 the containers decide, which it does not see. */
   active: boolean;
 };
 

@@ -800,7 +800,9 @@ fn lifecycle(with_compose: bool) {
     // read the candidate once no build of it is under way.
     let settled = || {
         let c = s.service_view("api")["candidate"].clone();
-        let busy = ["changed", "building", "starting", "switching"]
+        // `superseded`: a newer change cancelled this build, another follows
+        // (code review before 0.58.0, finding 4).
+        let busy = ["changed", "building", "superseded", "starting", "switching"]
             .contains(&c["state"].as_str().unwrap_or(""));
         (!busy).then_some(c)
     };
