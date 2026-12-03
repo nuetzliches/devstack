@@ -356,6 +356,7 @@ class MockHub {
         const why = v.status.state === 'failed' ? (v.status.reason ?? '') : '';
         if (v.status.state === 'failed' && !why.startsWith('stopped') && !why.startsWith('not started'))
           out.push({ ...base, service: v.name, text: `${v.name}: failed`, detail: why, level: 'error' });
+        if (v.status.state === 'unhealthy') out.push({ ...base, service: v.name, text: `${v.name}: unhealthy`, detail: (v.status.reason ?? '').split('\n')[0]!, level: 'error' });
         if (v.candidate?.state === 'held') out.push({ ...base, service: v.name, text: `${v.name}: build held for promote`, detail: v.candidate.reason ?? '', level: 'warn' });
         if (v.candidate?.state === 'failed') out.push({ ...base, service: v.name, text: `${v.name}: build failed`, detail: v.candidate.reason ?? '', level: 'error' });
       }

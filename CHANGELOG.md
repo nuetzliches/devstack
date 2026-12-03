@@ -28,6 +28,10 @@ and listed with their assets on the
   opened, nor keeps the state it had when it was last shown.
 - **A lane's failed start or move is the lane's in the hub's attention
   items**, not the main tree's.
+- **An unhealthy service needs attention**: the hub lists it (the mark's
+  dot, the tray, the start page), and the sidebar's dot is red whether its
+  tree is shown or not. A service the user stopped, or one held back by
+  another's failure, no longer turns the shown tree's dot red.
 
 ## [0.57.0] - 2026-12-02
 

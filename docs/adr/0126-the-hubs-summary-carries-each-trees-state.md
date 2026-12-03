@@ -26,8 +26,8 @@ lanes into `lane_ready`/`lane_total` before it told the dashboard.
 
 ## Decision
 
-The owner approved the points in the conversation on **2026-12-03**, all
-five:
+The owner approved the points in the conversation on **2026-12-03**: one
+to five, then six:
 
 | # | Category | Point | Beats | Reversing costs |
 |---|---|---|---|---|
@@ -36,6 +36,10 @@ five:
 | 3 | concept | Red and yellow for every tree of every stack from `attention`: `error` red, `warn` (a held candidate) yellow; beside a failed move, `node_error` and notices as before | Red only for the shown tree, and no yellow for a held candidate | UI only |
 | 4 | concept | Green and grey from `trees`; the sidebar's per-visit cache of the main tree goes | `main` guessed until shown, frozen after | UI only |
 | 5 | concept | A candidate that builds or starts colours nothing; only held (yellow) and failed (red) | A dot that flickers on every save | Trivial |
+| 6 | concept | An unhealthy service is an `error` in the attention items; the sidebar has no rule of its own for red, the shown tree's included (approved later the same day) | Two rules that disagree: an unhealthy service red only while its tree was shown, a stopped or held-back one red there too | Low |
+
+A service that exited with another code than 0 stays out of the attention
+items: devstack starts it again, and its exit notifies already.
 
 Decided by the agent alone (not asked):
 
@@ -60,7 +64,7 @@ Decided by the agent alone (not asked):
 
 - `crates/devstack-hub/src/notify/rules.rs`: `Svc.kept` (from the
   snapshot's `kept_for_lanes`, older daemons' `singleton`), `Svc::busy`,
-  `Glance.busy`/`busy_kept`.
+  `Glance.busy`/`busy_kept`; an unhealthy service in `glance`'s attention.
 - `crates/devstack-hub/src/summary.rs`: `Tree`, `tree`, `StackSummary.trees`,
   `StackGlance.trees`; an item's own lane kept.
 - `ui/src/components/Sidebar.vue`: `treeOf`, `attentionIn`, `mainRuns`;

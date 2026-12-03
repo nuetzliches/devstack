@@ -217,6 +217,12 @@ impl Scope {
                     g.attention
                         .push(attention(name, "failed", &svc.reason, Level::Error));
                 }
+                // It runs but fails its health check, until it passes again
+                // (ADR-0126 point 6): the dashboard counts it failing too.
+                "unhealthy" => {
+                    g.attention
+                        .push(attention(name, "unhealthy", &svc.reason, Level::Error))
+                }
                 _ => {}
             }
             match svc.candidate.as_ref().map(|(s, _)| s.as_str()) {
@@ -591,6 +597,24 @@ mod tests {
         ])));
         let g = s.glance();
         assert_eq!((g.busy, g.busy_kept), (3, 2));
+    }
+
+    /// An unhealthy service was red in the dashboard only while its tree
+    /// was shown: the hub left it out of what needs attention.
+    #[test]
+    fn an_unhealthy_service_needs_attention_and_an_exit_does_not() {
+        let mut s = Scope::default();
+        s.apply(&snapshot(json!([
+            { "name": "mailer", "status": { "state": "unhealthy", "reason": "GET /health returned 503\nagain" } },
+            { "name": "worker", "status": { "state": "exited", "exit_code": 1 } }
+        ])));
+        let g = s.glance();
+        assert_eq!(g.attention.len(), 1);
+        assert_eq!(g.attention[0].text, "mailer: unhealthy");
+        assert_eq!(g.attention[0].detail, "GET /health returned 503");
+        assert_eq!(g.attention[0].level, Level::Error);
+        s.apply(&service("mailer", json!({ "state": "healthy" })));
+        assert!(s.glance().attention.is_empty());
     }
 
     #[test]

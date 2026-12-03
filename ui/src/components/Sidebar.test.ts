@@ -123,6 +123,15 @@ describe('the sidebar', () => {
     await settle();
     expect(main.querySelector('.dot')!.classList.contains('on')).toBe(true);
     expect(main.querySelector('[data-testid="sidebar-main-ports"]')).not.toBeNull();
+
+    // A service held back by another's failure is not red of its own: the
+    // hub's items are the only rule for red, the shown tree's too.
+    events.handlers.onMessage({ type: 'snapshot', stack: view([svc('api', 'running'), svc('web', 'failed', { status: { state: 'failed', reason: 'not started: api failed' } })]) } as never);
+    await settle();
+    expect(main.querySelector('.dot')!.classList.contains('err')).toBe(false);
+    fake.stream('/hub/events').handlers.onMessage({ type: 'attention', items: [{ stack: 'ab12', lane: null, service: 'mailer', text: 'mailer: unhealthy', detail: '', level: 'error' }] });
+    await settle();
+    expect(main.querySelector('.dot')!.classList.contains('err')).toBe(true);
     unmount();
   });
 

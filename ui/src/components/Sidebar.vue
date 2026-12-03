@@ -227,6 +227,10 @@ function lanesOf(s: StackEntry): LaneView[] {
  * and counted a stack not shown yet as running while its daemon did: a
  * stack whose daemon ran for a lane showed `main` green until opened. A
  * candidate that builds or starts colours nothing: every save would flicker.
+ * The hub's items are the only rule for red, the shown tree's too (point
+ * 6): the sidebar's own read of its stream also counted a service the user
+ * stopped or one held back by another's failure, and an unhealthy service
+ * was red only while its tree was shown.
  */
 const treeOf = (s: StackEntry, lane: string | null) => hub.glances[s.id]?.trees?.find((t) => t.lane === lane) ?? null;
 function attentionIn(s: StackEntry, lane: string | null): 'err' | 'warn' | null {
@@ -268,8 +272,6 @@ function mainDot(s: StackEntry): Dot {
   if (!hub.reachable) return 'unknown';
   // A stack that does not run runs nothing, whatever was seen last.
   if (!s.running) return 'off';
-  // The shown main tree's own services, from its stream, before the hub's word.
-  if (s.id === stack.id && stack.lane === null && stack.live && stack.services.some((x) => statusBucket(x) === 'failed')) return 'err';
   return attentionIn(s, null) ?? (mainRuns(s) ? 'on' : 'off');
 }
 const servedBy = (s: StackEntry) => (known.value[s.id] ?? []).find((l) => l.owns_main) ?? null;
@@ -294,7 +296,6 @@ function laneDot(s: StackEntry, l: LaneView): Dot {
   // The shown lane's own services, from its stream.
   // (A lane not started has no stream: the one shown is the main tree's.)
   if (!started(l)) return 'off';
-  if (s.id === stack.id && stack.lane === l.name && stack.live && stack.services.some((x) => statusBucket(x) === 'failed')) return 'err';
   const attention = attentionIn(s, l.name);
   if (attention === 'err') return 'err';
   if (attention || l.node_error || l.notices?.length) return 'warn';
