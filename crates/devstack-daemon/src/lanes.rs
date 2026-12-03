@@ -625,6 +625,40 @@ pub fn not_in_pool(file: &Path) -> Option<&'static str> {
     (!stack.lanes.names_image()).then_some(devstack_config::model::NO_LANE_IMAGE)
 }
 
+/// Why a node would refuse the lane in `worktree`, running with the stack
+/// file `file` and `profile`: a Compose group's build contexts are larger
+/// than a node copies (#685), measured here as the node counts them
+/// (`devstack_node::confine::measure_builds`), before the lease and the
+/// sync. `None` when they fit, and when they cannot be measured here (the
+/// file does not load, Docker does not answer): the node then says it.
+fn builds_refused(file: &Path, worktree: &Path, profile: Option<&str>) -> Option<String> {
+    let stack = devstack_config::load(file).ok()?;
+    let skip = profile
+        .map(|p| stack.skipped_containers(p))
+        .unwrap_or_default();
+    let docker = devstack_compose::Docker::default();
+    for (name, g) in &stack.compose {
+        let mut group = devstack_compose::Group::from_config(name, g, worktree);
+        // What the lane starts there: its profile's skipped ones left out.
+        group
+            .services
+            .retain(|s| !skip.contains(&(name.clone(), s.clone())));
+        let Ok(model) = docker.config(&group) else {
+            continue;
+        };
+        if let Ok(Some(m)) = devstack_node::confine::measure_builds(&model, &group.services)
+            && m.over.is_some()
+        {
+            return Some(format!(
+                "compose group `{name}` ({} here): {}",
+                m.sizes(),
+                m.refusal()
+            ));
+        }
+    }
+    None
+}
+
 /// [`not_in_pool`] for the lane `lane` of the stack in `main_file`, by
 /// what `.devstack/lanes.json` remembers of its worktree: its own stack
 /// file, else (and for a lane it does not know) `main_file` (ADR-0055).
@@ -3949,6 +3983,14 @@ impl Lanes {
             .unwrap_or_else(|_| self.main.stack().lane_need(profile.as_deref()));
         // No node can run it without an image: said before the lease.
         if let Some(why) = not_in_pool(&self.stack_file_of(&entry.path)) {
+            return Err(format!("lane `{}`: {why}", entry.name));
+        }
+        // Nor build contexts larger than a node copies (#685).
+        if let Some(why) = builds_refused(
+            &self.stack_file_of(&entry.path),
+            &entry.path,
+            profile.as_deref(),
+        ) {
             return Err(format!("lane `{}`: {why}", entry.name));
         }
         let worktree = devstack_proc::long_path(&entry.path);

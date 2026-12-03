@@ -104,7 +104,7 @@ pub struct CopyBudget {
 
 impl CopyBudget {
     fn entry(&mut self) -> io::Result<()> {
-        self.entries = self.entries.checked_sub(1).ok_or_else(too_large)?;
+        self.entries = self.entries.checked_sub(1).ok_or_else(too_many)?;
         Ok(())
     }
 
@@ -123,6 +123,17 @@ impl CopyBudget {
 
 fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::FileTooLarge, "more than a copy may take")
+}
+
+const TOO_MANY: &str = "more entries than a copy may take";
+
+fn too_many() -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, TOO_MANY)
+}
+
+/// A budget's [`io::ErrorKind::FileTooLarge`] for its entries, not its bytes.
+pub fn too_many_entries(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::FileTooLarge && e.to_string() == TOO_MANY
 }
 
 /// Copy the directory `rel` beneath `root` (empty: `root` itself) into
@@ -145,6 +156,26 @@ pub fn copy_dir_beneath(
         components(rel)?
     };
     imp::copy_dir(root, &comps, rel, dest, budget)
+}
+
+/// What [`copy_dir_beneath`] would take of `budget` for the directory `dir`,
+/// taken from it without copying (#685): one entry for each directory, file
+/// and link beneath it, a file's size in bytes, a link not followed. Fails
+/// with [`io::ErrorKind::FileTooLarge`] once it is more than `budget` holds,
+/// without reading further. On the developer's machine, before a lane goes
+/// to a node: there the copy refuses what is larger.
+pub fn measure_dir(dir: &Path, budget: &mut CopyBudget) -> io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        budget.entry()?;
+        let m = std::fs::symlink_metadata(e.path())?;
+        if m.is_dir() && !m.file_type().is_symlink() {
+            measure_dir(&e.path(), budget)?;
+        } else if m.is_file() {
+            budget.bytes = budget.bytes.checked_sub(m.len()).ok_or_else(too_large)?;
+        }
+    }
+    Ok(())
 }
 
 fn not_copyable(rel: &Path) -> io::Error {

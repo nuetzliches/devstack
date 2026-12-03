@@ -11,11 +11,17 @@ and listed with their assets on the
 
 ### Added
 
+- **A build context a pool node would refuse shows before a lane goes
+  there** (#685, ADR-0127). `devstack check --compose` measures each Compose
+  group's build contexts as a node copies them (whole, `.dockerignore` not
+  applied) and warns when they are over its limits (2 GiB, 200,000
+  entries), with a note at four fifths; `devstack up --on` refuses such a
+  lane before the lease, with the node's words. Both need Docker on this
+  machine.
 - **The Skills page says what a tool hook sends** (#682): in a skill's
   detail and the flow's tooltip, the fields that go to the upstream's tool,
   where its answer goes, and that the upstream's allowlist limits the tools
   it reaches, with a link to the MCP upstreams page.
-
 - **The hub's summary has each tree's state.** `GET /hub/summary` and the
   `summary` event on `/hub/events` carry `trees`: the main tree and every
   started lane, with its services ready of all, whether one starts, its

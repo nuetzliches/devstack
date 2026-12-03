@@ -19,7 +19,9 @@ details). A complete example: [examples/devstack.toml]({{devstack:repo_url}}/blo
    when a value is not obvious (a timeout, an ignored variable, a hold).
 3. `devstack check` (and `devstack check --compose` when a Compose group, a
    `compose = {…}` reference or an env file changed). Fix until it is clean;
-   it reports every problem at once.
+   it reports every problem at once. A warning that a pool node refuses a
+   group's build contexts means a lane of it cannot run on a node: narrow the
+   service's `build.context` (a `.dockerignore` does not help there).
 4. If you used a key newer than `[stack] requires`, raise `requires`.
 5. A running daemon does **not** reload the file. Tell the user it applies with
    `devstack down` + `devstack up`, and ask before restarting a stack others may
