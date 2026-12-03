@@ -903,6 +903,142 @@ const MAX_FILE: u64 = 4 << 20;
 pub const MAX_BUILD_BYTES: u64 = 2 << 30;
 pub const MAX_BUILD_ENTRIES: u64 = 200_000;
 
+/// Why a node refuses a group's build contexts: larger than it copies.
+fn too_large_text(what: &str) -> String {
+    format!(
+        "{what}: the build contexts are larger than the node copies ({} GiB, {} entries); the node copies a context whole (a `.dockerignore` does not make the copy smaller): narrow the context",
+        MAX_BUILD_BYTES >> 30,
+        MAX_BUILD_ENTRIES
+    )
+}
+
+/// A group's build contexts as a node would copy them ([`copy_builds`]),
+/// measured where they are (#685).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildContexts {
+    /// The services whose local contexts count, in order.
+    pub services: Vec<String>,
+    /// Bytes of their files and entries, as far as measured: once `over`,
+    /// where the measuring stopped.
+    pub bytes: u64,
+    pub entries: u64,
+    /// More than a node copies, and of which: the measuring stopped there.
+    pub over: Option<Over>,
+}
+
+/// Which of a node's limits a group's build contexts pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// [`MAX_BUILD_BYTES`].
+    Bytes,
+    /// [`MAX_BUILD_ENTRIES`].
+    Entries,
+}
+
+impl BuildContexts {
+    /// At least four fifths of either limit: close to what a node copies.
+    pub fn close(&self) -> bool {
+        self.bytes * 5 >= MAX_BUILD_BYTES * 4 || self.entries * 5 >= MAX_BUILD_ENTRIES * 4
+    }
+
+    /// What a node would say, naming the services: the same words, here
+    /// before the lease.
+    pub fn refusal(&self) -> String {
+        too_large_text(&format!("service(s) {}", self.services.join(", ")))
+    }
+
+    /// `1.4 GiB of 2 GiB, 120000 of 200000 entries`; once over, which limit.
+    pub fn sizes(&self) -> String {
+        match self.over {
+            Some(Over::Bytes) => format!("more than {} GiB", MAX_BUILD_BYTES >> 30),
+            Some(Over::Entries) => format!("more than {MAX_BUILD_ENTRIES} entries"),
+            None => format!(
+                "{:.1} GiB of {} GiB, {} of {} entries",
+                self.bytes as f64 / f64::from(1u32 << 30),
+                MAX_BUILD_BYTES >> 30,
+                self.entries,
+                MAX_BUILD_ENTRIES
+            ),
+        }
+    }
+}
+
+/// What [`copy_builds`] would take of a node's budget for the services of
+/// `model` that `services` starts (all, when empty), each context counted as
+/// it copies it: whole, per service (two services on one context count it
+/// twice), local `additional_contexts` too, a link not followed, a
+/// `.dockerignore` not applied. The paths are `model`'s, as `docker compose
+/// config` resolved them on this machine. `None`: no service builds from a
+/// local context.
+pub fn measure_builds(model: &Model, services: &[String]) -> Result<Option<BuildContexts>, String> {
+    measure_builds_within(
+        model,
+        services,
+        CopyBudget {
+            bytes: MAX_BUILD_BYTES,
+            entries: MAX_BUILD_ENTRIES,
+        },
+    )
+}
+
+fn measure_builds_within(
+    model: &Model,
+    services: &[String],
+    limit: CopyBudget,
+) -> Result<Option<BuildContexts>, String> {
+    let run = started(model, services);
+    let remote = |c: &str| c.contains("://") || c.starts_with("git@");
+    let mut budget = limit;
+    let mut names = Vec::new();
+    let mut over = None;
+    'services: for (name, s) in model
+        .services
+        .iter()
+        .filter(|(n, _)| run.contains(n.as_str()))
+    {
+        let Some(b) = &s.build else { continue };
+        let context = b
+            .context
+            .as_deref()
+            .filter(|c| !remote(c))
+            .map(PathBuf::from);
+        let mut dirs: Vec<PathBuf> = context.iter().cloned().collect();
+        for c in b.additional_contexts.values() {
+            if c.contains("://") || c.starts_with("service:") || c.starts_with("target:") {
+                continue;
+            }
+            dirs.push(match &context {
+                Some(ctx) if Path::new(c).is_relative() => ctx.join(c),
+                _ => PathBuf::from(c),
+            });
+        }
+        if dirs.is_empty() {
+            continue;
+        }
+        names.push(name.clone());
+        for d in dirs {
+            match crate::safefs::measure_dir(&d, &mut budget) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                    over = Some(if crate::safefs::too_many_entries(&e) {
+                        Over::Entries
+                    } else {
+                        Over::Bytes
+                    });
+                    break 'services;
+                }
+                Err(e) => return Err(format!("service `{name}`, `{}`: {e}", d.display())),
+            }
+        }
+    }
+    Ok((!names.is_empty()).then(|| BuildContexts {
+        services: names,
+        bytes: limit.bytes - budget.bytes,
+        entries: limit.entries - budget.entries,
+        over,
+    }))
+}
+
 /// The build contexts of the services the lane starts, copied from the
 /// mirror into `dest` (the agent's, where the lane cannot write), and `raw`
 /// (as [`check`] passed it) pointed at the copy, before [`render`]: Docker
@@ -972,11 +1108,7 @@ fn copy_builds_within(
                 beneath_lexically(src, &root, from).map_err(|e| format!("{what}, {which}: {e}"))?;
             crate::safefs::copy_dir_beneath(&root, &rel, to, &mut budget).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::FileTooLarge {
-                    format!(
-                        "{what}: the build contexts are larger than the node copies ({} GiB, {} entries); the node copies a context whole (a `.dockerignore` does not make the copy smaller): narrow the context",
-                        MAX_BUILD_BYTES >> 30,
-                        MAX_BUILD_ENTRIES
-                    )
+                    too_large_text(&what)
                 } else {
                     format!("{what}, {which}: {e}")
                 }
@@ -1710,6 +1842,79 @@ mod tests {
             assert!(e.contains("larger than the node copies"), "{e}");
             assert!(e.contains("service `web`"), "{e}");
         }
+    }
+
+    /// #685: what `check --compose` and a start on a node measure here is
+    /// what the node's copy takes: a budget of exactly that copies, one
+    /// entry or byte less is refused, and the measure says so too. Two
+    /// services on one context count it twice; a remote context, an image
+    /// and another service's target count nothing.
+    #[test]
+    fn the_measure_here_is_what_the_node_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::create_dir_all(src.join("web/sub")).unwrap();
+        std::fs::create_dir_all(src.join("extra")).unwrap();
+        std::fs::write(src.join("web/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(src.join("web/sub/big"), vec![0u8; 4096]).unwrap();
+        std::fs::write(src.join("extra/asset"), "x").unwrap();
+        let s = |rel: &str| src.join(rel).to_string_lossy().into_owned();
+        let raw = serde_json::json!({"services": {
+            "web": {"build": {"context": s("web"),
+                "additional_contexts": {"assets": s("extra"), "base": "docker-image://alpine", "dep": "service:api"}}},
+            "api": {"build": {"context": s("web")}},
+            "remote": {"build": {"context": "https://example.com/x/y.git"}},
+            "db": {"image": "postgres"}
+        }});
+        let model: Model = serde_json::from_value(raw.clone()).unwrap();
+        let unlimited = CopyBudget {
+            bytes: u64::MAX / 2,
+            entries: u64::MAX / 2,
+        };
+        let m = measure_builds_within(&model, &[], unlimited)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.services, ["api", "web"]);
+        // web twice (Dockerfile, sub, sub/big) and extra once (asset).
+        assert_eq!((m.bytes, m.entries, m.over), (2 * (13 + 4096) + 1, 7, None));
+        let exact = CopyBudget {
+            bytes: m.bytes,
+            entries: m.entries,
+        };
+        let dest = d.path().join("build");
+        copy_builds_within(&mut raw.clone(), &model, &src, &[], &dest, exact).unwrap();
+        for (less, which) in [
+            (
+                CopyBudget {
+                    bytes: m.bytes - 1,
+                    ..exact
+                },
+                Over::Bytes,
+            ),
+            (
+                CopyBudget {
+                    entries: m.entries - 1,
+                    ..exact
+                },
+                Over::Entries,
+            ),
+        ] {
+            let e =
+                copy_builds_within(&mut raw.clone(), &model, &src, &[], &dest, less).unwrap_err();
+            assert!(e.contains("larger than the node copies"), "{e}");
+            let m = measure_builds_within(&model, &[], less).unwrap().unwrap();
+            assert_eq!(m.over, Some(which), "{m:?}");
+            assert!(
+                m.refusal().contains("larger than the node copies"),
+                "{}",
+                m.refusal()
+            );
+        }
+        // Only what the lane starts: `db` builds nothing.
+        assert_eq!(
+            measure_builds_within(&model, &["db".into()], unlimited).unwrap(),
+            None
+        );
     }
 
     #[cfg(unix)]

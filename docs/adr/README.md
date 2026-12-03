@@ -209,3 +209,4 @@ stay.
 | [0124](0124-a-profile-caps-single-containers.md) | A profile caps single containers | Accepted (card in the pull request); built |
 | [0125](0125-a-native-service-is-reachable-from-the-containers-of-its-tree.md) | A native service is reachable from the containers of its tree | Accepted (card in the pull request); built |
 | [0126](0126-the-hubs-summary-carries-each-trees-state.md) | The hub's summary carries each tree's state; the sidebar's dots come from it | Accepted (card in the pull request); built |
+| [0127](0127-a-build-context-a-node-refuses-shows-before-the-lane-goes-there.md) | A build context a node refuses shows before the lane goes there: `check --compose` warns, `up --on` refuses before the lease | Accepted (card in the pull request); built |

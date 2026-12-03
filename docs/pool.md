@@ -398,7 +398,14 @@ build context it checked, made beside the lane's files and removed once
 built (at the lane's start too): a context that is a symlink, a Dockerfile
 or `.dockerignore` that is one, or a context of more than 2 GiB or 200,000
 entries is refused (the copy takes the whole context; `.dockerignore` does
-not make it smaller), and a symlink inside a context stays a link. A build
+not make it smaller), and a symlink inside a context stays a link. The
+developer's machine counts the same before it goes there (#685, ADR-0127):
+`devstack check --compose` warns when a group's contexts are over a node's
+limits and notes when they are at four fifths of one, and `devstack up --on`
+refuses such a lane before the lease, with the node's words. Both count the
+contexts as they are on that machine, build outputs and `node_modules`
+included (a lane builds them on the node too), and need Docker there; without
+it the node is the first to say. A build
 is not held to the lane's limits (neither is the first), and a lane builds
 one image at a time; the image a build replaced is removed. A
 `rebuild` needs a node of devstack 0.57.0 or later; an older one refuses it.

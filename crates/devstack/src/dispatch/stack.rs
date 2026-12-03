@@ -179,6 +179,34 @@ fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
     }
 }
 
+/// A group's build contexts against what a pool node copies of them (#685,
+/// `devstack_node::confine::measure_builds`): a warning when more, a note
+/// when close; nothing when no service builds from a local context. A
+/// warning, not an error: many stacks never run a lane on a node.
+fn build_contexts_note(
+    docker: &devstack_compose::Docker,
+    group: &devstack_compose::Group,
+) -> Option<String> {
+    let name = &group.name;
+    let model = docker.config(group).ok()?;
+    match devstack_node::confine::measure_builds(&model, &group.services) {
+        Ok(Some(m)) if m.over.is_some() => Some(format!(
+            "warning: compose.{name}: a pool node refuses this group's lanes ({} here): {}",
+            m.sizes(),
+            m.refusal()
+        )),
+        Ok(Some(m)) if m.close() => Some(format!(
+            "note: compose.{name}: the build contexts of {} are close to what a pool node copies ({}); a node copies a context whole, a `.dockerignore` does not make it smaller",
+            m.services.join(", "),
+            m.sizes()
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "warning: compose.{name}: its build contexts could not be measured: {e}"
+        )),
+    }
+}
+
 /// `devstack check`: the stack file, and with `--compose` every Compose group.
 fn check(file: &Path, compose: bool) -> Result<()> {
     let stack = load(file);
@@ -222,7 +250,12 @@ fn check(file: &Path, compose: bool) -> Result<()> {
                     failed = true;
                     eprintln!("compose.{name}: {e}");
                 }
-                Ok(Ok(())) => println!("compose.{name}: ok"),
+                Ok(Ok(())) => {
+                    println!("compose.{name}: ok");
+                    if let Some(note) = build_contexts_note(&docker, &group) {
+                        println!("{note}");
+                    }
+                }
                 Err(e) => {
                     failed = true;
                     eprintln!("compose.{name}: {e}");
