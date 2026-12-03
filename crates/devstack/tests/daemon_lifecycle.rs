@@ -794,10 +794,30 @@ fn lifecycle(with_compose: bool) {
     );
 
     assert_eq!(s.prep_runs(), 1, "a failed build runs no job");
-    let candidate = &s.service_view("api")["candidate"];
+    // The watcher sees the same edit; when its report comes after the
+    // restart began (Windows, now and then), its candidate waits for the
+    // restart and builds the same tree again once it failed (#683, #233):
+    // read the candidate once no build of it is under way.
+    let settled = || {
+        let c = s.service_view("api")["candidate"].clone();
+        let busy = ["changed", "building", "starting", "switching"]
+            .contains(&c["state"].as_str().unwrap_or(""));
+        (!busy).then_some(c)
+    };
+    assert!(
+        wait_for(|| settled().is_some(), Duration::from_secs(120)),
+        "the watcher's build of the same edit ends: {}",
+        s.service_view("api")["candidate"]
+    );
+    let candidate = settled().unwrap_or_default();
     assert_eq!(
         candidate["state"], "failed",
         "the failed build is visible as a candidate: {candidate}"
+    );
+    assert_eq!(
+        s.prep_runs(),
+        1,
+        "the watcher's failed build runs no job either"
     );
 
     // Fixed: a new build replaces it, and the job it comes after runs again
