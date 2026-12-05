@@ -36,7 +36,7 @@ junction = { version = "2", default-features = false }
 jiff = "1.0"
 libc = "0.2"
 # Mach host and time calls on macOS that libc marks deprecated (ADR-0054).
-mach2 = "0.7"
+mach2 = "0.8"
 # The tray's status item on macOS (ADR-0060), linked on macOS only.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
