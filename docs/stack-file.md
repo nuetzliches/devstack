@@ -1396,6 +1396,63 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
   can bring one. On a node, `fresh` empties its slot's volumes (ADR-0038).
 - A file with `[profiles]` should say `requires = "0.11.0"` in `[stack]`.
 
+## `[environments.<name>]`: where a pushed commit is deployed
+
+> **In preparation (#701).** devstack 0.59.0 reads and checks this table;
+> deploying through a target the pool calls follows. Until then nothing
+> deploys from it.
+
+```toml
+[environments.staging]
+files           = ["deploy/compose.yml"]   # the deployment's Compose files, no dev overlay
+keep            = ["db"]                   # stays across deploys; never runs twice
+entry           = "web:8080"               # what the target's proxy switches to a new deployment
+health          = { http = "/health", timeout = "60s" }   # on entry's port
+hold_if_changed = ["db/migrations/**"]     # such a commit waits for a person
+
+[environments.production]
+project = "shop-production"                # default: <stack name>-<environment>
+files   = ["deploy/compose.yml"]
+confirm = true                             # every deploy waits for a person
+```
+
+An environment says **what** runs when a pushed commit is deployed there,
+never **where** or **who**: which target serves it, who may deploy, from
+which branch, and its secrets are the pool's and the target's. The file names
+no host, token or grant, so a public repository can carry it, and a branch
+that changes the table cannot give itself a deploy. Where the deployment is
+built (the repository's own CI, a build worker) and how it is isolated is the
+target's: it reads this table from the commit it deploys, and may run less
+than it asks, never more.
+
+- `files` (required): the Compose files the deployment runs, relative to the
+  repository. The dev overlay does not belong here: what runs is what the
+  deployment files describe.
+- `services`: the services started; empty starts every service of the files.
+- `keep`: services that stay across deploys (a database, a broker). They are
+  started once and never twice; a deploy replaces every other service.
+- `entry`: `service:port`, the container port the environment's address goes
+  to. A new deployment starts beside the running one and the target's proxy
+  switches to it once it is healthy. Without `entry` the new deployment
+  replaces the running containers once it is built, with a short gap. It is
+  not in `keep`.
+- `health`: what the switch waits for, on `entry`'s port (`http`, `timeout`,
+  `insecure_tls` as for a service). Without it the Compose files' health
+  checks decide.
+- `confirm`: every deploy waits for a person's confirmation in the CLI or the
+  dashboard. A coding agent cannot give it.
+- `hold_if_changed`: globs relative to the repository. A commit that differs
+  from the running one in a matching file (a migration) waits for a person's
+  confirmation, as a held candidate does
+  ([ADR-0013](adr/0013-schema-changes-hold-promotion.md)).
+- `project`: the Compose project on the target. Default: the stack's name and
+  the environment's, in lowercase letters, digits, `_` and `-`. Two
+  environments of a file cannot share one.
+
+Nothing in the table expands: no placeholders, no `${VAR}`. The target reads
+the values as they are. A file with `[environments]` should say
+`requires = "0.59.0"`; `devstack check` warns while it does not.
+
 ## `[groups.<name>]`: views
 
 ```toml

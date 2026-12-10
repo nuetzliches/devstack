@@ -1590,3 +1590,65 @@ services:
     assert!(!all.contains("9999"), "{all}");
     assert_eq!(w.len(), 5, "each once: {all}");
 }
+
+/// #701: an environment names what runs, never where or who.
+#[test]
+fn an_environment_says_what_runs_and_wants_requires_at_its_first_devstack() {
+    let text = format!(
+        "{MINIMAL}\n[environments.staging]\nfiles = [\"deploy/compose.yml\"]\nkeep = [\"db\"]\nentry = \"web:8080\"\nhealth = {{ http = \"/health\", timeout = \"60s\" }}\nhold_if_changed = [\"db/migrations/**\"]\n\n[environments.production]\nproject = \"shop-prod\"\nfiles = [\"deploy/compose.yml\"]\nconfirm = true\n"
+    );
+    let s = from_str(&text, Path::new("t")).unwrap_or_else(|e| panic!("{e}"));
+    let staging = &s.environments["staging"];
+    assert_eq!(staging.project("t", "staging"), "t-staging");
+    assert_eq!(staging.entry(), Some(("web", 8080)));
+    assert!(!staging.confirm);
+    let production = &s.environments["production"];
+    assert_eq!(production.project("t", "production"), "shop-prod");
+    assert!(production.confirm);
+    assert_eq!(production.entry(), None);
+
+    let w = devstack_config::validate::warnings(&s);
+    assert!(
+        w.iter()
+            .any(|i| i.path == "environments" && i.message.contains("0.59.0")),
+        "{w:?}"
+    );
+    // Set here, not in the text: this devstack may be older than the key.
+    let mut s = s;
+    s.stack.requires = Some(devstack_config::ENVIRONMENTS_SINCE.into());
+    assert!(
+        devstack_config::validate::warnings(&s)
+            .iter()
+            .all(|i| i.path != "environments")
+    );
+}
+
+#[test]
+fn an_environments_project_comes_from_the_stacks_name() {
+    let env: devstack_config::model::Environment = toml::from_str("files = [\"c.yml\"]").unwrap();
+    assert_eq!(env.project("My Shop", "staging"), "my-shop-staging");
+    assert_eq!(env.project("_x", "prod"), "x-prod");
+}
+
+#[test]
+fn a_wrong_environment_is_refused() {
+    let issues = invalid(&format!(
+        "{MINIMAL}\n[environments.Staging]\nfiles = []\n\n[environments.prod]\nproject = \"t-dev\"\nfiles = [\"../outside.yml\", \"${{DIR}}/c.yml\"]\nservices = [\"api\"]\nkeep = [\"db\"]\nentry = \"db\"\nhealth = {{ http = \"health\", timeout = \"5s\" }}\nhold_if_changed = [\"/abs/**\"]\n\n[environments.qa]\nfiles = [\"c.yml\"]\nkeep = [\"db\"]\nentry = \"db:5432\"\n\n[environments.dup]\nproject = \"t-qa\"\nfiles = [\"c.yml\"]\nhealth = {{ http = \"/h\", timeout = \"5s\" }}\n"
+    ));
+    let all = issues.join("\n");
+    for want in [
+        "environments.Staging: `Staging`: names use lowercase",
+        "environments.Staging.files: needs at least one Compose file",
+        "environments.prod.files[0]: `../outside.yml` must be a path inside the repository",
+        "environments.prod.files[1]: `${DIR}/c.yml`: placeholders and `${VAR}` are not expanded here",
+        "environments.prod.keep: `db` is not in this environment's `services`",
+        "environments.prod.entry: `db`: the entry is `service:port`",
+        "environments.prod.health.http: `health`: a path such as `/health`",
+        "environments.prod.hold_if_changed: `/abs/**` must be a path inside the repository",
+        "environments.qa.entry: `db` is in `keep`",
+        "environments.qa.project: project `t-qa` is also environment `dup`'s",
+        "environments.dup.health: is checked on `entry`'s port",
+    ] {
+        assert!(all.contains(want), "missing: {want}\n{all}");
+    }
+}
