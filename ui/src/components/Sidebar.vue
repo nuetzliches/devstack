@@ -88,6 +88,20 @@ function collapseAll() {
   persist.set('sidebar.collapsed', collapsed.value);
 }
 const allFolded = computed(() => hub.stacks.every((s) => collapsed.value[s.id]));
+// A route to a lane (a link, a reload, a lane picked elsewhere) opens its
+// stack, so the highlighted row is in sight. Only when the lane changes: a
+// stack folded by hand while its lane shows stays folded across its tabs.
+watch(
+  // A string, not a pair: a new array would count every tab switch as a change.
+  () => (typeof route.params.stack === 'string' && typeof route.params.lane === 'string' ? `${route.params.stack}/${route.params.lane}` : ''),
+  () => {
+    const id = route.params.stack;
+    if (typeof id !== 'string' || typeof route.params.lane !== 'string' || !collapsed.value[id]) return;
+    collapsed.value[id] = false;
+    persist.set('sidebar.collapsed', collapsed.value);
+  },
+  { immediate: true },
+);
 // A stack folds away once its last tree stopped and its daemon ended with it
 // (ADR-0095); not for a reload, which starts it again at once.
 watch(

@@ -9,6 +9,12 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- A link to a lane opens its stack in the sidebar when it was folded, so the
+  highlighted lane is in sight. A stack folded again while the lane shows
+  stays folded across its tabs.
+
 ## [0.58.0] - 2026-12-03
 
 The sidebar's dots say live what every tree of every stack does: the hub
