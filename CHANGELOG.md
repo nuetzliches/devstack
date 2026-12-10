@@ -9,6 +9,15 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- The stack file can declare environments a pushed commit is deployed to
+  (`[environments.<name>]`: the deployment's Compose files, `keep`, `entry`,
+  `health`, `confirm`, `hold_if_changed`). It names what runs, never a host,
+  secret or grant, so a public repository can carry it. devstack reads and
+  checks the table; deploying through a target the pool calls follows (#701).
+  A file that declares one wants `requires = "0.59.0"`.
+
 ### Fixed
 
 - A link to a lane opens its stack in the sidebar when it was folded, so the

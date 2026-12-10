@@ -398,6 +398,104 @@ fn skipped_needs(c: &mut Check, stack: &Stack) {
     }
 }
 
+/// `[environments.<name>]` (#701). The target reads these values as they
+/// are, so nothing in them expands.
+fn environments(c: &mut Check<'_>, stack: &Stack) {
+    let mut projects = BTreeMap::new();
+    for (name, env) in &stack.environments {
+        let p = format!("environments.{name}");
+        c.name(&p, name);
+        if let Some(project) = &env.project {
+            c.literal(&format!("{p}.project"), project);
+            c.compose_ident(
+                &format!("{p}.project"),
+                "Compose project",
+                project,
+                true,
+                false,
+            );
+        }
+        let project = env.project(&stack.stack.name, name);
+        if project.is_empty() {
+            c.err(
+                format!("{p}.project"),
+                "the stack's name gives no Compose project name: set `project`",
+            );
+        } else if let Some(other) = projects.insert(project.clone(), name) {
+            c.err(
+                format!("{p}.project"),
+                format!("project `{project}` is also environment `{other}`'s"),
+            );
+        }
+        if env.files.is_empty() {
+            c.err(
+                format!("{p}.files"),
+                "needs at least one Compose file: the deployment's, without the dev overlay",
+            );
+        }
+        for (i, f) in env.files.iter().enumerate() {
+            let at = format!("{p}.files[{i}]");
+            c.literal(&at, f);
+            c.repo_path(&at, f);
+        }
+        for (key, list) in [("services", &env.services), ("keep", &env.keep)] {
+            for (i, svc) in list.iter().enumerate() {
+                c.compose_ident(
+                    &format!("{p}.{key}[{i}]"),
+                    "Compose service",
+                    svc,
+                    false,
+                    false,
+                );
+            }
+        }
+        let started = |svc: &str| env.services.is_empty() || env.services.iter().any(|s| s == svc);
+        for svc in env.keep.iter().filter(|s| !started(s)) {
+            c.err(
+                format!("{p}.keep"),
+                format!("`{svc}` is not in this environment's `services`"),
+            );
+        }
+        if let Some(e) = &env.entry {
+            match env.entry() {
+                None => c.err(
+                    format!("{p}.entry"),
+                    format!("`{e}`: the entry is `service:port`, e.g. `web:8080`"),
+                ),
+                Some((svc, _)) if !started(svc) => c.err(
+                    format!("{p}.entry"),
+                    format!("`{svc}` is not in this environment's `services`"),
+                ),
+                Some((svc, _)) if env.keep.iter().any(|k| k == svc) => c.err(
+                    format!("{p}.entry"),
+                    format!(
+                        "`{svc}` is in `keep`: a deploy never replaces it, so there is nothing to switch to"
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        if let Some(h) = &env.health {
+            if env.entry.is_none() {
+                c.err(
+                    format!("{p}.health"),
+                    "is checked on `entry`'s port: set `entry`, or leave `health` out for the Compose files' health checks",
+                );
+            }
+            if !h.http.starts_with('/') {
+                c.err(
+                    format!("{p}.health.http"),
+                    format!("`{}`: a path such as `/health`", h.http),
+                );
+            }
+        }
+        for g in &env.hold_if_changed {
+            c.repo_path(&format!("{p}.hold_if_changed"), g);
+        }
+        c.globs(&format!("{p}.hold_if_changed"), &env.hold_if_changed);
+    }
+}
+
 pub fn validate(stack: &Stack) -> Vec<Issue> {
     let mut c = Check {
         stack,
@@ -563,6 +661,12 @@ pub fn validate(stack: &Stack) -> Vec<Issue> {
                 c.err("agents.skills", format!("`{d}` is named twice"));
             }
         }
+    }
+
+    // ------------------------------------------------------------ environments
+    // A profile does not change them: checked once, not again per profile.
+    if stack.profile.is_none() {
+        environments(&mut c, stack);
     }
 
     // ---------------------------------------------------------- compose groups
@@ -1603,6 +1707,19 @@ pub fn warnings(stack: &Stack) -> Vec<Issue> {
                 ),
             });
         }
+    }
+    if !stack.environments.is_empty()
+        && stack.stack.requires.as_deref().is_none_or(|r| {
+            crate::version_order(r) < crate::version_order(crate::ENVIRONMENTS_SINCE)
+        })
+    {
+        out.push(Issue {
+            path: "environments".into(),
+            message: format!(
+                "a devstack before {v} does not know this table and fails on it with \"unknown field\": `requires = \"{v}\"` makes it ask to be updated instead",
+                v = crate::ENVIRONMENTS_SINCE
+            ),
+        });
     }
     if step == 0 {
         return out;

@@ -46,10 +46,82 @@ pub struct Stack {
     /// (ADR-0065).
     #[serde(default)]
     pub prepare: PrepareSettings,
+    /// Environments a pushed commit can be deployed to (`staging`,
+    /// `production`), keyed by name (#701). The file says what an environment
+    /// is; which target serves it and who may deploy there are the pool's,
+    /// never the file's, so a public repository can carry it.
+    #[serde(default)]
+    pub environments: BTreeMap<String, Environment>,
     /// The profile this stack runs with, once applied ([`Stack::with_profile`]).
     #[serde(skip)]
     #[schemars(skip)]
     pub profile: Option<Active>,
+}
+
+/// `[environments.<name>]`: what runs when a commit is deployed there (#701).
+/// Names and paths only: no host, no secret, no grant.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Environment {
+    /// Compose project on the target. Default: the stack's name and the
+    /// environment's, made a Compose project name ([`Environment::project`]).
+    pub project: Option<String>,
+    /// The deployment Compose files, relative to the repository, without the
+    /// dev overlay: what runs is what the files describe.
+    pub files: Vec<String>,
+    /// Services started; empty: every service of the files.
+    #[serde(default)]
+    pub services: Vec<String>,
+    /// Services that stay across deploys (a database, a broker): started
+    /// once, never run twice. A deploy replaces every other service.
+    #[serde(default)]
+    pub keep: Vec<String>,
+    /// `service:port`: the container port the target's reverse proxy sends
+    /// the environment's address to, switched to a new deployment once it is
+    /// healthy. Without it, a new deployment replaces the running containers
+    /// once it is built (a short gap).
+    pub entry: Option<String>,
+    /// What the switch waits for, on `entry`'s port. Without it the Compose
+    /// files' health checks decide.
+    pub health: Option<Health>,
+    /// Every deploy waits for a person's confirmation in the CLI or the
+    /// dashboard; an agent cannot give it.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Globs relative to the repository: a commit that differs from the
+    /// running one in a matching file (a migration) waits for a person's
+    /// confirmation (as ADR-0013 holds a candidate).
+    #[serde(default)]
+    pub hold_if_changed: Vec<String>,
+}
+
+impl Environment {
+    /// The Compose project on the target: `project`, or `<stack>-<name>` in
+    /// lowercase letters, digits, `_` and `-`.
+    pub fn project(&self, stack: &str, name: &str) -> String {
+        if let Some(p) = &self.project {
+            return p.clone();
+        }
+        let raw = format!("{stack}-{name}").to_ascii_lowercase();
+        let p: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        p.trim_start_matches(['-', '_']).to_string()
+    }
+
+    /// `entry` as service and port; `None` when unset or malformed
+    /// (validation reports that).
+    pub fn entry(&self) -> Option<(&str, u16)> {
+        let (svc, port) = self.entry.as_deref()?.split_once(':')?;
+        Some((svc, port.parse().ok().filter(|p| *p > 0)?))
+    }
 }
 
 /// `[prepare]`: the store of what `prepare` makes (ADR-0062), beyond one

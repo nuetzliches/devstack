@@ -52,6 +52,11 @@ without a stack file starts from `devstack init` (a draft with TODOs).
   `health` answers 2xx. Point it at a readiness endpoint that checks what the
   service needs (its database), not at a bare liveness probe; the timeout covers
   a cold start.
+- **`[environments.<name>]` names what runs, never where or who.** Its
+  `files` are the deployment's Compose files without the dev overlay. No
+  host, registry token, secret or "who may deploy" goes into the stack file:
+  those are the pool's and the deploy target's. Nothing in the table expands
+  (no `${VAR}`, no placeholders).
 - **Background workers run once.** While a candidate starts beside the main
   instance, only one of them may run schedulers and queue consumers: put their
   switches into `[services.<name>.workers] env = { X = "{is_main}" }`, not into
