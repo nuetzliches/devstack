@@ -255,6 +255,27 @@ describe('the sidebar', () => {
     unmount();
   });
 
+  it('opens a folded stack when the route shows one of its lanes, and lets it be folded again there', async () => {
+    persist.set('sidebar.collapsed', { ab12: true });
+    await router.push('/s/ab12/l/feat');
+    const { el, unmount } = await mounted();
+    const lane = () => el.querySelector<HTMLElement>('[data-testid="sidebar-lane"][data-lane="feat"]');
+    expect(lane()?.classList.contains('active')).toBe(true);
+    expect(persist.get('sidebar.collapsed')).toEqual({ ab12: false });
+
+    // Folded by hand while the lane shows: it stays folded until the route goes to a lane again.
+    q(el, '[data-testid="sidebar-fold"]').click();
+    await settle();
+    expect(lane()).toBeNull();
+    await router.push('/s/ab12/l/feat/usage');
+    await settle();
+    expect(lane()).toBeNull();
+    await router.push('/s/ab12/l/main');
+    await settle();
+    expect(lane()).not.toBeNull();
+    unmount();
+  });
+
   it('stops every running stack after one question', async () => {
     const zoo: StackEntry = { ...entry, id: 'cd34', name: 'zoo', repo: '/src/zoo' };
     const idle: StackEntry = { ...entry, id: 'ef56', name: 'idle', repo: '/src/idle', running: false, daemon: null };
