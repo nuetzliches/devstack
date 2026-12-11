@@ -9,35 +9,26 @@ and listed with their assets on the
 
 ## [Unreleased]
 
-### Fixed (found in the reviews before this release)
+## [0.59.0] - 2026-12-11
 
-- A daemon that starts without its lanes file, or whose `git worktree
-  list` fails once, no longer removes the volumes of every lane: what gone
-  lanes left is tried again only when both say which lanes there are.
-- Deploy targets: a branch name a shell or a batch file would run as code
-  (`&`, `|`, `%`, `$`, quotes) is refused, and a member's name reaches the
-  target's command as plain text; `deploy-targets.json` and
-  `upstreams.json` are readable by the coordinator's user only; a target
-  URL with userinfo (`http://localhost:1@host/`) is refused; a targets
-  file that cannot be read is not written over.
-- `devstack node deploy-target`: deployments of an environment run in the
-  order they came; two confirmations at once run the command once; a state
-  file that cannot be read stops the start instead of being written over;
-  a held deployment whose environment left the file fails instead of
-  hanging; the token is compared in constant time.
-- The dashboard deploys the commit the person confirmed (another HEAD by
-  now is refused), keeps a target's name when it is edited, and shows the
-  coordinator's refusals with their status. A deploy the target took is no
-  longer reported failed when the audit log cannot be written.
+A pool can now deploy: a member deploys the pushed HEAD of a tree to an
+environment of its stack file (`devstack deploy to staging`, the stack
+page's *Deploy* card, or the agent's `deploy` tool) through a deploy target
+the pool names and grants, sees its log, rolls back, and a held deployment
+waits for a person's confirmation, never an agent's. devstack carries the
+request; the target builds and runs, and `devstack node deploy-target` puts
+one in front of a pipeline you have (ADR-0128). Fixed: a daemon started
+without its lanes file no longer removes every lane's volumes, `lane prune`
+finds a stopped gone lane's volumes, and the findings of this release's
+reviews.
 
 ### Added
 
 - The stack file can declare environments a pushed commit is deployed to
   (`[environments.<name>]`: the deployment's Compose files, `keep`, `entry`,
   `health`, `confirm`, `hold_if_changed`). It names what runs, never a host,
-  secret or grant, so a public repository can carry it. devstack reads and
-  checks the table; deploying through a target the pool calls follows (#701).
-  A file that declares one wants `requires = "0.59.0"`.
+  secret or grant, so a public repository can carry it (#701). A file that
+  declares one wants `requires = "0.59.0"`.
 - A pool's coordinator keeps deploy targets and grants: an admin names a
   target (an HTTP service the hosting runs, called with a bearer token the
   coordinator keeps) for a repository and its environments, and grants
@@ -81,7 +72,20 @@ and listed with their assets on the
   data) reports a volume that another container still uses instead of
   saying it went: Compose ends `down --volumes` with success while such a
   volume stays.
-
+- A daemon that starts without its lanes file, or whose `git worktree
+  list` fails once, no longer removes the volumes of every lane: what gone
+  lanes left is tried again only when both say which lanes there are.
+- Deploy targets (found in this release's reviews): a branch name a shell or
+  a batch file would run as code (`&`, `|`, `%`, `$`, quotes) is refused,
+  and a member's name reaches the target's command as plain text;
+  `deploy-targets.json` and `upstreams.json` are readable by the
+  coordinator's user only; a target URL with userinfo is refused; a targets
+  file that cannot be read is not written over. `devstack node
+  deploy-target` runs an environment's deployments in the order they came,
+  runs a held one once however many confirm it, and does not start over a
+  state file it cannot read. The dashboard deploys the commit the person
+  confirmed and keeps a target's name when it is edited.
+- serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).
 - A link to a lane opens its stack in the sidebar when it was folded, so the
   highlighted lane is in sight. A stack folded again while the lane shows
   stays folded across its tabs.
@@ -4503,7 +4507,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.58.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.59.0...HEAD
+[0.59.0]: https://github.com/nuetzliches/devstack/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/nuetzliches/devstack/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/nuetzliches/devstack/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/nuetzliches/devstack/compare/v0.55.1...v0.56.0
