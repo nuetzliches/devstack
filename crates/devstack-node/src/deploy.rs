@@ -514,14 +514,17 @@ impl Client {
             .read_to_string()
             .map_err(|e| unreached(e.to_string()))?;
         if !(200..300).contains(&status) {
-            return Err(TargetError {
-                status,
-                message: format!(
+            // Its own refusal reads as its sentence; a failure says how.
+            let message = if (400..500).contains(&status) && status != 401 && status != 403 {
+                format!("the deploy target `{}`: {}", self.name, text.trim())
+            } else {
+                format!(
                     "the deploy target `{}` answered {status}: {}",
                     self.name,
                     text.trim()
-                ),
-            });
+                )
+            };
+            return Err(TargetError { status, message });
         }
         serde_json::from_str(&text).map_err(|e| TargetError {
             status: 0,
@@ -576,6 +579,187 @@ impl Client {
 
     pub fn rollback(&self, r: &RollbackRequest) -> Result<Deployment, TargetError> {
         self.post("/rollbacks", r)
+    }
+}
+
+pub mod tree {
+    //! What a working tree deploys: its HEAD, if the remote has it. Read
+    //! from the local refs only, as ADR-0088 reads ahead and behind:
+    //! devstack never fetches, so "pushed" means "on the upstream branch as
+    //! this clone last saw it".
+
+    use std::path::Path;
+    use std::process::Command;
+
+    /// A tree's HEAD, ready to be deployed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Head {
+        /// The full commit id.
+        pub commit: String,
+        /// The branch on the remote (`feature/x` for `origin/feature/x`).
+        pub branch: String,
+        /// The remote's URL.
+        pub remote_url: String,
+        /// Changes not committed: they are not deployed.
+        pub dirty: bool,
+    }
+
+    fn git(tree: &Path, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// The URL of the remote the tree's branch tracks, else of `origin`.
+    pub fn remote_url(tree: &Path) -> Option<String> {
+        let remote = git(tree, &["symbolic-ref", "-q", "HEAD"])
+            .and_then(|local| {
+                git(
+                    tree,
+                    &["for-each-ref", "--format=%(upstream:remotename)", &local],
+                )
+            })
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "origin".into());
+        git(tree, &["remote", "get-url", &remote]).filter(|u| !u.is_empty())
+    }
+
+    /// `[ahead 2, behind 1]` as `(2, 1)`; `None` for `[gone]`.
+    fn track(t: &str) -> Option<(u32, u32)> {
+        if t.contains("gone") {
+            return None;
+        }
+        let count = |word: &str| {
+            t.split(word)
+                .nth(1)
+                .and_then(|r| r.trim().split([',', ']']).next())
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        Some((count("ahead"), count("behind")))
+    }
+
+    /// The HEAD of `tree` if the remote has it; why not otherwise.
+    pub fn head(tree: &Path) -> Result<Head, String> {
+        let commit = git(tree, &["rev-parse", "HEAD"])
+            .filter(|c| super::valid_commit(c))
+            .ok_or_else(|| format!("{} is no git working tree with a commit", tree.display()))?;
+        let local = git(tree, &["symbolic-ref", "-q", "HEAD"])
+            .filter(|r| !r.is_empty())
+            .ok_or("HEAD is detached: deploy from a branch the remote has")?;
+        let short = local
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&local)
+            .to_string();
+        let info = git(
+            tree,
+            &[
+                "for-each-ref",
+                "--format=%(upstream:remotename)%00%(upstream:lstrip=3)%00%(upstream:track)",
+                &local,
+            ],
+        )
+        .unwrap_or_default();
+        let mut parts = info.split('\0');
+        let (remote, branch, tracking) = (
+            parts.next().unwrap_or_default().to_string(),
+            parts.next().unwrap_or_default().to_string(),
+            parts.next().unwrap_or_default().to_string(),
+        );
+        if remote.is_empty() || branch.is_empty() {
+            return Err(format!(
+                "`{short}` has no upstream: push it first (`git push -u origin {short}`)"
+            ));
+        }
+        let Some((ahead, _)) = track(&tracking) else {
+            return Err(format!(
+                "the upstream of `{short}` is gone from `{remote}`: push it again"
+            ));
+        };
+        if ahead > 0 {
+            return Err(format!(
+                "`{short}` has {ahead} commit{} the remote does not: push first (only a pushed commit is deployed)",
+                if ahead == 1 { "" } else { "s" }
+            ));
+        }
+        // Behind is fine: HEAD itself is on the remote's branch.
+        let remote_url = git(tree, &["remote", "get-url", &remote])
+            .ok_or_else(|| format!("the remote `{remote}` has no URL"))?;
+        let dirty = git(tree, &["status", "--porcelain", "--untracked-files=no"])
+            .is_some_and(|s| !s.is_empty());
+        Ok(Head {
+            commit,
+            branch,
+            remote_url,
+            dirty,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn tracking_reads_ahead_and_behind() {
+            assert_eq!(track(""), Some((0, 0)));
+            assert_eq!(track("[ahead 2]"), Some((2, 0)));
+            assert_eq!(track("[behind 3]"), Some((0, 3)));
+            assert_eq!(track("[ahead 1, behind 4]"), Some((1, 4)));
+            assert_eq!(track("[gone]"), None);
+        }
+
+        fn run(dir: &Path, args: &[&str]) {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+
+        #[test]
+        fn only_a_pushed_head_is_deployed() {
+            let remote = tempfile::tempdir().unwrap();
+            run(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+            let dir = tempfile::tempdir().unwrap();
+            let tree = dir.path();
+            run(tree, &["init", "-q", "-b", "main"]);
+            run(tree, &["config", "user.email", "t@example.com"]);
+            run(tree, &["config", "user.name", "t"]);
+            run(tree, &["config", "commit.gpgsign", "false"]);
+            std::fs::write(tree.join("a.txt"), "1").unwrap();
+            run(tree, &["add", "a.txt"]);
+            run(tree, &["commit", "-q", "-m", "one"]);
+            let e = head(tree).unwrap_err();
+            assert!(e.contains("no upstream"), "{e}");
+
+            let url = remote.path().to_string_lossy().to_string();
+            run(tree, &["remote", "add", "origin", &url]);
+            run(tree, &["push", "-q", "-u", "origin", "main"]);
+            let h = head(tree).unwrap();
+            assert_eq!(h.branch, "main");
+            assert!(!h.dirty);
+            assert!(crate::deploy::valid_commit(&h.commit));
+
+            std::fs::write(tree.join("a.txt"), "2").unwrap();
+            assert!(head(tree).unwrap().dirty);
+            run(tree, &["commit", "-q", "-am", "two"]);
+            let e = head(tree).unwrap_err();
+            assert!(e.contains("1 commit the remote does not"), "{e}");
+
+            run(tree, &["checkout", "-q", "--detach"]);
+            let e = head(tree).unwrap_err();
+            assert!(e.contains("detached"), "{e}");
+        }
     }
 }
 
@@ -639,6 +823,11 @@ pub mod mock {
         /// process ends.
         pub fn start(behaviour: Behaviour) -> Self {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+            Self::serve(listener, behaviour)
+        }
+
+        /// Serve on `listener`.
+        pub fn serve(listener: std::net::TcpListener, behaviour: Behaviour) -> Self {
             let url = format!("http://{}", listener.local_addr().expect("an address"));
             let inner = Arc::new(Inner {
                 behaviour: Mutex::new(behaviour),

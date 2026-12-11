@@ -184,6 +184,7 @@ devstack lane move login-fix --to local
 devstack lane share login-fix --with team:qa
 devstack open login-fix web          # a lane someone shares with you (connects it)
 devstack pool disconnect login-fix   # its ports here are free again
+devstack deploy to staging           # this tree's pushed HEAD, through the pool's deploy target
 ```
 
 One machine runs the coordinator, servers run a node agent; the dashboard's
@@ -199,7 +200,9 @@ per machine, a customer's beside the team's. Setup and everything else:
 `stop_service`, `restart_service`, `promote_service`, `rollback_service`,
 `hot_reload`, `logs`, `builds`, `diagnostics`, `doctor`, `run_command`,
 `usage`, `lanes`, `lane_start`, `lane_stop`, `lane_move`, `lane_share`,
-`promote_lane`, `placement`, `hub_status`, `hub_start`, `instructions`.
+`promote_lane`, `placement`, `deploy`, `deploy_status`, `deploy_logs`,
+`rollback`, `hub_status`, `hub_start`, `instructions`. No tool confirms a
+held deployment: that is the user's, on a terminal or in the dashboard.
 
 ```json
 { "mcpServers": { "devstack": { "command": "devstack", "args": ["mcp"] } } }
@@ -237,6 +240,8 @@ Every command and flag: `devstack --help`, `devstack <command> --help`.
 | `devstack mcp` | the MCP server (above) |
 | `devstack join <url> --fingerprint <fp> [--name] [--pool] [--telemetry] [--no-wait]` | ask a pool to admit this machine ([pool.md](docs/pool.md#join-a-pool)) |
 | `devstack pool [shared\|telemetry on\|off]`, `open <lane> [<service>]` | the pool as this machine sees it; lanes others share with you |
+| `devstack deploy to <env> [--target] [--no-wait]`, `status [<env>]`, `logs <id> [--follow]`, `confirm <id>`, `rollback <env> [--to <id>]` | this tree's pushed HEAD to an environment of the stack file, through a deploy target a pool grants you; a held deployment is confirmed by a person on a terminal ([pool.md](docs/pool.md#deploy-targets)) |
+| `devstack pool targets [list\|set <file>\|remove <name>]` | a pool's deploy targets and their grants; only an admin changes them |
 | `devstack node init\|serve\|fingerprint\|agent` | run a pool's coordinator or a node agent ([pool.md](docs/pool.md)) |
 | `devstack node members [approve\|remove\|role\|tags\|node\|policy]` | administer a pool on its coordinator; `node <id> on\|off` grants a member to run the pool's lanes |
 | `devstack update [--check] [--version <v>]`, `self uninstall [--with-coordinator]` | install a newer release (or only say whether one exists) and move the hub onto it; remove devstack for this user (its pool memberships go too; a coordinator kept in the per-user state only with `--with-coordinator`) |

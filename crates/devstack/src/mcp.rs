@@ -31,7 +31,9 @@ starts it here, or with `on` on a node of the pool (everything of it runs there,
 forwarded here). The server does not follow the client into a worktree entered later: from the \
 main working tree, `up` starts the main stack; start the worktree's lane with `lane_start \
 <lane>` (or `devstack up` in the worktree). `lane_move`, `lane_share` and `promote_lane` move \
-a lane, share it with the pool, or give it the main ports.";
+a lane, share it with the pool, or give it the main ports. `deploy` sends this tree's pushed \
+HEAD to an environment through the pool; a `held` deployment is the user's to confirm, never \
+yours.";
 
 /// The length of the whole `instructions` text, devstack's own and every
 /// upstream's together. Claude Code keeps 4096 characters of a server's
@@ -605,6 +607,52 @@ pub fn tools() -> Vec<Value> {
             true,
         ),
         tool(
+            "deploy",
+            "Deploy this tree's HEAD to an environment the stack file declares ([environments.<name>]), through the deploy target a pool grants for this repository. Only a pushed commit is deployed: push first. Returns the deployment (`id`, `state`); follow it with `deploy_status` and `deploy_logs`. A deployment `held` waits for the user's confirmation, which only the user gives (on a terminal: `devstack deploy confirm <id>`, or in the dashboard); never confirm it yourself. Ask the user before deploying to an environment others use. The coordinator's POST /v1/deploy/{target}.",
+            json!({
+                "environment": { "type": "string", "description": "An environment of the stack file, e.g. `staging`" },
+                "target": { "type": "string", "description": "The deploy target, when several serve this repository" },
+                "pool": { "type": "string", "description": "Only this pool's targets" },
+            }),
+            &["environment"],
+            false,
+        ),
+        tool(
+            "deploy_status",
+            "The environments a pool lets this member deploy this repository to (target, pool, branch patterns), each with its last deployments (`id`, `state`: queued, building, starting, held, live, failed, replaced; `reason`, commit, branch, who). Read only. The coordinator's GET /v1/deploy and /v1/deploy/{target}/deployments.",
+            json!({
+                "environment": { "type": "string", "description": "Only this environment" },
+                "target": { "type": "string" },
+                "pool": { "type": "string" },
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            "deploy_logs",
+            "A deployment's log from `offset` (bytes): `text`, the next `offset`, and `done` once no more comes. Call again with the returned offset to follow it. Read only. The coordinator's GET /v1/deploy/{target}/deployments/{id}/log.",
+            json!({
+                "id": { "type": "string", "description": "The deployment's id (from `deploy` or `deploy_status`)" },
+                "offset": { "type": "integer", "minimum": 0 },
+                "target": { "type": "string" },
+                "pool": { "type": "string" },
+            }),
+            &["id"],
+            true,
+        ),
+        tool(
+            "rollback",
+            "Put an earlier deployment of an environment back: the one before the live one, or `to` an id from `deploy_status`. Ask the user first. The coordinator's POST /v1/deploy/{target}/rollback.",
+            json!({
+                "environment": { "type": "string" },
+                "to": { "type": "string", "description": "The deployment to put back" },
+                "target": { "type": "string" },
+                "pool": { "type": "string" },
+            }),
+            &["environment"],
+            false,
+        ),
+        tool(
             "lane_stop",
             "Stop a started lane: its services stop, its builds and containers' data stay; `lane_start` starts it again. Not the lane serving the main ports (`promote_lane` main first). POST /v1/lanes/{lane}/stop.",
             json!({
@@ -728,6 +776,14 @@ fn name_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         anyhow::bail!("`{key}` must be a plain name, got `{v}`");
     }
     Ok(v)
+}
+
+/// An optional plain name: absent or empty is `None`.
+fn opt_name<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args[key].as_str().filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(_) => name_arg(args, key).map(Some),
+    }
 }
 
 /// `gpus` as `--gpus` takes it (ADR-0114): a string `N[:MEMORY]` or a number.
@@ -1083,6 +1139,59 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
                 "lane_share" => format!("lane `{lane}` shared with {}", args["with"]),
                 _ => format!("{lane} serves the main ports"),
             })
+        }
+        "deploy" => {
+            let env = name_arg(args, "environment")?;
+            let (target, pool) = (opt_name(args, "target")?, opt_name(args, "pool")?);
+            let (f, d, head) = crate::deploycmd::deploy_head(file, env, target, pool)?;
+            let mut out = json!({
+                "pool": f.pool,
+                "target": f.target.name,
+                "deployment": d,
+            });
+            if head.dirty {
+                out["note"] = json!("changes not committed are not deployed");
+            }
+            if d.state == devstack_node::deploy::State::Held {
+                out["held"] = json!(format!(
+                    "waits for the user's confirmation: they run `devstack deploy confirm {}` on a terminal, or confirm it in the dashboard",
+                    d.id
+                ));
+            }
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
+        "deploy_status" => {
+            let env = opt_name(args, "environment")?;
+            let (target, pool) = (opt_name(args, "target")?, opt_name(args, "pool")?);
+            Ok(serde_json::to_string_pretty(&crate::deploycmd::status(
+                file, env, target, pool, 5,
+            )?)?)
+        }
+        "deploy_logs" => {
+            let id = arg_str(args, "id")?;
+            if !devstack_node::deploy::valid_id(id) {
+                anyhow::bail!("`id`: not a deployment id, got `{id}`");
+            }
+            let offset = args["offset"].as_u64().unwrap_or(0);
+            let (target, pool) = (opt_name(args, "target")?, opt_name(args, "pool")?);
+            let (_, log) = crate::deploycmd::logs(file, id, offset, target, pool)?;
+            Ok(serde_json::to_string_pretty(&log)?)
+        }
+        "rollback" => {
+            let env = name_arg(args, "environment")?;
+            let to = match args["to"].as_str().filter(|s| !s.is_empty()) {
+                Some(t) if !devstack_node::deploy::valid_id(t) => {
+                    anyhow::bail!("`to`: not a deployment id, got `{t}`")
+                }
+                t => t,
+            };
+            let (target, pool) = (opt_name(args, "target")?, opt_name(args, "pool")?);
+            let (f, d) = crate::deploycmd::rollback(file, env, to, target, pool)?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "pool": f.pool,
+                "target": f.target.name,
+                "deployment": d,
+            }))?)
         }
         "placement" => {
             let lane = name_arg(args, "lane")?;

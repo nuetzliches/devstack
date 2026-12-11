@@ -23,8 +23,14 @@ and listed with their assets on the
   members or tags environments and branch patterns, none by default. It
   carries a member's deploy of a pushed commit, the deployments, their
   logs, a confirmation of a held one and a rollback to the target, and
-  audits each. The target's API is in docs/pool.md, "Deploy targets"; the
-  commands and the dashboard follow (#701).
+  audits each. The target's API is in docs/pool.md, "Deploy targets" (#701).
+- `devstack deploy to <env>` deploys the tree's pushed HEAD to an
+  environment of its stack file through the deploy target a pool grants for
+  its repository, and follows the log; `deploy status`, `logs`, `confirm`
+  (a held one, by a person on a terminal only) and `rollback`. An admin sets
+  a pool's targets with `devstack pool targets`. The MCP server offers
+  `deploy`, `deploy_status`, `deploy_logs` and `rollback`, and no tool that
+  confirms. The dashboard follows (#701).
 
 ### Fixed
 

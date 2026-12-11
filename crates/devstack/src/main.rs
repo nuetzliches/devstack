@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 mod buildcmd;
 mod client;
+mod deploycmd;
 mod dispatch;
 mod doctor;
 mod envcmd;
@@ -363,6 +364,16 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<PoolAction>,
     },
+    /// Deploy this tree's pushed HEAD to an environment of the stack file,
+    /// through a deploy target a pool grants you; its deployments, logs,
+    /// confirmation and rollback.
+    Deploy {
+        /// Only this pool's targets.
+        #[arg(long)]
+        pool: Option<String>,
+        #[command(subcommand)]
+        action: DeployAction,
+    },
     /// Print the JSON Schema of the stack file (for editors).
     Schema,
     /// Is this machine ready for the stack? Docker, Compose, the tools the stack
@@ -563,6 +574,72 @@ enum PoolAction {
         /// The lane (its name, see `devstack lane list`).
         lane: String,
     },
+    /// The pool's deploy targets and who may deploy what through them.
+    /// Only an admin adds, changes or removes one.
+    Targets {
+        #[command(subcommand)]
+        action: Option<PoolTargetsAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PoolTargetsAction {
+    /// The pool's targets with their grants (the default).
+    List,
+    /// Add a target, or change the one of its name, from a JSON file:
+    /// `name`, `url`, `token`, `repository`, `environments`, `grants`. A
+    /// change without `token` keeps the one set.
+    Set { file: PathBuf },
+    /// Take a target off the pool.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum DeployAction {
+    /// Deploy this tree's HEAD to ENVIRONMENT. The remote must have it (only
+    /// a pushed commit is deployed); follows the log until it is live,
+    /// failed or held, and asks to confirm a held one on a terminal.
+    To {
+        environment: String,
+        /// The deploy target, when several serve this repository.
+        #[arg(long)]
+        target: Option<String>,
+        /// Return once the target took it.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// The environments you may deploy this repository to, and their last
+    /// deployments.
+    Status {
+        environment: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// A deployment's log.
+    Logs {
+        id: String,
+        #[arg(long)]
+        target: Option<String>,
+        /// Keep printing until it is done.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Let a held deployment go on. Asks on a terminal, and only there: a
+    /// confirmation is a person's, never a script's or an agent's.
+    Confirm {
+        id: String,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Put an earlier deployment of ENVIRONMENT back: the one before the
+    /// live one, or `--to` an id.
+    Rollback {
+        environment: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -688,6 +765,19 @@ enum NodeAction {
     /// environment, or prints how to enrol it.
     #[command(hide = true)]
     MockProvisioner(MockProvisionerArgs),
+    /// A deploy target without hosting, for trying `devstack deploy` on
+    /// one machine: it "deploys" by recording and prints each call.
+    #[command(hide = true)]
+    MockTarget {
+        #[arg(long, default_value = "127.0.0.1:4280")]
+        listen: String,
+        /// The bearer token it expects.
+        #[arg(long)]
+        token: Option<String>,
+        /// Environments whose deployments wait for a confirmation.
+        #[arg(long, value_delimiter = ',')]
+        hold: Vec<String>,
+    },
     /// Try a lane on a node without the daemon: lease, sync this repository,
     /// start it there, show its services until they are up (M2b; `devstack
     /// up --on` replaces it).
@@ -1060,6 +1150,7 @@ fn needs_stack_file(cmd: &Cmd) -> bool {
             | Cmd::Top { .. }
             | Cmd::Run { .. }
             | Cmd::Lane { .. }
+            | Cmd::Deploy { .. }
     )
 }
 
@@ -1132,6 +1223,7 @@ fn main() -> Result<()> {
         | Cmd::Top { .. }
         | Cmd::Run { .. }) => dispatch::services::run(&file, cmd),
         Cmd::Lane { action } => dispatch::lane::run(&file, action),
+        Cmd::Deploy { pool, action } => deploycmd::cli(&file, pool.as_deref(), action),
         cmd @ (Cmd::Node { .. } | Cmd::Join { .. } | Cmd::Pool { .. } | Cmd::Open { .. }) => {
             dispatch::pool::run(&file, cmd)
         }
