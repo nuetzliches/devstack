@@ -21,6 +21,7 @@
 //! - `GET /hub/pool/upstreams`: the MCP upstreams the pool names for its
 //!   members; `POST /hub/pool/upstreams` (one), `DELETE
 //!   /hub/pool/upstreams/{name}`: an admin's changes (ADR-0069 option B)
+//! - deploys and deploy targets (#701): in `deploys.rs`
 //!
 //! Each takes `?pool=<name>`; without it, the default pool.
 
@@ -33,7 +34,7 @@ use devstack_node::store::{Role, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-fn state() -> std::path::PathBuf {
+pub(crate) fn state() -> std::path::PathBuf {
     devstack_daemon::token::token_path()
         .parent()
         .expect("token path has a parent")
@@ -48,6 +49,11 @@ pub struct PoolQuery {
 }
 
 impl PoolQuery {
+    /// The pool named, or the default.
+    pub(crate) fn of(pool: Option<String>) -> Self {
+        Self { pool }
+    }
+
     fn name(&self) -> Result<String, MemberError> {
         let p = self
             .pool
@@ -91,7 +97,7 @@ pub async fn pools() -> Response {
     Json(list).into_response()
 }
 
-fn error(e: &MemberError) -> Response {
+pub(crate) fn error(e: &MemberError) -> Response {
     let (status, msg) = match e {
         // The coordinator's own answer, with its status: 403 for a member
         // who is no admin, 409 for the last admin, 404 for an unknown id.
@@ -115,7 +121,7 @@ fn error(e: &MemberError) -> Response {
 }
 
 /// Run a blocking call to the coordinator off the async runtime.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     q: &PoolQuery,
     f: impl FnOnce(&Local) -> Result<T, MemberError> + Send + 'static,
 ) -> Result<T, MemberError> {

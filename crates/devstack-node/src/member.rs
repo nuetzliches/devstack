@@ -235,6 +235,7 @@ pub fn resolve_on(state: &Path, on: &str) -> std::result::Result<(String, String
 }
 
 /// This machine's membership, in `dir`.
+#[derive(Clone)]
 pub struct Local {
     dir: PathBuf,
 }

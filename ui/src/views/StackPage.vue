@@ -27,6 +27,7 @@ import PathMenu from '@/components/PathMenu.vue';
 import PortGraph from '@/components/PortGraph.vue';
 import RestartBanner from '@/components/RestartBanner.vue';
 import ShiftHint from '@/components/ShiftHint.vue';
+import StackDeploy from '@/components/StackDeploy.vue';
 import StackFileBanner from '@/components/StackFileBanner.vue';
 import { refusedForPorts, runningHolders, shiftLabel } from '@/lib/shift';
 import StatusPill from '@/components/StatusPill.vue';
@@ -415,6 +416,8 @@ const singletons = computed(() => services.value.filter((s) => s.singleton));
         </table>
       </div>
     </section>
+
+    <StackDeploy v-if="stack.id && stack.entry && !stack.readOnly" :stack="stack.id" :lanes="lanes" />
 
     <PortGraph
       v-if="stack.id && !stack.foreign"

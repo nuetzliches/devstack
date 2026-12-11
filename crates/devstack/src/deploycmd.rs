@@ -8,54 +8,32 @@
 //! and nowhere else, and no MCP tool gives one.
 
 use anyhow::{Result, anyhow, bail};
-use devstack_node::deploy::{
-    self, Deployment, MemberDeploy, MemberRollback, MemberTarget, State, Target,
-};
+use devstack_node::deploy::{self, Deployment, MemberDeploy, MemberRollback, State, Target};
 use devstack_node::member::Local;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::IsTerminal as _;
 use std::path::Path;
 
 /// A target that serves this tree's repository, in the pool that grants it.
-pub struct Found {
-    pub pool: String,
-    pub local: Local,
-    pub target: MemberTarget,
+pub type Found = deploy::Serving;
+
+/// The pools this machine is in, narrowed to `pool`.
+fn pools(pool: Option<&str>) -> Vec<(String, Local)> {
+    let state = devstack_daemon::remote::state_dir();
+    devstack_node::member::pools(&state)
+        .into_iter()
+        .filter(|(name, _)| pool.is_none_or(|p| p == name))
+        .map(|(name, _)| {
+            let local = devstack_daemon::remote::local_member(&name);
+            (name, local)
+        })
+        .collect()
 }
 
 /// The targets of the pools this machine is in that serve the repository
 /// at `url`, narrowed to `env`, `target` and `pool` where given.
 fn find_all(url: &str, env: Option<&str>, target: Option<&str>, pool: Option<&str>) -> Vec<Found> {
-    let state = devstack_daemon::remote::state_dir();
-    let mut out = Vec::new();
-    for (name, _) in devstack_node::member::pools(&state) {
-        if pool.is_some_and(|p| p != name) {
-            continue;
-        }
-        let local = devstack_daemon::remote::local_member(&name);
-        let approved = local
-            .membership()
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.state == devstack_node::store::State::Approved);
-        if !approved {
-            continue;
-        }
-        for t in local.deploy_targets().unwrap_or_default() {
-            let serves =
-                devstack_node::skills::repo_matches(std::slice::from_ref(&t.repository), url)
-                    && target.is_none_or(|n| n == t.name)
-                    && env.is_none_or(|e| t.environments.iter().any(|x| x.name == e));
-            if serves {
-                out.push(Found {
-                    pool: name.clone(),
-                    local: devstack_daemon::remote::local_member(&name),
-                    target: t,
-                });
-            }
-        }
-    }
-    out
+    deploy::serving(pools(pool), url, env, target)
 }
 
 /// The one target that serves the repository at `url` (and `env`).
@@ -154,29 +132,8 @@ pub fn status(
     last: usize,
 ) -> Result<Value> {
     let url = url_of(stack_file)?;
-    let mut out = Vec::new();
-    for f in find_all(&url, env, target, pool) {
-        for e in f
-            .target
-            .environments
-            .iter()
-            .filter(|e| env.is_none_or(|x| x == e.name))
-        {
-            let deployments = match f.local.deployments(&f.target.name, &e.name) {
-                Ok(list) => json!(list.into_iter().take(last).collect::<Vec<_>>()),
-                Err(err) => json!({ "error": err.to_string() }),
-            };
-            out.push(json!({
-                "pool": f.pool,
-                "target": f.target.name,
-                "repository": f.target.repository,
-                "environment": e.name,
-                "refs": e.refs,
-                "deployments": deployments,
-            }));
-        }
-    }
-    Ok(Value::Array(out))
+    let all = find_all(&url, env, target, pool);
+    Ok(serde_json::to_value(deploy::status(&all, env, last))?)
 }
 
 /// The target for an action on a deployment id: the one that serves this
@@ -376,14 +333,9 @@ pub fn cli(stack_file: &Path, pool: Option<&str>, action: crate::DeployAction) -
             environment,
             target,
         } => {
-            let all = status(
-                stack_file,
-                environment.as_deref(),
-                target.as_deref(),
-                pool,
-                5,
-            )?;
-            let list = all.as_array().cloned().unwrap_or_default();
+            let url = url_of(stack_file)?;
+            let all = find_all(&url, environment.as_deref(), target.as_deref(), pool);
+            let list = deploy::status(&all, environment.as_deref(), 5);
             if list.is_empty() {
                 println!(
                     "no pool this machine is in grants you a deploy target for this repository"
@@ -393,25 +345,17 @@ pub fn cli(stack_file: &Path, pool: Option<&str>, action: crate::DeployAction) -
             for e in list {
                 println!(
                     "{} / {} (pool {}, branches {}):",
-                    e["target"].as_str().unwrap_or_default(),
-                    e["environment"].as_str().unwrap_or_default(),
-                    e["pool"].as_str().unwrap_or_default(),
-                    e["refs"]
-                        .as_array()
-                        .map(|r| r
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", "))
-                        .unwrap_or_default()
+                    e.target,
+                    e.environment,
+                    e.pool,
+                    e.refs.join(", ")
                 );
-                match serde_json::from_value::<Vec<Deployment>>(e["deployments"].clone()) {
-                    Ok(list) if list.is_empty() => println!("  nothing deployed yet"),
-                    Ok(list) => list.iter().for_each(|d| println!("  {}", line(d))),
-                    Err(_) => println!(
-                        "  {}",
-                        e["deployments"]["error"].as_str().unwrap_or("unknown")
-                    ),
+                if let Some(err) = &e.error {
+                    println!("  {err}");
+                } else if e.deployments.is_empty() {
+                    println!("  nothing deployed yet");
+                } else {
+                    e.deployments.iter().for_each(|d| println!("  {}", line(d)));
                 }
             }
             Ok(())

@@ -804,8 +804,9 @@ the same mock (`devstack_node::provision::mock`).
 
 ## Deploy targets
 
-> **In preparation (#701).** The coordinator, the commands and the MCP
-> tools are in; the dashboard follows.
+> **In preparation (#701).** The coordinator, the commands, the MCP tools
+> and the dashboard are in (a stack's page has a *Deploy* card; the pool's
+> *Admin* tab lists the targets); a reference target follows.
 
 ```sh
 devstack pool targets set shop-target.json   # an admin: the target and its grants
@@ -857,6 +858,11 @@ how it is isolated, and may run less than the stack file asks, never more.
 - **Audited:** every deploy, confirmation and rollback, and every change of
   a target or its grants, is in the audit log (`deploy`, `deploy-confirm`,
   `deploy-rollback`, `deploy-target`, `deploy-target-remove`).
+- **Live:** the event stream's `deploy` part changes for a member when a
+  target granted to them, or its grants, changes, and when the coordinator
+  carries a deploy, confirmation or rollback to one. A deployment's further
+  states are the target's: the dashboard asks for them every few seconds,
+  and only while one is under way.
 
 An admin names a target, its grants included, with `POST
 /v1/admin/deploy-targets` (a change without `token` keeps the one set,
@@ -1385,8 +1391,9 @@ Members never ask the coordinator on a timer
 Each member's hub (and a node agent) keeps one stream open to the
 coordinator, `GET /v1/events`, which names the parts of the pool that
 changed: `members`, `nodes`, `leases` (with whom lanes are shared),
-`upstreams`, `telemetry` and `skills` (the sets given to this member), each
-with a version. The hub reads a part when
+`upstreams`, `telemetry`, `skills` (the sets given to this member) and
+`deploy` (the deploy targets granted to this member, and what went to
+them), each with a version. The hub reads a part when
 its version is new to it: the guest lanes on this machine when leases or
 nodes changed, the MCP upstreams when they did; the dashboard reads what it
 shows of the pool then. A change reaches every member within about two

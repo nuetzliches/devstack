@@ -1164,6 +1164,66 @@ export type PoolUpstream = {
   auth: { kind: 'none' } | { kind: 'token' } | { kind: 'oauth'; client_id?: string; client_secret?: OauthClientSecret; scopes?: string[] };
 };
 
+/** Where a deployment is: as a candidate moves, plus `replaced` once a later one is live. */
+export type DeployState = 'queued' | 'building' | 'starting' | 'held' | 'live' | 'failed' | 'replaced';
+
+/** Who asked, as the pool names its members. */
+export type DeployRequester = { id: string; name: string };
+
+/** A deployment as its deploy target reports it. */
+export type Deployment = {
+  id: string;
+  environment: string;
+  commit: string;
+  ref: string;
+  state: DeployState;
+  /** Why it is held or failed. */
+  reason?: string;
+  requested_by: DeployRequester;
+  confirmed_by?: DeployRequester;
+  rollback_of?: string;
+  /** Unix seconds. */
+  created: number;
+  updated: number;
+};
+
+/** An environment a pool lets this member deploy the stack's repository to. */
+export type DeployEnvironment = {
+  pool: string;
+  target: string;
+  repository: string;
+  environment: string;
+  /** The branch patterns granted there. */
+  refs: string[];
+  /** The last ones, newest first. */
+  deployments: Deployment[];
+  error?: string;
+};
+
+/** `GET /hub/stacks/{id}/deploy`: what the tree would deploy, and where it may. */
+export type DeployOverview = {
+  /** HEAD, when the remote has it. */
+  head: { commit: string; branch: string; dirty: boolean } | null;
+  /** Why HEAD cannot be deployed. */
+  head_error: string | null;
+  /** The environments the stack file declares. */
+  declared: string[];
+  environments: DeployEnvironment[];
+};
+
+/** A part of a deployment's log. */
+export type DeployLog = { text: string; offset: number; done: boolean };
+
+/** A deploy target as an admin sees it (`GET /hub/pool/deploy-targets`): a token only as `true`. */
+export type DeployTarget = {
+  name: string;
+  url: string;
+  token?: string | boolean;
+  repository: string;
+  environments: string[];
+  grants?: { who: string[]; environments: string[]; refs: string[] }[];
+};
+
 /**
  * A filter on an upstream tool's result (`GET /hub/upstreams/filters`): the
  * hub runs `command` on each field at `paths` before an agent reads the

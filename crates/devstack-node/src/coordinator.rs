@@ -1271,6 +1271,9 @@ struct Inner {
     /// (ADR-0069 option B), its skill sets (ADR-0074) and its deploy
     /// targets (#701).
     upstreams: Mutex<()>,
+    /// Deploys, confirmations and rollbacks carried, by target, since the
+    /// coordinator started: what the members' `deploy` topic follows.
+    deploys: Mutex<HashMap<String, u64>>,
     /// The skill sets to fetch again, and whether a fetch runs (ADR-0074).
     skill_fetch: Mutex<SkillFetch>,
     /// The version of each part of the pool its members read (ADR-0073).
@@ -1824,7 +1827,41 @@ fn versions(s: &Inner) -> crate::events::Versions {
     // Every set; each member's stream tells the version of its own.
     let sets: Vec<crate::skills::SetView> = crate::skills::admin_view(&s.dir).sets;
     v.insert(events::SKILLS.into(), version(&sets));
+    // Every target and every deploy; each member's stream tells its own.
+    let targets: Vec<serde_json::Value> = crate::deploy::load(&s.dir)
+        .iter()
+        .map(crate::deploy::Target::redacted)
+        .collect();
+    v.insert(
+        events::DEPLOY.into(),
+        version(&(targets, s.deploys.lock().unwrap().clone())),
+    );
     v
+}
+
+/// The deploy part as one member sees it: the targets granted to them, and
+/// how often the coordinator carried something to each.
+fn deploy_version(s: &Inner, me: &Member) -> String {
+    let deploys = s.deploys.lock().unwrap();
+    let mine: Vec<(crate::deploy::MemberTarget, u64)> = crate::deploy::load(&s.dir)
+        .iter()
+        .filter_map(|t| t.for_member(&me.id, &me.tags))
+        .map(|t| {
+            let n = deploys.get(&t.name).copied().unwrap_or(0);
+            (t, n)
+        })
+        .collect();
+    crate::events::version(&mine)
+}
+
+/// The coordinator carried a deploy, confirmation or rollback to `target`:
+/// the members it grants hear of it.
+fn deployed(s: &Inner, target: &str) {
+    *s.deploys
+        .lock()
+        .unwrap()
+        .entry(target.to_string())
+        .or_default() += 1;
 }
 
 /// Count the versions again after each change a request made
@@ -1900,6 +1937,10 @@ async fn events(
             if now.contains_key(crate::events::SKILLS) {
                 let mine = crate::skills::for_member(&s.dir, &me.id, &me.tags);
                 now.insert(crate::events::SKILLS.into(), crate::events::version(&mine));
+            }
+            // The targets granted to this member, and what went to them.
+            if now.contains_key(crate::events::DEPLOY) {
+                now.insert(crate::events::DEPLOY.into(), deploy_version(&s, &me));
             }
             let topics: crate::events::Versions = now
                 .iter()
@@ -4155,6 +4196,7 @@ async fn deploy_create(
         requested_by: requester(&m),
     };
     let d = call_target(&t, move |c| c.deploy(&req)).await?;
+    deployed(&s, &name);
     let by = format!("{} ({})", m.id, m.name);
     s.store
         .record(
@@ -4285,6 +4327,7 @@ async fn deploy_confirm(
     let by = requester(&m);
     let did = d.id.clone();
     let done = call_target(&t, move |c| c.confirm(&did, &by)).await?;
+    deployed(&s, &name);
     s.store
         .record(
             &format!("{} ({})", m.id, m.name),
@@ -4328,6 +4371,7 @@ async fn deploy_rollback(
         requested_by: requester(&m),
     };
     let d = call_target(&t, move |c| c.rollback(&req)).await?;
+    deployed(&s, &name);
     s.store
         .record(
             &format!("{} ({})", m.id, m.name),
@@ -4493,6 +4537,7 @@ pub async fn serve_with(
         fingerprint: pki::fingerprint(&ca_pem)?,
         provisioner: options.provisioner,
         upstreams: Mutex::new(()),
+        deploys: Mutex::new(HashMap::new()),
         skill_fetch: Mutex::new(SkillFetch::default()),
         versions: tokio::sync::watch::Sender::new(crate::events::Versions::new()),
         recount: Arc::new(tokio::sync::Notify::new()),

@@ -12,6 +12,7 @@ import { sharedText } from '@/lib/gpus';
 import { usePool } from '@/stores/pool';
 import Icon from '@/components/icons/Icon.vue';
 import PoolUpstreams from '@/components/PoolUpstreams.vue';
+import PoolDeployTargets from '@/components/PoolDeployTargets.vue';
 import PoolSkills from '@/components/PoolSkills.vue';
 
 const pool = usePool();
@@ -107,6 +108,7 @@ watchEffect(() => {
       <div class="col">
         <PoolUpstreams />
         <PoolSkills />
+        <PoolDeployTargets />
 
       </div>
       <div class="col">

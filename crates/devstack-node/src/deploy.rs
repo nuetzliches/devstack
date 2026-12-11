@@ -582,6 +582,96 @@ impl Client {
     }
 }
 
+// ------------------------------------------------- the member's side: which
+
+/// A target that serves a repository, in the pool that grants it.
+pub struct Serving {
+    pub pool: String,
+    pub local: crate::member::Local,
+    pub target: MemberTarget,
+}
+
+/// Of `pools` (name and this machine's membership), the targets that serve
+/// the repository at `url`, narrowed to `env` and `target` where given.
+/// Pools this machine is not an approved member of are left out.
+pub fn serving(
+    pools: Vec<(String, crate::member::Local)>,
+    url: &str,
+    env: Option<&str>,
+    target: Option<&str>,
+) -> Vec<Serving> {
+    let mut out = Vec::new();
+    for (pool, local) in pools {
+        let approved = local
+            .membership()
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.state == crate::store::State::Approved);
+        if !approved {
+            continue;
+        }
+        let targets = local.deploy_targets().unwrap_or_default();
+        for t in targets {
+            let serves = crate::skills::repo_matches(std::slice::from_ref(&t.repository), url)
+                && target.is_none_or(|n| n == t.name)
+                && env.is_none_or(|e| t.environments.iter().any(|x| x.name == e));
+            if serves {
+                out.push(Serving {
+                    pool: pool.clone(),
+                    local: local.clone(),
+                    target: t,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// An environment a member may deploy to, with its last deployments, or why
+/// they could not be read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvStatus {
+    pub pool: String,
+    pub target: String,
+    pub repository: String,
+    pub environment: String,
+    /// The branch patterns granted there.
+    pub refs: Vec<String>,
+    #[serde(default)]
+    pub deployments: Vec<Deployment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The environments of `serving`, narrowed to `env`, each with at most
+/// `last` deployments, newest first.
+pub fn status(serving: &[Serving], env: Option<&str>, last: usize) -> Vec<EnvStatus> {
+    let mut out = Vec::new();
+    for s in serving {
+        for e in s
+            .target
+            .environments
+            .iter()
+            .filter(|e| env.is_none_or(|x| x == e.name))
+        {
+            let (deployments, error) = match s.local.deployments(&s.target.name, &e.name) {
+                Ok(list) => (list.into_iter().take(last).collect(), None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            };
+            out.push(EnvStatus {
+                pool: s.pool.clone(),
+                target: s.target.name.clone(),
+                repository: s.target.repository.clone(),
+                environment: e.name.clone(),
+                refs: e.refs.clone(),
+                deployments,
+                error,
+            });
+        }
+    }
+    out
+}
+
 pub mod tree {
     //! What a working tree deploys: its HEAD, if the remote has it. Read
     //! from the local refs only, as ADR-0088 reads ahead and behind:
