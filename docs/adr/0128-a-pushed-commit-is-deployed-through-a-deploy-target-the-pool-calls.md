@@ -3,7 +3,7 @@
 - **Status:** Accepted (card in #702; points 2 and 4-7 re-cut and approved again the same day; point 7 amended 2026-12-11); built
 - **Date:** 2026-12-11
 - **Deciders:** project owner
-- **Related:** [ADR-0003](0003-changes-flow-through-candidates.md) (candidates), [ADR-0013](0013-schema-changes-hold-promotion.md) (a held candidate), [ADR-0031](0031-a-coordinator-places-lanes.md) (the coordinator), [ADR-0033](0033-a-node-decides-what-runs-on-it.md) (who, which repositories), [ADR-0051](0051-a-pool-can-grow-by-nodes-a-provisioner-makes.md) (a service the coordinator calls), [ADR-0067](0067-a-change-at-runtime-says-who-made-it.md) (who did what), [ADR-0073](0073-a-pool-tells-its-members-what-changed-over-one-stream.md) (the event stream), [ADR-0088](0088-a-lane-shows-how-far-its-branch-is-ahead-and-behind.md) (local refs only), [ADR-0070](0070-a-review-card-comes-before-the-code-an-adr-records-what-was-built.md); issue #701, pull requests #702 to #706
+- **Related:** [ADR-0003](0003-changes-flow-through-candidates.md) (candidates), [ADR-0013](0013-schema-changes-hold-promotion.md) (a held candidate), [ADR-0031](0031-a-coordinator-places-lanes.md) (the coordinator), [ADR-0033](0033-a-node-decides-what-runs-on-it.md) (who, which repositories), [ADR-0051](0051-a-pool-can-grow-by-nodes-a-provisioner-makes.md) (a service the coordinator calls), [ADR-0067](0067-a-change-at-runtime-says-who-made-it.md) (who did what), [ADR-0073](0073-a-pool-tells-its-members-what-changed-over-one-stream.md) (the event stream), [ADR-0088](0088-a-lane-shows-how-far-its-branch-is-ahead-and-behind.md) (local refs only), [ADR-0070](0070-a-review-card-comes-before-the-code-an-adr-records-what-was-built.md); issue #701, pull requests #702 to #705 and #707
 
 ## Context
 
