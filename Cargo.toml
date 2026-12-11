@@ -106,7 +106,7 @@ tar = "0.4"
 hmac = "0.13"
 # WinRT toasts (ADR-0045); windows-sys has no WinRT.
 # ... and a program's icon through the shell's image factory (ADR-0046).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Data_Xml_Dom",
     "Foundation",
     "UI_Notifications",
