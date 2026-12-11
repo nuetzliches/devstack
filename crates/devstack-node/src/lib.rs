@@ -4,6 +4,7 @@
 pub mod confine;
 pub mod connpool;
 pub mod coordinator;
+pub mod deploy;
 pub mod egress;
 pub mod events;
 pub mod footprint;

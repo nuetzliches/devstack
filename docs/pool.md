@@ -802,6 +802,97 @@ see the alarm), can refuse (`--refuse <reason>`), fail deletions
 and deletion. The tests in `crates/devstack-node/tests/provision.rs` use
 the same mock (`devstack_node::provision::mock`).
 
+## Deploy targets
+
+> **In preparation (#701).** The coordinator keeps targets and grants and
+> carries deploys to them; the commands, MCP tools and the dashboard
+> follow.
+
+A pool can deploy a pushed commit to an environment (`staging`,
+`production`) through a **deploy target**: an HTTP service whoever hosts
+the environments runs (a control plane, or an adapter in front of an
+existing deploy pipeline). devstack carries the request; the target
+builds, checks and runs. The stack file says what an environment runs
+(`[environments.<name>]`, [stack-file.md](stack-file.md)); the pool says
+who may deploy where; the target decides where the deployment is built and
+how it is isolated, and may run less than the stack file asks, never more.
+
+- **A target is a root of trust**, as the provisioner is: whoever runs it
+  decides what runs in its environments. The coordinator calls it with a
+  bearer token it keeps; members never hold the hosting's credentials.
+- **It serves one repository** (`owner/name`) and the environments it
+  names.
+- **Grants, off by default:** each names members (an id, a tag, or `*`),
+  environments of the target (or `*`) and branch patterns (`main`,
+  `release/*`; `*` matches any text). Without a grant a member does not
+  see the target at all.
+- **Only a pushed commit:** a member names the full commit id and the
+  branch it is on. The target resolves both from a source it trusts
+  itself (its own access to the repository, or an image built from that
+  commit) and never takes a tree or an image from the member.
+- **A deployment moves as a candidate does:** `queued`, `building`,
+  `starting`, `held` (waits for a person: `confirm = true`, a change
+  `hold_if_changed` names), `live`, `failed`, and `replaced` once a later
+  one is live. Only a member who may deploy that branch there confirms a
+  held one. A rollback puts an earlier deployment back: any member granted
+  the environment may ask for one.
+- **Audited:** every deploy, confirmation and rollback, and every change of
+  a target or its grants, is in the audit log (`deploy`, `deploy-confirm`,
+  `deploy-rollback`, `deploy-target`, `deploy-target-remove`).
+
+An admin names a target, its grants included, with `POST
+/v1/admin/deploy-targets` (a change without `token` keeps the one set,
+`""` takes it away; `GET` shows it only as `true`):
+
+```json
+{
+  "name": "shop",
+  "url": "https://deploy.example.com/v1",
+  "token": "…",
+  "repository": "acme/shop",
+  "environments": ["staging", "production"],
+  "grants": [
+    { "who": ["team:dev"], "environments": ["staging"], "refs": ["*"] },
+    { "who": ["ops"], "environments": ["*"], "refs": ["main", "release/*"] }
+  ]
+}
+```
+
+`url` is `https://`, or `http://` on the coordinator's own loopback (an
+adapter beside it). Members use `GET /v1/deploy` (what is granted to them),
+`POST /v1/deploy/{target}` (`{environment, commit, ref}`),
+`GET /v1/deploy/{target}/deployments?environment=`,
+`GET …/deployments/{id}`, `GET …/deployments/{id}/log?offset=`,
+`POST …/deployments/{id}/confirm` and `POST /v1/deploy/{target}/rollback`
+(`{environment, to?}`). A target that cannot be reached, or refuses the
+coordinator's token, answers the member `502`; a refusal of its own
+(`4xx`) arrives as `409` with its text.
+
+### The deploy target's API
+
+The coordinator calls it with `Authorization: Bearer <token>`, paths
+relative to its `url`, JSON throughout, times in unix seconds.
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST /deployments` | `{repository, environment, commit, ref, requested_by: {id, name}}` | a deployment |
+| `GET /deployments?environment=` | | the environment's deployments, newest first |
+| `GET /deployments/{id}` | | a deployment |
+| `GET /deployments/{id}/log?offset=` | | `{text, offset, done}`: the log from `offset` (bytes), where the next part starts, and whether more comes |
+| `POST /deployments/{id}/confirm` | `{confirmed_by: {id, name}}` | the deployment, going on |
+| `POST /rollbacks` | `{repository, environment, to?, requested_by}` | the new deployment; without `to` the one before the live one |
+
+A deployment is `{id, environment, commit, ref, state, reason?,
+requested_by, confirmed_by?, rollback_of?, created, updated}`; `state` as
+above, `reason` why it is `held` or `failed`. `id` uses letters, digits,
+`-`, `_` and `.`. A target refuses what it will not do with a `4xx` and a
+sentence the member reads: a commit not on the branch, no image for it, a
+deployment that is not held.
+
+The tests in `crates/devstack-node/tests/deploy.rs` use a mock target
+(`devstack_node::deploy::mock`): it records every call, holds the
+environments it is told to, and checks the token.
+
 ## MCP upstreams for the members
 
 A pool can name the MCP servers its members work with
@@ -1307,7 +1398,7 @@ until it is approved.
 | The pools' skill sets on a member | in the hub's state: `pool-skills.json` (the sets as last read), `skills.json` (the user's choices and the lock of what it installed), `skill-store/` (archives by SHA-256) |
 | Skill sets on the coordinator | `skills.json` (the sets), `skills/<set>/` (manifest and archives of the last fetch), `skill-sources/` (folder sources); `DEVSTACK_SKILLS_GITHUB_TOKEN`, `DEVSTACK_SKILLS_REFRESH_SECRET` |
 | The pools' MCP upstreams on a member | in the hub's state: `pool-upstreams.json` (the lists as last got), the member's answers in `upstreams.toml` (`[[pool]]`) |
-| Coordinator | `DEVSTACK_COORDINATOR_DIR`; `members.json` (changed under `members.lock`), `audit.jsonl`, `telemetry.json`, `upstreams.json` (the MCP upstreams it names); `public-links.json` (the settings, the members' tunnels with their secrets, the records, readable by its user only), `cloudflare.token`; with a provisioner `provisioning.json` (the settings), `machines.json` (the machines asked for, until deleted), `provisioner.token` |
+| Coordinator | `DEVSTACK_COORDINATOR_DIR`; `members.json` (changed under `members.lock`), `audit.jsonl`, `telemetry.json`, `upstreams.json` (the MCP upstreams it names), `deploy-targets.json` (the deploy targets with their grants and tokens); `public-links.json` (the settings, the members' tunnels with their secrets, the records, readable by its user only), `cloudflare.token`; with a provisioner `provisioning.json` (the settings), `machines.json` (the machines asked for, until deleted), `provisioner.token` |
 | Node agent state (leases, mirrors, uploaded files per member, `policy.json`, `secret`) | `node/` beside its membership |
 | Ports | coordinator and node agent: as you choose (`--listen`); mutual TLS with the pool's CA |
 | Certificates | the pool's CA 20 years, the coordinator's server certificate 10, a member's 5; not renewed: when one expires, that member (for the CA, the pool) is set up again |
