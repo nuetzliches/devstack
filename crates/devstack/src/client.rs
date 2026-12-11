@@ -1921,8 +1921,12 @@ pub(crate) fn main_client(stack_file: &Path) -> Result<Client> {
 pub fn lane_list(stack_file: &Path) -> Result<()> {
     let c = main_client(stack_file)?;
     let lanes: Vec<Value> = serde_json::from_str(&c.get("/v1/lanes")?)?;
+    let left = left_by_gone_lanes(stack_file, &lanes);
     if lanes.is_empty() {
         println!("no lanes: this repository has no other worktree (`git worktree add` makes one)");
+        for l in left {
+            println!("  ! {l}");
+        }
         return Ok(());
     }
     // Whether a lane's work is on the base and nothing keeps it (#606).
@@ -2014,7 +2018,7 @@ pub fn lane_list(stack_file: &Path) -> Result<()> {
             l["path"].as_str().unwrap_or("")
         );
     }
-    for t in troubles {
+    for t in troubles.into_iter().chain(left) {
         println!("  ! {t}");
     }
     for h in hints {
@@ -2024,6 +2028,31 @@ pub fn lane_list(stack_file: &Path) -> Result<()> {
         println!("  (DONE: no base branch, neither origin/HEAD nor main or master)");
     }
     Ok(())
+}
+
+/// What gone lanes left on this machine and could not be removed (ADR-0038,
+/// amended 2026-12-10): the ledger's Compose projects of lanes `lanes` (the
+/// daemon's list) does not have, one line each. Empty when the ledger cannot
+/// be read: `lane prune` says so.
+fn left_by_gone_lanes(stack_file: &Path, lanes: &[Value]) -> Vec<String> {
+    let Ok(state) = state_dir(stack_file) else {
+        return Vec::new();
+    };
+    let main: Vec<String> = devstack_config::load(&daemon_file(stack_file))
+        .map(|s| s.compose.values().map(|c| c.project.clone()).collect())
+        .unwrap_or_default();
+    devstack_daemon::laneprojects::list(&state)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| !lanes.iter().any(|l| l["name"] == e.lane.as_str()))
+        .filter(|e| !main.contains(&e.project))
+        .map(|e| {
+            format!(
+                "{}: its worktree is gone, but its Compose project `{}` (its volumes too) is still here; `devstack lane prune` removes it",
+                e.lane, e.project
+            )
+        })
+        .collect()
 }
 
 /// A lane's `not_forwarded` (`["5353/udp"]`) as a line: `UDP port 5353 is
@@ -2230,11 +2259,48 @@ pub fn lane_stop(stack_file: &Path, name: &str) -> Result<()> {
     println!(
         "lane `{name}` stopped; `devstack lane start {name}` (or `devstack up` in its worktree) starts it again"
     );
+    // Its volumes stay for its next start (ADR-0030): said, with the way to
+    // throw them away, so that nobody wonders later what holds the disk.
+    let lane = lane_name_of(&c, name);
+    let kept: Vec<String> = devstack_config::load(&daemon_file(stack_file))
+        .map(|s| {
+            s.compose
+                .values()
+                .flat_map(|g| {
+                    devstack_daemon::laneprojects::volumes(&devstack_env::lane_project(
+                        &g.project, &lane,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !kept.is_empty() {
+        println!(
+            "its volumes stay for that start ({}); `devstack lane reset {lane}` throws them away",
+            kept.join(", ")
+        );
+    }
     let texts = lane_stop_texts(&c, name);
     if !texts.is_empty() {
         println!("\n{texts}");
     }
     Ok(())
+}
+
+/// The lane `name` names (its name or branch, as `lane list` shows them);
+/// `name` itself when the daemon's list has neither.
+fn lane_name_of(c: &Client, name: &str) -> String {
+    let lanes: Vec<Value> = c
+        .get("/v1/lanes")
+        .ok()
+        .and_then(|b| serde_json::from_str(&b).ok())
+        .unwrap_or_default();
+    lanes
+        .iter()
+        .find(|l| l["name"] == name || l["branch"] == name)
+        .and_then(|l| l["name"].as_str())
+        .unwrap_or(name)
+        .to_string()
 }
 
 /// The texts of the pools' `lane-stop` hooks that apply in the worktree of
@@ -2528,7 +2594,10 @@ pub fn lane_reset(stack_file: &Path, name: &str) -> Result<()> {
 }
 
 pub fn lane_prune(stack_file: &Path, older_than: Option<&str>, dry_run: bool) -> Result<()> {
-    let c = main_client(stack_file)?;
+    let state = state_dir(stack_file)?;
+    let Some(c) = Client::probe(&state)? else {
+        return lane_prune_here(stack_file, &state, older_than, dry_run);
+    };
     let (status, body) = c.call_raw(
         "POST",
         "/v1/lanes/prune",
@@ -2548,6 +2617,52 @@ pub fn lane_prune(stack_file: &Path, older_than: Option<&str>, dry_run: bool) ->
     if dry_run {
         println!("(dry run: nothing removed; without --dry-run these go)");
     }
+    Ok(())
+}
+
+/// `lane prune` while no daemon of the stack runs (ADR-0038, amended
+/// 2026-12-10): what gone lanes left on this machine needs only Docker, the
+/// stack file and the daemon's state; the kept lanes on pool nodes and the
+/// store (`--older-than`) wait for the daemon, and the output says so.
+fn lane_prune_here(
+    stack_file: &Path,
+    state: &Path,
+    older_than: Option<&str>,
+    dry_run: bool,
+) -> Result<()> {
+    let main_file = daemon_file(stack_file);
+    let main_file = std::path::absolute(&main_file)?;
+    let repo = main_file
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", main_file.display()))?;
+    let stack = devstack_config::load(&main_file)?;
+    let alive = devstack_daemon::lanes::alive_here(state, repo).map_err(|e| {
+        anyhow!(
+            "no daemon is running for this stack, and which of its lanes are still there cannot be told without it ({e}); start it with `devstack up`, then run `devstack lane prune` again"
+        )
+    })?;
+    let list: Vec<Value> = devstack_daemon::lanes::prune_here(state, repo, &stack, &alive, dry_run)
+        .iter()
+        .map(|p| serde_json::to_value(p).unwrap_or_default())
+        .collect();
+    if list.is_empty() {
+        println!(
+            "nothing to prune on this machine: every lane's Compose project belongs to a worktree"
+        );
+    } else {
+        print_pruned(&list, dry_run);
+        if dry_run {
+            println!("(dry run: nothing removed; without --dry-run these go)");
+        }
+    }
+    let store = if older_than.is_some() {
+        " and the store's unused entries (--older-than)"
+    } else {
+        ""
+    };
+    println!(
+        "no daemon runs for this stack: only this machine's Compose projects were checked; the kept lanes on pool nodes{store} are pruned once it runs (`devstack up`, then `devstack lane prune`)"
+    );
     Ok(())
 }
 

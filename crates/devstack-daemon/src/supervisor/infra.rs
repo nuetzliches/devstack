@@ -663,6 +663,23 @@ impl Supervisor {
                 }
                 return Ok(());
             }
+            // A lane's project goes into the ledger of the main tree's state
+            // (`<root>/lane-<lane>` is this lane's) before Compose makes
+            // anything of it, so a gone lane's volumes are found again.
+            if !self.lane.is_empty()
+                && let Some(root) = self.state_dir.parent()
+                && self.state_dir.file_name() == Some(format!("lane-{}", self.lane).as_ref())
+            {
+                crate::laneprojects::note(
+                    root,
+                    [crate::laneprojects::Entry {
+                        lane: self.lane.clone(),
+                        group: g.clone(),
+                        project: group.project.clone(),
+                        networks: group.networks.clone(),
+                    }],
+                );
+            }
             if let Err(e) = self.docker.up(&group, Duration::from_secs(300)) {
                 let msg = e.to_string();
                 self.emit(EventBody::Infra {

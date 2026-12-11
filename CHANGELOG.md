@@ -39,6 +39,22 @@ and listed with their assets on the
 
 ### Fixed
 
+- `devstack lane prune` finds the volumes of a gone lane that was stopped
+  before its worktree was removed: it no longer looks for them with
+  `docker compose ls`, which lists no project without containers, but in a
+  ledger of the lanes' Compose projects the daemon keeps. A removal that
+  failed while a gone lane was forgotten (Docker not running) is tried again
+  at the next daemon start and by `lane prune`, and `lane list` names what
+  is left. `lane prune` runs without a daemon too, for what gone lanes left
+  on this machine; `lane stop` names the volumes it keeps and `lane reset`
+  as the way to throw them away (ADR-0038, amended). A gone lane that had
+  only volumes left before this release is not found: `docker volume ls
+  --filter label=com.docker.compose.project=<project>-<lane>` lists them.
+- Removing a lane's data (a gone lane, `lane reset`, a profile with fresh
+  data) reports a volume that another container still uses instead of
+  saying it went: Compose ends `down --volumes` with success while such a
+  volume stays.
+
 - A link to a lane opens its stack in the sidebar when it was folded, so the
   highlighted lane is in sight. A stack folded again while the lane shows
   stays folded across its tabs.

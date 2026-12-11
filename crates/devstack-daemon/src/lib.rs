@@ -11,6 +11,7 @@ pub mod external;
 pub mod health;
 pub mod idle;
 pub mod journal;
+pub mod laneprojects;
 pub mod lanes;
 pub mod leftover;
 pub mod logfiles;

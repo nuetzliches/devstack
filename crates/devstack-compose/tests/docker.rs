@@ -136,3 +136,56 @@ fn a_built_container_runs_its_changed_sources_after_build_and_recreate() {
     );
     assert!(rebuilt.contains("second-answer"), "{rebuilt}");
 }
+
+/// `remove` says when a volume stays: Compose ends `down --volumes` with
+/// success while another container still uses one, and a caller that took
+/// that for gone forgot a lane's data that was still there.
+#[test]
+#[ignore = "needs Docker with Linux containers: DEVSTACK_DOCKER_TESTS=1, --include-ignored"]
+fn remove_fails_while_a_volume_is_still_in_use() {
+    if std::env::var("DEVSTACK_DOCKER_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipped: set DEVSTACK_DOCKER_TESTS=1");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("compose.yml"),
+        "services:\n  db:\n    image: alpine:3\n    command: [\"sleep\", \"infinity\"]\n    volumes: [\"data:/data\"]\nvolumes:\n  data:\n",
+    )
+    .unwrap();
+    let project = format!("devstack-kept-{}", std::process::id());
+    let g = Group {
+        name: "app".into(),
+        project: project.clone(),
+        files: vec![dir.path().join("compose.yml")],
+        env_files: Vec::new(),
+        networks: Vec::new(),
+        services: vec!["db".into()],
+        dir: dir.path().into(),
+        env: Default::default(),
+    };
+    let docker = Docker::default();
+    let volume = format!("{project}_data");
+    let blocker = format!("{project}-blocker");
+    let docker_cli = |args: &[&str]| {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    docker.up(&g, Duration::from_secs(60)).unwrap();
+    // Someone else's container holds the volume.
+    let mount = format!("{volume}:/d");
+    let held = docker_cli(&[
+        "run", "-d", "--name", &blocker, "-v", &mount, "alpine:3", "sleep", "infinity",
+    ]);
+    let kept = docker.remove(&g);
+    let _ = docker_cli(&["rm", "-f", &blocker]);
+    let gone = docker.remove(&g);
+    assert!(held.status.success(), "{held:?}");
+    let e = kept
+        .expect_err("a volume in use is not removed")
+        .to_string();
+    assert!(e.contains(&volume), "{e}");
+    gone.unwrap();
+}
