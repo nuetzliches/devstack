@@ -5016,7 +5016,16 @@ KEY = {{ secret = \"a/b\" }}
         ]);
         let wt = dir.join("wt");
         g(&["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()]);
-        (repo, wt)
+        // As git lists it, as the daemon remembers it: a temporary directory
+        // can be spelled otherwise (a Windows short name, macOS's `/var` for
+        // `/private/var`), which nothing resolves once the directory is gone.
+        let listed =
+            parse_worktrees(&g(&["worktree", "list", "--porcelain"]).replace("\r\n", "\n"))
+                .into_iter()
+                .map(|w| w.path)
+                .find(|p| same_tree(p, &wt))
+                .unwrap();
+        (repo, listed)
     }
 
     fn remembered(root: &Path, lanes: &[(&str, &Path)]) {
