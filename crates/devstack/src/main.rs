@@ -765,6 +765,18 @@ enum NodeAction {
     /// environment, or prints how to enrol it.
     #[command(hide = true)]
     MockProvisioner(MockProvisionerArgs),
+    /// A deploy target in front of a deploy pipeline you have: per
+    /// environment it runs your command (a script that pulls the image built
+    /// for the commit, a workflow trigger) and reports its output and end,
+    /// for a pool's members to deploy a pushed commit (`devstack deploy`).
+    /// Its file names the repository, the environments, their commands and
+    /// whether each waits for a confirmation (docs/pool.md, "Deploy
+    /// targets").
+    DeployTarget {
+        /// Its TOML file.
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// A deploy target without hosting, for trying `devstack deploy` on
     /// one machine: it "deploys" by recording and prints each call.
     #[command(hide = true)]

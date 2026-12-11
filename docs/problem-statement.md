@@ -118,7 +118,9 @@ lifecycle at once, and its state is not inspectable.
 
 ### Non-goals
 
-- Production deployment. devstack is for one developer machine.
+- Hosting. devstack carries a pushed commit into an environment through a
+  deploy target the pool calls (ADR-0128); building, running and isolating
+  it are the target's, and an environment keeps running without devstack.
 - Replacing Docker Compose or Kubernetes.
 - Language plugins beyond what the first downstream stack needs (.NET, Node).
   The stack file stays command-based, so other toolchains work without plugins.

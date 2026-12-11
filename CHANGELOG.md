@@ -36,6 +36,12 @@ and listed with their assets on the
   last deployments and logs, and Deploy, Confirm (a held one) and Roll back.
   The pool's *Admin* tab lists the deploy targets and their grants, to add,
   change or remove. The pool's event stream has a `deploy` part (#701).
+- `devstack node deploy-target --config <file>`: a deploy target in front of
+  a pipeline that exists already. Per environment it runs your command with
+  the commit, branch and environment, one at a time, holds where `confirm`
+  says so, rolls back by running it with the earlier commit, and keeps its
+  deployments and logs (docs/pool.md, "A deploy target in front of your
+  pipeline"; ADR-0128, #701).
 
 ### Fixed
 

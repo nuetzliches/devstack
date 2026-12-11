@@ -102,6 +102,23 @@ fn node(file: &Path, action: NodeAction) -> Result<()> {
             a.token,
             a.exec,
         ),
+        NodeAction::DeployTarget { config } => {
+            let c = devstack_node::deployadapter::Config::load(&config)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "deploy target for `{}` on {} ({}); Ctrl+C ends it",
+                c.repository,
+                c.listen,
+                c.environments
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            tokio::runtime::Runtime::new()?
+                .block_on(devstack_node::deployadapter::serve(c))
+                .map_err(|e| anyhow::anyhow!(e))
+        }
         NodeAction::MockTarget {
             listen,
             token,

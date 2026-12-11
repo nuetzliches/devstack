@@ -243,6 +243,7 @@ Every command and flag: `devstack --help`, `devstack <command> --help`.
 | `devstack deploy to <env> [--target] [--no-wait]`, `status [<env>]`, `logs <id> [--follow]`, `confirm <id>`, `rollback <env> [--to <id>]` | this tree's pushed HEAD to an environment of the stack file, through a deploy target a pool grants you; a held deployment is confirmed by a person on a terminal ([pool.md](docs/pool.md#deploy-targets)) |
 | `devstack pool targets [list\|set <file>\|remove <name>]` | a pool's deploy targets and their grants; only an admin changes them |
 | `devstack node init\|serve\|fingerprint\|agent` | run a pool's coordinator or a node agent ([pool.md](docs/pool.md)) |
+| `devstack node deploy-target --config <file>` | a deploy target in front of your deploy pipeline: runs your command per environment ([pool.md](docs/pool.md#a-deploy-target-in-front-of-your-pipeline)) |
 | `devstack node members [approve\|remove\|role\|tags\|node\|policy]` | administer a pool on its coordinator; `node <id> on\|off` grants a member to run the pool's lanes |
 | `devstack update [--check] [--version <v>]`, `self uninstall [--with-coordinator]` | install a newer release (or only say whether one exists) and move the hub onto it; remove devstack for this user (its pool memberships go too; a coordinator kept in the per-user state only with `--with-coordinator`) |
 
