@@ -323,3 +323,63 @@ fn a_target_that_refuses_the_coordinator_is_the_pools_problem() {
             .any(|e| e.action == "deploy")
     );
 }
+
+/// Security review before 0.59.0: a branch a shell would read (S1), a URL
+/// whose host is not the loopback it starts like (S5), a targets file that
+/// cannot be read (code review, finding 5), and who may read it (S2).
+#[test]
+fn what_reaches_a_target_or_its_file_is_checked() {
+    let c = tempfile::tempdir().unwrap();
+    let (url, fp) = coordinator(c.path());
+    let ad = tempfile::tempdir().unwrap();
+    let (admin, admin_id) = member(c.path(), &url, &fp, ad.path(), "lead-pc", Role::Admin, &[]);
+    let target = Mock::start(Behaviour::default());
+    let grant = vec![Grant {
+        who: vec![admin_id],
+        environments: vec!["*".into()],
+        refs: vec!["*".into()],
+    }];
+    // S5: the token would go to deploy.example.com, in clear.
+    assert_eq!(
+        status(admin.admin_deploy_target_put(&shop(
+            "http://localhost:1@deploy.example.com/",
+            grant.clone()
+        ))),
+        400
+    );
+    admin
+        .admin_deploy_target_put(&shop(&target.url, grant.clone()))
+        .unwrap();
+    // S2: the tokens are the coordinator user's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(c.path().join("deploy-targets.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+    // S1: granted `*`, and still refused: `&` would run in a batch file.
+    for bad in ["x&calc", "a|b", "%PATH%", "$(id)", "a\"b", "a;b", "a<b"] {
+        assert_eq!(
+            status(admin.deploy("shop", &deploy("staging", COMMIT, bad))),
+            400,
+            "{bad}"
+        );
+    }
+    assert!(target.seen().deploys.is_empty());
+    admin
+        .deploy("shop", &deploy("staging", COMMIT, "release/1.2+hotfix"))
+        .unwrap();
+    // Finding 5: an unreadable file is not written over.
+    std::fs::write(c.path().join("deploy-targets.json"), "{ broken").unwrap();
+    assert_eq!(
+        status(admin.admin_deploy_target_put(&shop(&target.url, grant))),
+        400
+    );
+    assert_eq!(
+        std::fs::read_to_string(c.path().join("deploy-targets.json")).unwrap(),
+        "{ broken"
+    );
+}

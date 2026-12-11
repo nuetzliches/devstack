@@ -4197,21 +4197,28 @@ async fn deploy_create(
     };
     let d = call_target(&t, move |c| c.deploy(&req)).await?;
     deployed(&s, &name);
-    let by = format!("{} ({})", m.id, m.name);
-    s.store
-        .record(
-            &by,
-            "deploy",
-            &m.id,
-            Some(format!(
-                "{name} {} {branch} {} -> {}",
-                r.environment,
-                short(&r.commit),
-                d.id
-            )),
-        )
-        .map_err(store_err)?;
+    audit(
+        &s,
+        &m,
+        "deploy",
+        format!(
+            "{name} {} {branch} {} -> {}",
+            r.environment,
+            short(&r.commit),
+            d.id
+        ),
+    );
     Ok(Json(d))
+}
+
+/// Record what the coordinator carried to a target. The target took it
+/// already: a record that cannot be written is logged, never answered as a
+/// failure, or the member would ask again and deploy twice.
+fn audit(s: &Inner, m: &Member, action: &str, detail: String) {
+    let by = format!("{} ({})", m.id, m.name);
+    if let Err(e) = s.store.record(&by, action, &m.id, Some(detail.clone())) {
+        eprintln!("coordinator: audit `{action}` ({detail}) not written: {e}");
+    }
 }
 
 #[derive(Deserialize)]
@@ -4328,14 +4335,12 @@ async fn deploy_confirm(
     let did = d.id.clone();
     let done = call_target(&t, move |c| c.confirm(&did, &by)).await?;
     deployed(&s, &name);
-    s.store
-        .record(
-            &format!("{} ({})", m.id, m.name),
-            "deploy-confirm",
-            &m.id,
-            Some(format!("{name} {} {}", d.environment, d.id)),
-        )
-        .map_err(store_err)?;
+    audit(
+        &s,
+        &m,
+        "deploy-confirm",
+        format!("{name} {} {}", d.environment, d.id),
+    );
     Ok(Json(done))
 }
 
@@ -4372,19 +4377,17 @@ async fn deploy_rollback(
     };
     let d = call_target(&t, move |c| c.rollback(&req)).await?;
     deployed(&s, &name);
-    s.store
-        .record(
-            &format!("{} ({})", m.id, m.name),
-            "deploy-rollback",
-            &m.id,
-            Some(format!(
-                "{name} {} -> {} ({})",
-                r.environment,
-                d.id,
-                short(&d.commit)
-            )),
-        )
-        .map_err(store_err)?;
+    audit(
+        &s,
+        &m,
+        "deploy-rollback",
+        format!(
+            "{name} {} -> {} ({})",
+            r.environment,
+            d.id,
+            short(&d.commit)
+        ),
+    );
     Ok(Json(d))
 }
 

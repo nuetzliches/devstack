@@ -943,7 +943,13 @@ confirm = true                    # every deploy waits for a member's confirmati
   `DEVSTACK_DEPLOY_ID`, `_COMMIT`, `_REF`, `_ENVIRONMENT`, `_REPOSITORY`,
   `_REQUESTED_BY` and, for a rollback, `_ROLLBACK_OF`. Exit 0 is `live`;
   anything else `failed`, with the exit status as the reason. What it
-  prints is the deployment's log.
+  prints is the deployment's log. The values are plain: a branch is
+  letters, digits and `. _ - + / @` (the pool refuses others), a name
+  letters, digits, space and `. _ -`. Quote them in your script all the
+  same, and never pass one to `eval`.
+- Deployments of an environment run one after the other, in the order they
+  came; a held one is let go once, however many confirm it at the same
+  time.
 - **It must resolve the commit itself**: pull the image your CI built and
   tagged with that commit, or check it out from your own clone. Never trust
   more than the id.

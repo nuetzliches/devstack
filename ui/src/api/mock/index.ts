@@ -1045,7 +1045,8 @@ export class MockTransport implements Transport {
     if (rest === '/deploy' && method === 'GET') return json(200, deployOverview(stack.view.name === 'shop'));
     if (rest === '/deploy' && method === 'POST') {
       await sleep(400);
-      const r = deployCreate(String((body as { environment?: string } | undefined)?.environment ?? ''));
+      const b = body as { environment?: string; commit?: string } | undefined;
+      const r = deployCreate(String(b?.environment ?? ''), b?.commit);
       return json(r.status, r.body);
     }
 
