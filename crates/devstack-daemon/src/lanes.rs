@@ -599,6 +599,128 @@ fn among(files: &str, path: &Path) -> bool {
     files.split(',').any(|f| norm(f.trim()).starts_with(&want))
 }
 
+/// What the lanes of the repository at `repo` (its daemon's state directory
+/// `root`) leave on this machine that no lane of `alive` needs: the Compose
+/// projects, with their volumes and networks, of the lanes that are gone.
+/// With `dry_run` only said. Shared by the daemon's `prune` and by `devstack
+/// lane prune` without a daemon.
+///
+/// A project is a gone lane's only when this repository's lanes made it
+/// (ADR-0038, amended 2026-12-10): its entry in [`crate::laneprojects`], or a
+/// project `docker compose ls` lists with its lane overlay under `root` (one
+/// made before the ledger was). Another repository's project of the same
+/// prefix is never touched.
+pub fn prune_here(
+    root: &Path,
+    repo: &Path,
+    stack: &devstack_config::Stack,
+    alive: &BTreeSet<String>,
+    dry_run: bool,
+) -> Vec<Pruned> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let entries = match crate::laneprojects::list(root) {
+        Ok(e) => e,
+        Err(e) => {
+            out.push(Pruned {
+                place: "this machine".into(),
+                lane: "?".into(),
+                bytes: None,
+                why: "the ledger of the lanes' Compose projects cannot be read".into(),
+                removed: false,
+                error: Some(e),
+            });
+            Vec::new()
+        }
+    };
+    let gone = |e: &crate::laneprojects::Entry| {
+        !alive.contains(&e.lane) && !stack.compose.values().any(|c| c.project == e.project)
+    };
+    for e in entries.into_iter().filter(gone) {
+        seen.insert(e.project.clone());
+        out.push(prune_one(root, repo, &e, dry_run));
+    }
+    // A project made before the ledger: found while it has containers.
+    for (p, files) in compose_projects() {
+        if seen.contains(&p) {
+            continue;
+        }
+        for (g, cfg) in &stack.compose {
+            let Some(lane) = p.strip_prefix(&format!("{}-", cfg.project)) else {
+                continue;
+            };
+            if lane.is_empty() || alive.contains(lane) {
+                continue;
+            }
+            // Only a lane of this repository: its overlay is in this
+            // repository's lane state.
+            if !among(&files, &root.join(format!("lane-{lane}"))) {
+                continue;
+            }
+            // Another group's project that starts the same (`app` and
+            // `app-tools`) is not a lane's.
+            if stack.compose.values().any(|c| c.project == p) {
+                continue;
+            }
+            let e = crate::laneprojects::Entry {
+                lane: lane.to_string(),
+                group: g.clone(),
+                project: p.clone(),
+                networks: cfg.networks.iter().map(|n| format!("{n}-{lane}")).collect(),
+            };
+            seen.insert(p.clone());
+            out.push(prune_one(root, repo, &e, dry_run));
+            break;
+        }
+    }
+    out
+}
+
+fn prune_one(root: &Path, repo: &Path, e: &crate::laneprojects::Entry, dry_run: bool) -> Pruned {
+    let mut removed = false;
+    let mut error = None;
+    if !dry_run {
+        match crate::laneprojects::remove(root, repo, e) {
+            Ok(()) => removed = true,
+            Err(err) => error = Some(err),
+        }
+    }
+    Pruned {
+        place: "this machine".into(),
+        lane: e.lane.clone(),
+        bytes: None,
+        why: format!(
+            "its worktree is gone (compose project `{}`, its volumes too)",
+            e.project
+        ),
+        removed,
+        error,
+    }
+}
+
+/// The lanes of the repository whose daemon's state directory is `root`
+/// that are still there, for `lane prune` without a daemon: those the
+/// daemon remembers (`lanes.json`) whose worktree git still lists, also one
+/// listed without its directory (the daemon gives such a one a while). A
+/// lane the daemon no longer remembers is gone: it forgot it. `Err` when
+/// that cannot be told (the file or git does not answer): then nothing may
+/// be taken for gone.
+pub fn alive_here(root: &Path, repo: &Path) -> Result<BTreeSet<String>, String> {
+    let path = root.join("lanes.json");
+    // No file is no answer either: the lanes it would name may still run.
+    let remembered: Vec<LaneEntry> = std::fs::read(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display())))?;
+    let text = git(repo, &["worktree", "list", "--porcelain"])
+        .map_err(|e| format!("git worktree list: {e}"))?;
+    let trees = parse_worktrees(&text.replace("\r\n", "\n"));
+    Ok(remembered
+        .into_iter()
+        .filter(|l| trees.iter().any(|w| same_tree(&w.path, &l.path)))
+        .map(|l| l.name)
+        .collect())
+}
+
 /// `Feature/Agent 12` -> `feature-agent-12`; `main` is the main working tree's.
 pub fn lane_name(s: &str) -> String {
     let mut out = String::new();
@@ -1064,9 +1186,45 @@ impl Lanes {
         self.root_state.join(format!("lane-{name}"))
     }
 
+    /// Every lane of `names` has its Compose projects in the ledger, so
+    /// that what it leaves can be found once it is gone.
+    fn note_projects<'a>(&self, names: impl IntoIterator<Item = &'a String>) {
+        let entries: Vec<_> = names
+            .into_iter()
+            .flat_map(|n| crate::laneprojects::entries_for(&self.main.stack(), n))
+            .collect();
+        crate::laneprojects::note(&self.root_state, entries);
+    }
+
+    /// Try again what a gone lane left here and could not be removed then
+    /// (Docker did not answer, say): the ledger's projects of lanes this
+    /// daemon does not know. In the background: Docker may be slow to start.
+    fn retry_gone(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let known: BTreeSet<String> = me.known.lock().unwrap().keys().cloned().collect();
+            let Ok(entries) = crate::laneprojects::list(&me.root_state) else {
+                return;
+            };
+            let stack = me.main.stack();
+            for e in entries {
+                if known.contains(&e.lane) || stack.compose.values().any(|c| c.project == e.project)
+                {
+                    continue;
+                }
+                let r = crate::laneprojects::remove(&me.root_state, &me.main.repo, &e);
+                crate::diag::info(
+                    "lane_infra_retried",
+                    serde_json::json!({ "lane": e.lane, "project": e.project, "error": r.err() }),
+                );
+            }
+        });
+    }
+
     /// Written whole to a temporary file and renamed into place, from the
     /// map under its lock: never half a file, never an older snapshot.
     fn save(&self, known: &BTreeMap<String, Known>) {
+        self.note_projects(known.keys());
         let entries: Vec<&LaneEntry> = known.values().map(|k| &k.entry).collect();
         let Ok(text) = serde_json::to_vec_pretty(&entries) else {
             return;
@@ -1148,6 +1306,13 @@ impl Lanes {
             let known: BTreeSet<String> = me.known.lock().unwrap().keys().cloned().collect();
             sweep_state_dirs(&me.root_state, &known);
         }
+        // Lanes known from before the ledger was get their entries; what a
+        // gone lane left and could not be removed then is tried again.
+        {
+            let known = me.known.lock().unwrap();
+            me.note_projects(known.keys());
+        }
+        me.retry_gone();
         // The main tree keeps the builds of the started lanes when it prunes.
         let weak = Arc::downgrade(&me);
         me.main.set_lane_pins(Box::new(move |service| {
@@ -2030,58 +2195,14 @@ impl Lanes {
     /// used for that long. With `dry_run` only said.
     pub fn prune(&self, older_than: Option<std::time::Duration>, dry_run: bool) -> Vec<Pruned> {
         let known: BTreeSet<String> = self.known.lock().unwrap().keys().cloned().collect();
-        let mut out = Vec::new();
-        // This machine: `<project>-<lane>` of a lane no worktree has.
-        let projects = compose_projects();
-        for (g, cfg) in &self.main.stack().compose {
-            let prefix = format!("{}-", cfg.project);
-            for (p, files) in &projects {
-                let Some(lane) = p.strip_prefix(&prefix) else {
-                    continue;
-                };
-                if lane.is_empty() || known.contains(lane) {
-                    continue;
-                }
-                // Only a lane of this repository: its overlay is in this
-                // repository's lane state. Another repository's project of
-                // the same prefix is not touched.
-                if !among(files, &self.state_dir(lane)) {
-                    continue;
-                }
-                // Another group's project that starts the same (`app` and
-                // `app-tools`) is not a lane's.
-                if self.main.stack().compose.values().any(|c| c.project == *p) {
-                    continue;
-                }
-                let mut removed = false;
-                let mut error = None;
-                if !dry_run {
-                    let group = devstack_compose::Group {
-                        name: g.clone(),
-                        project: p.clone(),
-                        files: Vec::new(),
-                        env_files: Vec::new(),
-                        networks: cfg.networks.iter().map(|n| format!("{n}-{lane}")).collect(),
-                        services: Vec::new(),
-                        dir: self.main.repo.clone(),
-                        // No files: nothing for `DEVSTACK_PORT_*` or `DEVSTACK_LANE*` to fill in.
-                        env: Default::default(),
-                    };
-                    match devstack_compose::Docker::default().remove(&group) {
-                        Ok(()) => removed = true,
-                        Err(e) => error = Some(e.to_string()),
-                    }
-                }
-                out.push(Pruned {
-                    place: "this machine".into(),
-                    lane: lane.to_string(),
-                    bytes: None,
-                    why: format!("its worktree is gone (compose project `{p}`)"),
-                    removed,
-                    error,
-                });
-            }
-        }
+        // This machine: the Compose projects of lanes no worktree has.
+        let mut out = prune_here(
+            &self.root_state,
+            &self.main.repo,
+            &self.main.stack(),
+            &known,
+            dry_run,
+        );
         // The nodes of every pool this machine is in.
         let repo = self.main.stack().stack.name.clone();
         let now = crate::state::now_ms() as u64 / 1000;
@@ -2197,27 +2318,26 @@ impl Lanes {
     /// by its name alone.
     /// Remove the lane's Compose projects here: `Err` names the groups
     /// whose removal failed (their containers or volumes are still there).
+    /// A removed project leaves the ledger of lane projects; one whose
+    /// removal failed stays in it, for the next daemon start and `lane
+    /// prune` to try again.
     fn remove_infra(&self, name: &str) -> Result<(), String> {
-        let docker = devstack_compose::Docker::default();
+        let mut entries = crate::laneprojects::entries_for(&self.main.stack(), name);
+        // What the lane's own stack file started (a branch may name other
+        // groups), as its start noted it.
+        for e in crate::laneprojects::list(&self.root_state).unwrap_or_default() {
+            if e.lane == name && !entries.iter().any(|x| x.project == e.project) {
+                entries.push(e);
+            }
+        }
         let mut failed = Vec::new();
-        for (g, cfg) in &self.main.stack().compose {
-            let group = devstack_compose::Group {
-                name: g.clone(),
-                project: format!("{}-{name}", cfg.project),
-                files: Vec::new(),
-                env_files: Vec::new(),
-                networks: cfg.networks.iter().map(|n| format!("{n}-{name}")).collect(),
-                services: Vec::new(),
-                dir: self.main.repo.clone(),
-                // No files: nothing for `DEVSTACK_PORT_*` or `DEVSTACK_LANE*` to fill in.
-                env: Default::default(),
-            };
-            if let Err(e) = docker.remove(&group) {
+        for e in &entries {
+            if let Err(err) = crate::laneprojects::remove(&self.root_state, &self.main.repo, e) {
                 crate::diag::warn(
                     "lane_infra_not_removed",
-                    serde_json::json!({ "lane": name, "group": g, "error": e.to_string() }),
+                    serde_json::json!({ "lane": name, "group": e.group, "error": err }),
                 );
-                failed.push(format!("{g}: {e}"));
+                failed.push(format!("{}: {err}", e.group));
             }
         }
         if failed.is_empty() {
@@ -4875,5 +4995,97 @@ KEY = {{ secret = \"a/b\" }}
         );
         done.join().unwrap();
         lanes.main.close();
+    }
+
+    /// A git repository with a commit and the worktree `wt` beside it.
+    fn repo_with_worktree(dir: &Path) -> (PathBuf, PathBuf) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| git(&repo, args).unwrap();
+        g(&["init", "-q"]);
+        g(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let wt = dir.join("wt");
+        g(&["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()]);
+        (repo, wt)
+    }
+
+    fn remembered(root: &Path, lanes: &[(&str, &Path)]) {
+        std::fs::create_dir_all(root).unwrap();
+        let entries: Vec<LaneEntry> = lanes
+            .iter()
+            .enumerate()
+            .map(|(i, (name, path))| LaneEntry {
+                name: name.to_string(),
+                path: path.to_path_buf(),
+                number: i as u16 + 1,
+            })
+            .collect();
+        std::fs::write(
+            root.join("lanes.json"),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn without_a_daemon_a_lane_is_there_while_git_lists_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = repo_with_worktree(dir.path());
+        let root = repo.join(".devstack");
+        // Nothing the daemon remembers: no answer, so nothing is gone.
+        assert!(alive_here(&root, &repo).is_err());
+        remembered(&root, &[("wt", &wt), ("gone", &dir.path().join("gone"))]);
+        assert_eq!(
+            alive_here(&root, &repo).unwrap(),
+            BTreeSet::from(["wt".to_string()])
+        );
+        // Listed by git without its directory: still there (the daemon
+        // gives such a one a while before it forgets it).
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert_eq!(
+            alive_here(&root, &repo).unwrap(),
+            BTreeSet::from(["wt".to_string()])
+        );
+        std::fs::write(root.join("lanes.json"), "not json").unwrap();
+        assert!(alive_here(&root, &repo).is_err());
+    }
+
+    #[test]
+    fn prune_takes_the_ledgers_projects_of_gone_lanes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".devstack");
+        let stack = devstack_config::from_str(
+            "version = 1\n[stack]\nname = \"t\"\n[compose.app]\nproject = \"t-pp\"\nfiles = [\"compose.yml\"]\nservices = [\"db\"]\n",
+            Path::new("t"),
+        )
+        .unwrap();
+        let mut entries = crate::laneprojects::entries_for(&stack, "gone");
+        entries.extend(crate::laneprojects::entries_for(&stack, "here"));
+        // An entry naming the main tree's own project is never a lane's.
+        entries.push(crate::laneprojects::Entry {
+            lane: "odd".into(),
+            group: "app".into(),
+            project: "t-pp".into(),
+            networks: Vec::new(),
+        });
+        crate::laneprojects::note(&root, entries);
+        let alive = BTreeSet::from(["here".to_string()]);
+        let got = prune_here(&root, dir.path(), &stack, &alive, true);
+        let lanes: Vec<&str> = got.iter().map(|p| p.lane.as_str()).collect();
+        assert_eq!(lanes, ["gone"], "{got:?}");
+        assert!(got[0].why.contains("t-pp-gone"), "{}", got[0].why);
+        assert!(!got[0].removed && got[0].error.is_none());
+        // A dry run keeps the entry.
+        assert_eq!(crate::laneprojects::list(&root).unwrap().len(), 3);
     }
 }

@@ -1141,7 +1141,8 @@ stop the lane first: see `prepare`). Ignored files are not in the snapshot:
   fresh. In a lane's worktree, `start`, `stop` and `reset` take that lane
   without a name; `devstack lane prune [--older-than 7d] [--dry-run]` removes what
   lanes whose worktree is gone left behind, here and on the pool's nodes
-  (ADR-0038); with `--older-than`, also entries of the store of `prepare`
+  (ADR-0038); without a running daemon, only what they left here. With
+  `--older-than`, also entries of the store of `prepare`
   that no copy used for as long (ADR-0062).
 
 ## Several stacks on one machine

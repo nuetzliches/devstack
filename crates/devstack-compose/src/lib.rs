@@ -36,6 +36,11 @@ pub enum ComposeError {
     /// Ended by its caller before it finished ([`output_until`]).
     #[error("`{command}` was ended: the lane stops or starts afresh")]
     Stopped { command: String },
+    /// `down --volumes` ended, but volumes of the project are still there.
+    #[error(
+        "the volumes of `{project}` are still there ({volumes}): a container that is not the project's uses them; remove it, then try again"
+    )]
+    VolumesLeft { project: String, volumes: String },
 }
 
 pub type Result<T> = std::result::Result<T, ComposeError>;
@@ -892,7 +897,10 @@ impl Docker {
     }
 
     /// Remove the group's containers, its volumes and the networks devstack
-    /// created for it: a lane whose worktree is gone (ADR-0030).
+    /// created for it: a lane whose worktree is gone (ADR-0030). A volume
+    /// that is left is an error: Compose ends `down --volumes` with success
+    /// while another container still uses one ("Resource is still in use"),
+    /// and a caller that forgets the project then forgets data that is there.
     pub fn remove(&self, g: &Group) -> Result<()> {
         let mut a = g.base_args();
         a.extend([
@@ -909,6 +917,30 @@ impl Docker {
                 &["network".into(), "rm".into(), n.into()],
                 budget::QUICK,
             );
+        }
+        let filter = format!("label=com.docker.compose.project={}", g.project);
+        let out = self.run(
+            &g.dir,
+            &[
+                "volume".into(),
+                "ls".into(),
+                "-q".into(),
+                "--filter".into(),
+                filter.into(),
+            ],
+            budget::QUICK,
+        )?;
+        let left: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !left.is_empty() {
+            return Err(ComposeError::VolumesLeft {
+                project: g.project.clone(),
+                volumes: left.join(", "),
+            });
         }
         Ok(())
     }

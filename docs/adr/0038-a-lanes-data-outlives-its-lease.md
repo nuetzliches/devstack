@@ -1,6 +1,6 @@
 # ADR-0038: A lane's mirror and data outlive its lease on a node, for a while, and can be pruned
 
-- **Status:** Accepted (2026-10-19); noted 2026-10-26 (a member's store of [ADR-0062](0062-what-prepare-makes-is-kept-in-a-store-per-machine-and-repository-keyed-by-its-inputs.md) counts towards point 3's cap)
+- **Status:** Accepted (2026-10-19); noted 2026-10-26 (a member's store of [ADR-0062](0062-what-prepare-makes-is-kept-in-a-store-per-machine-and-repository-keyed-by-its-inputs.md) counts towards point 3's cap); point 5 amended 2026-12-10 (local prune by a ledger of the lanes' Compose projects, also without a daemon)
 - **Date:** 2026-10-19
 - **Deciders:** project owner
 - **Related:** [#99](https://github.com/nuetzliches/devstack/issues/99), [ADR-0025](0025-a-lane-can-run-on-another-node.md) (points 5 and 7 amended here), [ADR-0026](0026-placement-by-the-requester-admission-by-the-node.md), [ADR-0029](0029-source-sync-and-port-forwarding-for-remote-lanes.md) (point 2 and its Consequences), [ADR-0030](0030-each-lane-has-its-own-infrastructure.md), [ADR-0032](0032-the-pool-is-administered-in-the-dashboard.md), [ADR-0033](0033-a-node-decides-what-runs-on-it.md), [ADR-0034](0034-a-machine-can-belong-to-several-pools.md)
@@ -172,6 +172,33 @@ ran on are noted in the lane's state as `lane-<name>/nodes.json` (`ran_on`,
 `note_ran_on`), not `remote/slots.json`; `purge_slot`, `slots_on`.
 `crates/devstack-daemon/src/lanes.rs`: purge on `forget`, `reset`,
 `prune`. `[lanes] keep_data` in `crates/devstack-config/src/model.rs`.
+
+*Amended 2026-12-10 (card in the pull request).* Point 5's local prune did
+not find what it says: it looked for projects with `docker compose ls`, which
+lists no project whose containers are gone, and `lane stop` removes the
+containers and keeps the volumes. A stopped lane whose worktree went was
+invisible to it, and `lane prune` refused to run without the daemon. As
+built now: (1) the daemon keeps a ledger of its lanes' Compose projects in
+its state directory (`lane-projects.json`,
+`crates/devstack-daemon/src/laneprojects.rs`): every lane it knows, and
+every group a lane starts, from the lane's own stack file; an entry leaves
+only once removing its project (`compose -p <project> down --volumes`, which
+needs no Compose file) succeeded. (2) `lane prune` removes on this machine
+only the ledger's projects of gone lanes, and, as before, a project `docker
+compose ls` lists with its overlay under this repository's lane state;
+never one by its prefix alone, which another repository may share. (3) A
+removal that fails while a gone lane is forgotten (Docker not running)
+stays in the ledger: the next daemon start and every `lane prune` try it
+again, and `lane list` names what is left. (4) Without a running daemon,
+`lane prune` does the part on this machine itself (`lanes.json` and `git
+worktree list` say which lanes are still there; it refuses when they
+cannot) and says that the kept lanes on pool nodes and the store wait for
+the daemon. Not a label on the volumes: added to an existing volume, it
+changes the volume's Compose configuration. `lane stop` names the volumes it
+keeps and `lane reset` as the way to throw them away. A gone lane's project
+that had only volumes left before the ledger existed is not found; `docker
+volume ls --filter label=com.docker.compose.project=<project>-<lane>` lists
+it.
 
 *Noted 2026-10-26.* A member's store of what `prepare` makes
 ([ADR-0062](0062-what-prepare-makes-is-kept-in-a-store-per-machine-and-repository-keyed-by-its-inputs.md), point 9), per member and repository on a node, counts
