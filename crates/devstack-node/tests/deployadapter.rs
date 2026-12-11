@@ -25,15 +25,27 @@ fn command(fail: bool) -> String {
     }
 }
 
+/// A command that takes about a second, then prints its commit and who
+/// asked.
+fn slow() -> String {
+    if cfg!(windows) {
+        r#"["cmd", "/C", "ping -n 2 127.0.0.1 >NUL & echo done %DEVSTACK_DEPLOY_COMMIT% for %DEVSTACK_DEPLOY_REQUESTED_BY%"]"#.into()
+    } else {
+        r#"["sh", "-c", "sleep 1; echo done $DEVSTACK_DEPLOY_COMMIT for $DEVSTACK_DEPLOY_REQUESTED_BY"]"#.into()
+    }
+}
+
 fn start(dir: &std::path::Path) -> String {
     let file = dir.join("target.toml");
     std::fs::write(
         &file,
         format!(
-            "listen = \"127.0.0.1:0\"\nrepository = \"acme/shop\"\n\n[environments.staging]\ndeploy = {}\n\n[environments.production]\ndeploy = {}\nconfirm = true\n\n[environments.broken]\ndeploy = {}\n",
+            "listen = \"127.0.0.1:0\"\nrepository = \"acme/shop\"\n\n[environments.staging]\ndeploy = {}\n\n[environments.production]\ndeploy = {}\nconfirm = true\n\n[environments.broken]\ndeploy = {}\n\n[environments.slow]\ndeploy = {}\n\n[environments.held]\ndeploy = {}\nconfirm = true\n",
             command(false),
             command(false),
-            command(true)
+            command(true),
+            slow(),
+            slow()
         ),
     )
     .unwrap();
@@ -174,4 +186,159 @@ fn it_refuses_another_repository_another_environment_and_a_wrong_token() {
         401
     );
     assert!(c.list("staging").unwrap().is_empty());
+}
+
+const THREE: &str = "3333333333333333333333333333333333333333";
+
+/// Code review before 0.59.0, finding 2: deployments of one environment run
+/// in the order they came, so the newest request is what stays live.
+#[test]
+fn queued_deployments_run_in_the_order_they_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = start(dir.path());
+    let c = target(&url, "tok");
+    let first = c.deploy(&deploy("slow", ONE)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // Asked one after the other while the first runs.
+    let ids: Vec<String> = [TWO, THREE, ONE, TWO, THREE]
+        .iter()
+        .map(|commit| c.deploy(&deploy("slow", commit)).unwrap().id)
+        .collect();
+    let last = ids.last().unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let all = c.list("slow").unwrap();
+        if all
+            .iter()
+            .all(|d| matches!(d.state, State::Live | State::Replaced | State::Failed))
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "still running: {all:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let live: Vec<_> = c
+        .list("slow")
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.state == State::Live)
+        .collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(&live[0].id, last, "the newest request stays live");
+    assert_eq!(live[0].commit, THREE);
+    // Each ran once, after the one before it.
+    let mut ended = Vec::new();
+    for id in std::iter::once(&first.id).chain(ids.iter()) {
+        let log = c.log(id, 0).unwrap().text;
+        assert_eq!(log.matches("$ ").count(), 1, "{id}: {log}");
+        ended.push(
+            std::fs::metadata(dir.path().join("state/logs").join(format!("{id}.log")))
+                .unwrap()
+                .modified()
+                .unwrap(),
+        );
+    }
+    assert!(
+        ended.windows(2).all(|w| w[0] <= w[1]),
+        "out of order: {ended:?}"
+    );
+}
+
+/// Code review before 0.59.0, finding 3: two confirmations of one held
+/// deployment at once run its command once.
+#[test]
+fn two_confirmations_at_once_run_the_command_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = start(dir.path());
+    let held = target(&url, "tok").deploy(&deploy("held", ONE)).unwrap();
+    assert_eq!(held.state, State::Held);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let answers: Vec<_> = (0..8)
+        .map(|_| {
+            let (url, id, barrier) = (url.clone(), held.id.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                target(&url, "tok").confirm(&id, &me()).map(|_| ())
+            })
+        })
+        .collect();
+    let ok = answers
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(Result::is_ok)
+        .count();
+    assert_eq!(ok, 1, "exactly one confirmation goes through");
+    let c = target(&url, "tok");
+    until(&c, &held.id, State::Live);
+    let log = c.log(&held.id, 0).unwrap().text;
+    assert_eq!(log.matches("$ ").count(), 1, "{log}");
+}
+
+/// Security review before 0.59.0, S1: what a member names reaches the
+/// command as plain text, never as code.
+#[test]
+fn a_members_name_reaches_the_command_as_plain_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = start(dir.path());
+    let c = target(&url, "tok");
+    let d = c
+        .deploy(&DeployRequest {
+            requested_by: Requester {
+                id: "m1".into(),
+                name: "dev & echo INJECTED %PATH% $(id) `id`".into(),
+            },
+            ..deploy("slow", ONE)
+        })
+        .unwrap();
+    until(&c, &d.id, State::Live);
+    let log = c.log(&d.id, 0).unwrap().text;
+    // A batch file would have run `echo INJECTED …` as a command of its own.
+    assert!(
+        !log.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+        "{log}"
+    );
+    // `sh` folds the two spaces of an unquoted variable into one.
+    let words = log.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("for dev echo INJECTED PATH id id"), "{log}");
+    // A branch a shell would read is refused before anything runs.
+    let bad = DeployRequest {
+        branch: "x&calc".into(),
+        ..deploy("slow", ONE)
+    };
+    assert_eq!(c.deploy(&bad).unwrap_err().status, 422);
+}
+
+/// Code review before 0.59.0, finding 5: a state file that cannot be read is
+/// not started over; the adapter refuses to start.
+#[test]
+fn an_unreadable_state_file_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    std::fs::write(dir.path().join("state/deployments.json"), "{ not json").unwrap();
+    let file = dir.path().join("target.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "listen = \"127.0.0.1:0\"\nrepository = \"acme/shop\"\n\n[environments.staging]\ndeploy = {}\n",
+            command(false)
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&file).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+        .unwrap();
+    // Serving on (and writing over the file) is the failure; refusing is quick.
+    let e = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), serve_on(config, None, listener)).await
+        })
+        .expect("it refuses to start instead of serving on")
+        .unwrap_err();
+    assert!(e.contains("cannot be read"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("state/deployments.json")).unwrap(),
+        "{ not json"
+    );
 }

@@ -108,6 +108,8 @@ pub struct DeployBody {
     environment: String,
     pool: String,
     target: String,
+    /// The commit the person confirmed; another HEAD by now is refused.
+    commit: String,
 }
 
 /// `POST /hub/stacks/{id}/deploy`: the tree's HEAD, when the remote has it,
@@ -135,6 +137,18 @@ pub async fn create(
             ));
         }
         let head = deploy::tree::head(&tree).map_err(|m| (StatusCode::CONFLICT, m))?;
+        // What was confirmed is what goes: the tree may have moved since the
+        // page was read.
+        if !head.commit.eq_ignore_ascii_case(&b.commit) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "HEAD is {} now, not {}: look again before you deploy",
+                    &head.commit[..12.min(head.commit.len())],
+                    b.commit.get(..12).unwrap_or(&b.commit)
+                ),
+            ));
+        }
         let pool: Vec<(String, Local)> =
             pools().into_iter().filter(|(n, _)| *n == b.pool).collect();
         let found = deploy::serving(
@@ -152,25 +166,20 @@ pub async fn create(
                 b.pool, b.target, b.environment
             ),
         ))?;
-        found
-            .local
-            .deploy(
-                &found.target.name,
-                &MemberDeploy {
-                    environment: b.environment.clone(),
-                    commit: head.commit,
-                    branch: head.branch,
-                },
-            )
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
-            .and_then(|d| {
-                serde_json::to_value(d)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-            })
+        // The coordinator's answer as it is: its refusal keeps its status.
+        Ok(found.local.deploy(
+            &found.target.name,
+            &MemberDeploy {
+                environment: b.environment.clone(),
+                commit: head.commit,
+                branch: head.branch,
+            },
+        ))
     })
     .await;
     match answer {
-        Ok(Ok(d)) => Json(d).into_response(),
+        Ok(Ok(Ok(d))) => Json(d).into_response(),
+        Ok(Ok(Err(e))) => crate::pool::error(&e),
         Ok(Err((status, m))) => err(status, m),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

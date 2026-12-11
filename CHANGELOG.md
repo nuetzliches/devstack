@@ -9,6 +9,27 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed (found in the reviews before this release)
+
+- A daemon that starts without its lanes file, or whose `git worktree
+  list` fails once, no longer removes the volumes of every lane: what gone
+  lanes left is tried again only when both say which lanes there are.
+- Deploy targets: a branch name a shell or a batch file would run as code
+  (`&`, `|`, `%`, `$`, quotes) is refused, and a member's name reaches the
+  target's command as plain text; `deploy-targets.json` and
+  `upstreams.json` are readable by the coordinator's user only; a target
+  URL with userinfo (`http://localhost:1@host/`) is refused; a targets
+  file that cannot be read is not written over.
+- `devstack node deploy-target`: deployments of an environment run in the
+  order they came; two confirmations at once run the command once; a state
+  file that cannot be read stops the start instead of being written over;
+  a held deployment whose environment left the file fails instead of
+  hanging; the token is compared in constant time.
+- The dashboard deploys the commit the person confirmed (another HEAD by
+  now is refused), keeps a target's name when it is edited, and shows the
+  coordinator's refusals with their status. A deploy the target took is no
+  longer reported failed when the audit log cannot be written.
+
 ### Added
 
 - The stack file can declare environments a pushed commit is deployed to

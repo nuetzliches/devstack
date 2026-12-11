@@ -112,7 +112,8 @@ describe('StackDeploy', () => {
     await settle();
     const sent = fake.requests.filter((r) => r.path === '/hub/stacks/ab12/deploy' && r.method === 'POST');
     expect(sent).toHaveLength(1);
-    expect(sent[0].body).toMatchObject({ environment: 'staging', pool: 'default', target: 'shop' });
+    // The commit confirmed goes with it: the hub refuses another HEAD.
+    expect(sent[0].body).toMatchObject({ environment: 'staging', pool: 'default', target: 'shop', commit: HEAD });
     app.unmount();
   });
 

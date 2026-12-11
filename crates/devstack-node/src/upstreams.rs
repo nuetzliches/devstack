@@ -159,7 +159,9 @@ fn save(dir: &Path, all: &[PoolUpstream]) -> std::io::Result<()> {
         upstreams: all.to_vec(),
     })
     .expect("the list serialises");
-    std::fs::write(&tmp, bytes)
+    // It may hold an OAuth app's client secret: readable by the
+    // coordinator's user only.
+    crate::pki::write_private(&tmp, &String::from_utf8_lossy(&bytes))
         .and_then(|()| std::fs::rename(&tmp, &path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);

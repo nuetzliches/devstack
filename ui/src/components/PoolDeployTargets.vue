@@ -46,6 +46,8 @@ type Form = {
 const empty = (): Form => ({ name: '', url: '', token: '', token_set: false, drop_token: false, repository: '', environments: 'staging, production', grants: '' });
 const form = ref<Form>(empty());
 const formOpen = ref(false);
+/** The form edits an existing target (its name is fixed), not a new one. */
+const editing = ref(false);
 const busy = ref(false);
 const split = (s: string) =>
   s
@@ -55,10 +57,12 @@ const split = (s: string) =>
 
 function startAdd() {
   form.value = empty();
+  editing.value = false;
   formOpen.value = true;
 }
 
 function startEdit(t: DeployTarget) {
+  editing.value = true;
   form.value = {
     name: t.name,
     url: t.url,
@@ -141,7 +145,11 @@ async function remove(t: DeployTarget) {
       <p v-if="problem" class="err">{{ problem }}</p>
 
       <form v-if="formOpen" class="form" data-testid="pool-deploy-target-form" @submit.prevent="save">
-        <label>Name <input v-model="form.name" class="input" placeholder="shop" spellcheck="false" /></label>
+        <!-- Fixed when editing: a new name would be a second target, without the token. -->
+        <label
+          >Name
+          <input v-model="form.name" class="input" placeholder="shop" spellcheck="false" :readonly="editing" :title="editing ? 'Remove the target and add it again to rename it' : undefined" data-testid="pool-deploy-target-name"
+        /></label>
         <label>Repository <input v-model="form.repository" class="input" placeholder="acme/shop" spellcheck="false" /></label>
         <label class="wide">URL <input v-model="form.url" class="input" placeholder="https://deploy.example.com/v1" spellcheck="false" /></label>
         <label

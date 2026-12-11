@@ -599,6 +599,13 @@ fn among(files: &str, path: &Path) -> bool {
     files.split(',').any(|f| norm(f.trim()).starts_with(&want))
 }
 
+/// Whether a daemon at start may remove what gone lanes left: only when it
+/// read its lanes file and git listed the worktrees. Without either, which
+/// lanes exist is unknown, and every lane would look gone.
+fn retry_allowed(lanes_read: bool, git_answered: bool) -> bool {
+    lanes_read && git_answered
+}
+
 /// What the lanes of the repository at `repo` (its daemon's state directory
 /// `root`) leave on this machine that no lane of `alive` needs: the Compose
 /// projects, with their volumes and networks, of the lanes that are gone.
@@ -1301,18 +1308,28 @@ impl Lanes {
                 );
             }
         }
-        me.sync();
+        let answered = me.sync();
         if read {
             let known: BTreeSet<String> = me.known.lock().unwrap().keys().cloned().collect();
             sweep_state_dirs(&me.root_state, &known);
         }
         // Lanes known from before the ledger was get their entries; what a
-        // gone lane left and could not be removed then is tried again.
+        // gone lane left and could not be removed then is tried again. Only
+        // when both the lanes file and git said which lanes there are: an
+        // empty `known` from a file that could not be read, or from a git
+        // that did not answer, would take every lane's volumes.
         {
             let known = me.known.lock().unwrap();
             me.note_projects(known.keys());
         }
-        me.retry_gone();
+        if retry_allowed(read, answered) {
+            me.retry_gone();
+        } else {
+            crate::diag::info(
+                "lane_infra_retry_skipped",
+                serde_json::json!({ "lanes_read": read, "git_answered": answered }),
+            );
+        }
         // The main tree keeps the builds of the started lanes when it prunes.
         let weak = Arc::downgrade(&me);
         me.main.set_lane_pins(Box::new(move |service| {
@@ -1327,12 +1344,12 @@ impl Lanes {
     /// Follow `git worktree list`: a new worktree becomes a lane, a removed
     /// one is forgotten with its state. Without an answer from git nothing
     /// changes. A worktree git still lists whose directory is not there is
-    /// forgotten only after [`MISSING_GRACE`].
-    pub fn sync(&self) {
+    /// forgotten only after [`MISSING_GRACE`]. Whether git answered.
+    pub fn sync(&self) -> bool {
         // Forgetting a lane stops it (and may give the main slot back, which
         // starts services): not while others wait to read the lanes.
         let Some((gone, changed, switched)) = self.sync_known() else {
-            return;
+            return false;
         };
         for name in &gone {
             self.forget(name, "its worktree is gone");
@@ -1345,6 +1362,7 @@ impl Lanes {
         if changed || !switched.is_empty() {
             self.announce();
         }
+        true
     }
 
     /// Ask git and apply its answer to `known`: the lanes to forget, whether
@@ -4395,6 +4413,16 @@ impl Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Code review before 0.59.0, finding 1: without the lanes file or an
+    /// answer from git every lane looks gone; nothing is removed then.
+    #[test]
+    fn gone_lanes_are_cleaned_only_when_the_lanes_are_known() {
+        assert!(retry_allowed(true, true));
+        assert!(!retry_allowed(false, true));
+        assert!(!retry_allowed(true, false));
+        assert!(!retry_allowed(false, false));
+    }
 
     #[test]
     fn the_gpus_a_start_asked_for_are_carried_over_a_restart() {

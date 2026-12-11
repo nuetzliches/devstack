@@ -147,8 +147,10 @@ struct Adapter {
     config: Config,
     token: Option<String>,
     deployments: Mutex<Vec<Deployment>>,
-    /// One deployment per environment at a time.
-    running: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// One deployment per environment at a time, in the order they came:
+    /// per environment with a worker, the ids waiting behind the one it
+    /// runs. No entry: no worker.
+    queues: Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
 }
 
 fn now() -> u64 {
@@ -204,19 +206,48 @@ impl Adapter {
         Some(all[i].clone())
     }
 
-    fn env_lock(&self, env: &str) -> Arc<Mutex<()>> {
-        self.running
+    /// Queue `id` behind what its environment runs; the environment's worker
+    /// runs them one after the other, in order.
+    fn start(self: &Arc<Self>, id: String) {
+        let Some(env) = self
+            .deployments
             .lock()
             .unwrap()
-            .entry(env.to_string())
-            .or_default()
-            .clone()
-    }
-
-    /// Run the environment's command for `id`, after the one running there.
-    fn start(self: &Arc<Self>, id: String) {
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.environment.clone())
+        else {
+            return;
+        };
+        {
+            let mut queues = self.queues.lock().unwrap();
+            if let Some(waiting) = queues.get_mut(&env) {
+                waiting.push_back(id);
+                return;
+            }
+            queues.insert(env.clone(), std::collections::VecDeque::new());
+        }
         let me = self.clone();
         std::thread::spawn(move || {
+            let mut next = Some(id);
+            while let Some(id) = next {
+                me.run(&id);
+                // Taken under the same lock that `start` adds under: no id
+                // is left behind a worker that just ended.
+                let mut queues = me.queues.lock().unwrap();
+                next = queues.get_mut(&env).and_then(|q| q.pop_front());
+                if next.is_none() {
+                    queues.remove(&env);
+                }
+            }
+        });
+    }
+
+    /// Run the environment's command for `id`, now.
+    fn run(self: &Arc<Self>, id: &str) {
+        let me = self;
+        let id = id.to_string();
+        {
             let Some(d) = me
                 .deployments
                 .lock()
@@ -227,10 +258,18 @@ impl Adapter {
             else {
                 return;
             };
-            let lock = me.env_lock(&d.environment);
-            let _one = lock.lock().unwrap();
+            // Its environment may be gone from the file since it was asked
+            // for (a held one, confirmed after a restart).
+            let Some(env) = me.config.environments.get(&d.environment) else {
+                let why = format!("this target no longer serves `{}`", d.environment);
+                me.log(&id, &why);
+                me.update(&id, |all, i| {
+                    all[i].state = State::Failed;
+                    all[i].reason = Some(why);
+                });
+                return;
+            };
             me.update(&id, |all, i| all[i].state = State::Building);
-            let env = &me.config.environments[&d.environment];
             me.log(&id, &format!("$ {}", env.deploy.join(" ")));
             let mut cmd = std::process::Command::new(&env.deploy[0]);
             cmd.args(&env.deploy[1..])
@@ -240,7 +279,12 @@ impl Adapter {
                 .env("DEVSTACK_DEPLOY_REF", &d.branch)
                 .env("DEVSTACK_DEPLOY_ENVIRONMENT", &d.environment)
                 .env("DEVSTACK_DEPLOY_REPOSITORY", &me.config.repository)
-                .env("DEVSTACK_DEPLOY_REQUESTED_BY", &d.requested_by.name)
+                // Plain characters only: a batch file expands `%VAR%` before
+                // it parses the line (the branch is plain by `deploy::branch`).
+                .env(
+                    "DEVSTACK_DEPLOY_REQUESTED_BY",
+                    deploy::plain_name(&d.requested_by.name),
+                )
                 .env(
                     "DEVSTACK_DEPLOY_ROLLBACK_OF",
                     d.rollback_of.clone().unwrap_or_default(),
@@ -310,7 +354,7 @@ impl Adapter {
                     });
                 }
             }
-        });
+        }
     }
 
     fn add(self: &Arc<Self>, mut d: Deployment, hold: bool) -> Deployment {
@@ -358,15 +402,21 @@ type Answer<T> = Result<Json<T>, (StatusCode, String)>;
 
 fn authorised(s: &Adapter, h: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let Some(want) = &s.token else { return Ok(()) };
+    // In constant time: the target may stand on the internet behind a proxy.
     let ok = h
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == format!("Bearer {want}"));
+        .is_some_and(|v| same(v.as_bytes(), format!("Bearer {want}").as_bytes()));
     if ok {
         Ok(())
     } else {
         Err((StatusCode::UNAUTHORIZED, "a wrong token".into()))
     }
+}
+
+/// `a == b` in time that depends on the lengths only.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn bad(m: impl Into<String>) -> (StatusCode, String) {
@@ -486,21 +536,29 @@ async fn confirm(
     Json(c): Json<ConfirmRequest>,
 ) -> Answer<Deployment> {
     authorised(&s, &h)?;
-    if found(&s, &id)?.state != State::Held {
+    found(&s, &id)?;
+    let by: Requester = c.confirmed_by;
+    let name = by.name.clone();
+    // Checked and changed under one lock: two confirmations at once start
+    // the command once, and the other is told it waits for none.
+    let mut was_held = false;
+    let d = s
+        .update(&id, |all, i| {
+            if all[i].state == State::Held {
+                was_held = true;
+                all[i].confirmed_by = Some(by);
+                all[i].state = State::Queued;
+                all[i].reason = None;
+            }
+        })
+        .ok_or((StatusCode::NOT_FOUND, format!("no deployment `{id}`")))?;
+    if !was_held {
         return Err((
             StatusCode::CONFLICT,
             format!("`{id}` waits for no confirmation"),
         ));
     }
-    let by: Requester = c.confirmed_by;
-    s.log(&id, &format!("confirmed by {}", by.name));
-    let d = s
-        .update(&id, |all, i| {
-            all[i].confirmed_by = Some(by);
-            all[i].state = State::Queued;
-            all[i].reason = None;
-        })
-        .ok_or((StatusCode::NOT_FOUND, format!("no deployment `{id}`")))?;
+    s.log(&id, &format!("confirmed by {}", deploy::plain_name(&name)));
     s.start(id);
     Ok(Json(d))
 }
@@ -585,10 +643,19 @@ pub async fn serve_on(
 ) -> Result<(), String> {
     let dir = config.state_dir();
     std::fs::create_dir_all(dir.join("logs")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut saved: Saved = std::fs::read(dir.join("deployments.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    // A file that cannot be read is not started over: it holds what a
+    // rollback goes back to.
+    let file = dir.join("deployments.json");
+    let mut saved: Saved = match std::fs::read(&file) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+            format!(
+                "{} cannot be read: {e}; repair or move it away",
+                file.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
     // What ran when the adapter stopped did not end here.
     for d in &mut saved.deployments {
         if matches!(d.state, State::Queued | State::Building | State::Starting) {
@@ -600,7 +667,7 @@ pub async fn serve_on(
         config,
         token,
         deployments: Mutex::new(saved.deployments),
-        running: Mutex::new(BTreeMap::new()),
+        queues: Mutex::new(BTreeMap::new()),
     });
     {
         let all = adapter.deployments.lock().unwrap();

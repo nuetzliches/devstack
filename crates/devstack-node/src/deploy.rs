@@ -71,19 +71,31 @@ fn valid_env(e: &str) -> bool {
 }
 
 /// A branch a member names: no option, no range, no ref syntax git would
-/// read as something else. `refs/heads/` is taken off.
+/// read as something else, and nothing a shell or a batch file would read as
+/// code: it reaches the target's command (`DEVSTACK_DEPLOY_REF`), where
+/// `%`, `&`, `|`, `$` and quotes could run something. Letters, digits and
+/// `. _ - + / @`. `refs/heads/` is taken off.
 pub fn branch(r: &str) -> Option<&str> {
     let b = r.strip_prefix("refs/heads/").unwrap_or(r);
     let ok = !b.is_empty()
         && b.len() <= 255
-        && !b.starts_with(['-', '/'])
-        && !b.ends_with('/')
+        && !b.starts_with(['-', '/', '.'])
+        && !b.ends_with(['/', '.'])
         && !b.contains("..")
         && !b.contains("//")
-        && !b
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c));
+        && !b.contains("@{")
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-+/@".contains(&c));
     ok.then_some(b)
+}
+
+/// A member's name as a target's command gets it: letters, digits, space
+/// and `. _ -`, the rest dropped, so that it cannot run as code there.
+pub fn plain_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || " ._-".contains(*c))
+        .take(64)
+        .collect()
 }
 
 /// A full commit id: 40 (SHA-1) or 64 (SHA-256) hex digits.
@@ -145,10 +157,21 @@ impl Target {
             return Err(format!("`{n}`: a name is 1 to 32 of a-z, 0-9 and -"));
         }
         let u = self.url.trim();
-        let loopback = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
-            .iter()
-            .any(|p| u.starts_with(p));
-        if u != self.url || !(u.starts_with("https://") || loopback) || u.len() <= "https://".len()
+        // The authority, without userinfo: `http://localhost:1@host/` is
+        // `host`, and the token would go there in clear.
+        let (scheme, rest) = u.split_once("://").unwrap_or(("", ""));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()) && !port.is_empty())
+            .map_or(authority, |(h, _)| h);
+        let loopback = scheme == "http"
+            && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+            && host != authority;
+        if u != self.url
+            || authority.is_empty()
+            || authority.contains('@')
+            || !(scheme == "https" || loopback)
         {
             return Err(format!(
                 "`{u}`: a deploy target is reached over https (plain http only on the coordinator's loopback)"
@@ -299,13 +322,29 @@ struct File {
     targets: Vec<Target>,
 }
 
-/// The targets in the coordinator's `dir`; none without a file.
+/// The targets in the coordinator's `dir`; none without a file, or with one
+/// that cannot be read (what only reads; a change goes through [`read`]).
 pub fn load(dir: &Path) -> Vec<Target> {
-    std::fs::read(dir.join(FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
-        .map(|f| f.targets)
-        .unwrap_or_default()
+    read(dir).unwrap_or_default()
+}
+
+/// The targets in `dir`: none without a file, `Err` for one that cannot be
+/// read. A change never writes over such a file: it would drop every other
+/// target and its token.
+pub fn read(dir: &Path) -> Result<Vec<Target>, String> {
+    let path = dir.join(FILE);
+    match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice::<File>(&b)
+            .map(|f| f.targets)
+            .map_err(|e| {
+                format!(
+                    "{} cannot be read: {e}; repair or remove it",
+                    path.display()
+                )
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// The target `name` in `dir`.
@@ -320,7 +359,8 @@ fn save(dir: &Path, all: &[Target]) -> std::io::Result<()> {
         targets: all.to_vec(),
     })
     .expect("the list serialises");
-    std::fs::write(&tmp, bytes)
+    // It holds the targets' tokens: readable by the coordinator's user only.
+    crate::pki::write_private(&tmp, &String::from_utf8_lossy(&bytes))
         .and_then(|()| std::fs::rename(&tmp, &path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -330,9 +370,10 @@ fn save(dir: &Path, all: &[Target]) -> std::io::Result<()> {
 /// Add `t` to the targets in `dir`, or replace the one of its name. A
 /// change without a token keeps the one set (nobody ever reads it back to
 /// send it again); an empty one takes it away. `Err` with why not (the
-/// caller's mistake), or an I/O error as `Ok(Err)`.
+/// caller's mistake, or a file that cannot be read), or an I/O error as
+/// `Ok(Err)`.
 pub fn put(dir: &Path, mut t: Target) -> Result<std::io::Result<()>, String> {
-    let mut all = load(dir);
+    let mut all = read(dir)?;
     match t.token.as_deref() {
         Some("") => t.token = None,
         Some(_) => {}
@@ -355,7 +396,7 @@ pub fn put(dir: &Path, mut t: Target) -> Result<std::io::Result<()>, String> {
 
 /// Remove the target `name` from `dir`: whether there was one.
 pub fn remove(dir: &Path, name: &str) -> std::io::Result<bool> {
-    let mut all = load(dir);
+    let mut all = read(dir).map_err(std::io::Error::other)?;
     let before = all.len();
     all.retain(|t| t.name != name);
     if all.len() == before {

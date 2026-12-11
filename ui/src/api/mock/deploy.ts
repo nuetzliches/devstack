@@ -83,9 +83,10 @@ export function deployOverview(isShop: boolean): DeployOverview {
   };
 }
 
-/** `POST /hub/stacks/{id}/deploy`. */
-export function deployCreate(environment: string): { status: number; body: unknown } {
+/** `POST /hub/stacks/{id}/deploy`: refused, as by the hub, when HEAD is not the commit confirmed. */
+export function deployCreate(environment: string, commit?: string): { status: number; body: unknown } {
   if (!['staging', 'production'].includes(environment)) return { status: 404, body: { error: `pool \`default\` grants you no deploy target for \`${environment}\`` } };
+  if (commit !== HEAD) return { status: 409, body: { error: `HEAD is ${HEAD.slice(0, 12)} now, not ${String(commit).slice(0, 12)}: look again before you deploy` } };
   const d: Deployment = {
     id: `d${next++}`,
     environment,

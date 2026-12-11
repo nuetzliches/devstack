@@ -111,7 +111,8 @@ async function deploy(e: DeployEnvironment) {
   await act({
     label: `Deploy to ${e.environment}`,
     path: paths.deploy(props.stack),
-    body: { path: tree.value || undefined, environment: e.environment, pool: e.pool, target: e.target },
+    // The commit shown is the one confirmed: the hub refuses another HEAD.
+    body: { path: tree.value || undefined, environment: e.environment, pool: e.pool, target: e.target, commit: head.commit },
     confirmText: `${head.commit.slice(0, 12)} (${head.branch}) goes to ${e.environment} through ${e.target}${head.dirty ? '. Changes not committed are not deployed.' : '.'}`,
     confirmLabel: 'Deploy',
     danger: false,
