@@ -804,9 +804,9 @@ the same mock (`devstack_node::provision::mock`).
 
 ## Deploy targets
 
-> **In preparation (#701).** The coordinator, the commands, the MCP tools
-> and the dashboard are in (a stack's page has a *Deploy* card; the pool's
-> *Admin* tab lists the targets); a reference target follows.
+Decided in [ADR-0128](adr/0128-a-pushed-commit-is-deployed-through-a-deploy-target-the-pool-calls.md).
+A stack's page in the dashboard has a *Deploy* card; the pool's *Admin* tab
+lists the targets.
 
 ```sh
 devstack pool targets set shop-target.json   # an admin: the target and its grants
@@ -915,7 +915,52 @@ deployment that is not held.
 
 The tests in `crates/devstack-node/tests/deploy.rs` use a mock target
 (`devstack_node::deploy::mock`): it records every call, holds the
-environments it is told to, and checks the token.
+environments it is told to, and checks the token. `devstack node
+mock-target --listen 127.0.0.1:4280 [--token] [--hold production]` serves
+the same, to try `devstack deploy` on one machine.
+
+### A deploy target in front of your pipeline
+
+`devstack node deploy-target --config target.toml` is a deploy target for a
+pipeline that already exists. It is no hosting agent: per environment it
+runs **your** command and reports what it prints and how it ends.
+
+```toml
+listen     = "127.0.0.1:4280"     # beside the coordinator, or behind a TLS proxy
+token_file = "token"              # the bearer token the coordinator sends
+repository = "acme/shop"          # the one repository it deploys
+# state_dir = "state"             # its deployments and logs; default beside this file
+
+[environments.staging]
+deploy = ["./deploy.sh"]          # a program with a path is this file's folder's
+
+[environments.production]
+deploy  = ["./deploy.sh"]
+confirm = true                    # every deploy waits for a member's confirmation
+```
+
+- The command runs in this file's folder (`cwd` to change it) with
+  `DEVSTACK_DEPLOY_ID`, `_COMMIT`, `_REF`, `_ENVIRONMENT`, `_REPOSITORY`,
+  `_REQUESTED_BY` and, for a rollback, `_ROLLBACK_OF`. Exit 0 is `live`;
+  anything else `failed`, with the exit status as the reason. What it
+  prints is the deployment's log.
+- **It must resolve the commit itself**: pull the image your CI built and
+  tagged with that commit, or check it out from your own clone. Never trust
+  more than the id.
+- One deployment per environment at a time; later ones wait, `queued`. A
+  rollback runs the same command with the earlier commit and waits for
+  nobody.
+- Its deployments are kept in `state/deployments.json`, the logs in
+  `state/logs/`; one that ran while it stopped is `failed` on the next
+  start.
+- Without `token_file` it serves only on a loopback address.
+- It reads nothing of the repository: the stack file's `confirm`,
+  `hold_if_changed`, `keep`, `entry` and `health` are for a target that
+  reads the commit (a control plane); here `confirm` in this file holds,
+  and your command decides the rest.
+
+An admin then names it in the pool with its URL and the same token
+(`devstack pool targets set`), and grants it.
 
 ## MCP upstreams for the members
 

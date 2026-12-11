@@ -1398,9 +1398,13 @@ devstack lane start <lane> --profile acceptance --run  # from the main tree
 
 ## `[environments.<name>]`: where a pushed commit is deployed
 
-> **In preparation (#701).** devstack 0.59.0 reads and checks this table;
-> deploying through a target the pool calls follows. Until then nothing
-> deploys from it.
+> `devstack deploy to <env>` deploys a pushed commit to an environment
+> declared here, through a deploy target a pool grants
+> ([pool.md](pool.md#deploy-targets),
+> [ADR-0128](adr/0128-a-pushed-commit-is-deployed-through-a-deploy-target-the-pool-calls.md)).
+> What of this table a target honours is the target's: one that reads the
+> commit (a control plane) uses all of it; the reference target
+> (`devstack node deploy-target`) runs a command and holds by its own file.
 
 ```toml
 [environments.staging]
