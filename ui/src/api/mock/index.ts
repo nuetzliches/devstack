@@ -23,6 +23,7 @@ import { persist } from '@/lib/persist';
 import { crmSeed, docsSeed, failedReason, shopSeed, stamp } from './data';
 import { Abort, MockStack, sleep, type Listener } from './stack';
 import { MockPool } from './pool';
+import { deployCreate, deployOverview, deployRoute } from './deploy';
 import { mockActivity, mockHookDetails } from './activity';
 import { mockTimeline, mockTranscripts } from './timeline';
 import type { McpScope, McpScopeView } from '../types';
@@ -854,6 +855,8 @@ export class MockTransport implements Transport {
       mockPublicLinks.links = mockPublicLinks.links.filter((l) => l.host !== host);
       return json(200, mockPublicLinks);
     }
+    const deployed = deployRoute(p, method, body as Record<string, unknown> | undefined, url.searchParams);
+    if (deployed) return deployed.status === 204 ? empty(204) : json(deployed.status, deployed.body);
     if (p === '/hub/pool/upstreams' && method === 'GET') return json(200, mockPoolUpstreams);
     if (p === '/hub/pool/upstreams' && method === 'POST') {
       const u = body as unknown as PoolUpstream;
@@ -1038,6 +1041,13 @@ export class MockTransport implements Transport {
     const stack = hub.stack(decodeURIComponent(m[1]));
     if (!stack) return json(404, { error: 'unknown stack' });
     const rest = m[2] ?? '';
+
+    if (rest === '/deploy' && method === 'GET') return json(200, deployOverview(stack.view.name === 'shop'));
+    if (rest === '/deploy' && method === 'POST') {
+      await sleep(400);
+      const r = deployCreate(String((body as { environment?: string } | undefined)?.environment ?? ''));
+      return json(r.status, r.body);
+    }
 
     if (rest === '/upgrade' && method === 'GET') {
       const r = hub.reviewed[stack.entry.id];

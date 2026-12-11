@@ -30,7 +30,12 @@ and listed with their assets on the
   (a held one, by a person on a terminal only) and `rollback`. An admin sets
   a pool's targets with `devstack pool targets`. The MCP server offers
   `deploy`, `deploy_status`, `deploy_logs` and `rollback`, and no tool that
-  confirms. The dashboard follows (#701).
+  confirms (#701).
+- A stack's page has a *Deploy* card: what the main tree (or a worktree)
+  would deploy, the environments a pool grants for its repository with their
+  last deployments and logs, and Deploy, Confirm (a held one) and Roll back.
+  The pool's *Admin* tab lists the deploy targets and their grants, to add,
+  change or remove. The pool's event stream has a `deploy` part (#701).
 
 ### Fixed
 

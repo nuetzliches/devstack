@@ -39,6 +39,7 @@ pub mod agenthooks;
 pub mod agentmcp;
 mod asks;
 mod branches;
+mod deploys;
 mod exit;
 pub mod filters;
 mod guests;
@@ -694,6 +695,10 @@ fn router(state: AppState) -> axum::Router {
         .route("/hub/stacks/{id}/worktrees/remove", post(worktree_remove))
         .route("/hub/stacks/{id}/fetch", post(stack_fetch))
         .route("/hub/stacks/{id}/push", post(stack_push))
+        .route(
+            "/hub/stacks/{id}/deploy",
+            get(deploys::overview).post(deploys::create),
+        )
         // No route writes a file of a repository (ADR-0071).
         .route("/hub/stacks/{id}/upgrade", get(stack_upgrade))
         .route("/hub/stacks/{id}/mcp", get(stack_mcp))
@@ -754,6 +759,26 @@ fn router(state: AppState) -> axum::Router {
             get(pool::upstreams).post(pool::upstream_put),
         )
         .route("/hub/pool/upstreams/{name}", delete(pool::upstream_remove))
+        .route(
+            "/hub/pool/deploy/{target}/deployments/{id}/log",
+            get(deploys::log),
+        )
+        .route(
+            "/hub/pool/deploy/{target}/deployments/{id}/confirm",
+            post(deploys::confirm),
+        )
+        .route(
+            "/hub/pool/deploy/{target}/rollback",
+            post(deploys::rollback),
+        )
+        .route(
+            "/hub/pool/deploy-targets",
+            get(deploys::targets).post(deploys::target_put),
+        )
+        .route(
+            "/hub/pool/deploy-targets/{name}",
+            delete(deploys::target_remove),
+        )
         .route("/hub/pool/join", post(pool::join))
         .route(
             "/hub/pool/public-links",

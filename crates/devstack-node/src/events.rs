@@ -30,9 +30,13 @@ pub const TELEMETRY: &str = "telemetry";
 /// The skill sets given to the member, as last fetched (`GET /v1/skills`,
 /// ADR-0074); its version is the member's own.
 pub const SKILLS: &str = "skills";
+/// The deploy targets granted to the member, and the deploys, confirmations
+/// and rollbacks the coordinator carried to them (`GET /v1/deploy`, #701);
+/// its version is the member's own.
+pub const DEPLOY: &str = "deploy";
 
 /// The topics, in the order the stream names them.
-pub const TOPICS: [&str; 6] = [MEMBERS, NODES, LEASES, UPSTREAMS, TELEMETRY, SKILLS];
+pub const TOPICS: [&str; 7] = [MEMBERS, NODES, LEASES, UPSTREAMS, TELEMETRY, SKILLS, DEPLOY];
 
 /// A version per topic.
 pub type Versions = BTreeMap<String, String>;

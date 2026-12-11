@@ -75,6 +75,13 @@ export const paths = {
   laneStart: (stack: string) => `/hub/stacks/${enc(stack)}/lanes/start`,
   fetch: (stack: string) => `/hub/stacks/${enc(stack)}/fetch`,
   push: (stack: string) => `/hub/stacks/${enc(stack)}/push`,
+  /** What a tree of the stack would deploy, and where it may (`path`: a worktree; none: the main tree). */
+  deploy: (stack: string, path?: string | null) => `/hub/stacks/${enc(stack)}/deploy${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+  deployLog: (target: string, id: string, offset = 0) => `/hub/pool/deploy/${enc(target)}/deployments/${enc(id)}/log?offset=${offset}`,
+  deployConfirm: (target: string, id: string) => `/hub/pool/deploy/${enc(target)}/deployments/${enc(id)}/confirm`,
+  deployRollback: (target: string) => `/hub/pool/deploy/${enc(target)}/rollback`,
+  poolDeployTargets: '/hub/pool/deploy-targets',
+  poolDeployTarget: (name: string) => `/hub/pool/deploy-targets/${enc(name)}`,
   upgrade: (stack: string) => `/hub/stacks/${enc(stack)}/upgrade`,
   mcp: (stack: string) => `/hub/stacks/${enc(stack)}/mcp`,
   /** Where devstack's MCP server is registered for each coding agent. */
