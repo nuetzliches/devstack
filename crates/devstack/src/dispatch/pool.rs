@@ -53,6 +53,11 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
                     .unwrap_or(devstack_node::member::DEFAULT_POOL),
                 action,
             ),
+            Some(PoolAction::Targets { action }) => crate::deploycmd::targets(
+                pool.as_deref()
+                    .unwrap_or(devstack_node::member::DEFAULT_POOL),
+                action,
+            ),
             Some(PoolAction::Telemetry { state }) => poolcmd::telemetry(
                 pool.as_deref()
                     .unwrap_or(devstack_node::member::DEFAULT_POOL),
@@ -97,6 +102,11 @@ fn node(file: &Path, action: NodeAction) -> Result<()> {
             a.token,
             a.exec,
         ),
+        NodeAction::MockTarget {
+            listen,
+            token,
+            hold,
+        } => crate::deploycmd::mock_target(&listen, token, hold),
         NodeAction::Fingerprint { dir } => poolcmd::print_fingerprint(dir),
         NodeAction::RunLane { on, lane, keep } => poolcmd::run_lane(file, &on, &lane, keep),
         NodeAction::Agent {

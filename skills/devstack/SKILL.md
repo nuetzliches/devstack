@@ -66,6 +66,7 @@ Run from anywhere in the repository: without `-f`, devstack looks for `devstack.
 | `devstack promote --lane <name>` | the lane's services, dev servers included, answer on the main ports; ask the user first, `--lane main` gives them back. A lane on a node may take them only on a dedicated node (a server) |
 | `devstack up --on <node>` in a worktree | the lane runs on that machine of the pool (`pool`: the coordinator picks one, warm first, `<pool>:<node>` in another pool, `local`: here): build, services, its own containers; its ports are forwarded here as if it ran locally, a container's UDP ports relayed too (a node older than 0.20.0 relays no UDP, and `devstack lane list` says so). Without `--on` it goes where this machine starts lanes by default (`devstack pool default-on`; here unless the user set it). A lane that needs a GPU for this run only: `--gpus 1` (`1:12G` with 12 GiB or more; MCP `gpus`): the pool places it only where one is free; one that always needs one says so in the stack file (`[lanes.need] gpus`). Ask the user first before starting elsewhere than that default: the worktree's files go to that machine, untracked env files git does not ignore included |
 | `devstack pool placement <lane>` (MCP `placement`) | before choosing `--on`: this machine's free CPU and memory, and each node of the pools with its load, free disk, lanes and the coordinator's rank and reason (`keeps this lane's data`, `the repository ran there`, `free capacity`, or why it cannot take it); and the default. Read only |
+| `devstack deploy to <env>` (MCP `deploy`) | this tree's HEAD to an environment the stack file declares (`[environments.<name>]`), through the deploy target a pool grants for this repository. Only a pushed commit goes: push first (ask the user). Ask the user before deploying to an environment others use. `devstack deploy status` (MCP `deploy_status`) lists what you may deploy where and the last deployments, `logs <id>` (MCP `deploy_logs`) a deployment's log, `rollback <env>` (MCP `rollback`, ask first) puts the one before back. A deployment `held` (the environment asks for it, or a migration) waits for **the user's** confirmation: tell them to run `devstack deploy confirm <id>` on a terminal or to confirm it in the dashboard; never confirm it yourself, and do not look for another way |
 | `devstack pool default-on [pool\|<node>\|local]` | where lanes start without `--on`; setting it is the user's consent to send worktrees there without being asked, so only on the user's word |
 | `devstack lane move <name> --to <node\|local>` | move a started lane: a cold start there that takes over once ready; its data comes from the seed jobs again |
 | `devstack lane share <name> --with <id\|tag\|*>` | let others in the pool open the lane's services and view its state, logs and events, read only (they do not control it). Ask the user first: they read what its services print. Without `--with`: nobody again |
@@ -150,6 +151,7 @@ node), `down`, `start_service`, `stop_service`, `restart_service`,
 `promote_service`, `rollback_service`, `hot_reload`, `logs`, `builds`,
 `diagnostics`, `doctor`, `run_command`, `usage`, `lanes`, `lane_start`,
 `lane_stop`, `lane_move`, `lane_share`, `promote_lane`, `placement`,
+`deploy`, `deploy_status`, `deploy_logs`, `rollback`,
 `hub_status`, `hub_start`, `instructions`. `status`, `up` and `lane_start` end with the
 `dashboard:` page, `lanes` names each lane's. `lane_start` and `lane_stop` work from the main tree too: an
 agent there runs another worktree's lane without moving to it. The MCP server
@@ -183,7 +185,8 @@ doctor` says whether it is registered where you are):
 ```
 
 `run_command` for a command with a confirmation text runs only with
-`confirm: true`, and that comes from the user, never from the agent.
+`confirm: true`, and that comes from the user, never from the agent. A held
+deployment has no tool at all: only the user confirms it.
 
 ## 6. When something goes wrong
 

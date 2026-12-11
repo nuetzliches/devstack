@@ -804,9 +804,27 @@ the same mock (`devstack_node::provision::mock`).
 
 ## Deploy targets
 
-> **In preparation (#701).** The coordinator keeps targets and grants and
-> carries deploys to them; the commands, MCP tools and the dashboard
-> follow.
+> **In preparation (#701).** The coordinator, the commands and the MCP
+> tools are in; the dashboard follows.
+
+```sh
+devstack pool targets set shop-target.json   # an admin: the target and its grants
+devstack deploy status                       # what you may deploy where, the last deployments
+devstack deploy to staging                   # this tree's pushed HEAD; follows its log
+devstack deploy confirm d7                   # a held one, by a person on a terminal
+devstack deploy rollback production          # the one before the live one
+```
+
+`devstack deploy` finds the target by the tree's remote (the one its branch
+tracks): a target serves `owner/name`, the last two parts of that URL's
+path. It deploys HEAD only when the remote has it, as this clone last saw it
+(devstack never fetches): a branch without an upstream, or with commits the
+upstream lacks, is refused, and changes not committed are not deployed. The
+environment must be one the stack file declares. With several targets for
+the repository, `--target` (or `--pool`) picks one. `confirm` asks on a
+terminal and nowhere else, and no MCP tool confirms: a held deployment is a
+person's to let go. The MCP tools are `deploy`, `deploy_status`,
+`deploy_logs` and `rollback`.
 
 A pool can deploy a pushed commit to an environment (`staging`,
 `production`) through a **deploy target**: an HTTP service whoever hosts
