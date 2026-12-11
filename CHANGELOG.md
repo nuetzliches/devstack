@@ -17,6 +17,14 @@ and listed with their assets on the
   secret or grant, so a public repository can carry it. devstack reads and
   checks the table; deploying through a target the pool calls follows (#701).
   A file that declares one wants `requires = "0.59.0"`.
+- A pool's coordinator keeps deploy targets and grants: an admin names a
+  target (an HTTP service the hosting runs, called with a bearer token the
+  coordinator keeps) for a repository and its environments, and grants
+  members or tags environments and branch patterns, none by default. It
+  carries a member's deploy of a pushed commit, the deployments, their
+  logs, a confirmation of a held one and a rollback to the target, and
+  audits each. The target's API is in docs/pool.md, "Deploy targets"; the
+  commands and the dashboard follow (#701).
 
 ### Fixed
 

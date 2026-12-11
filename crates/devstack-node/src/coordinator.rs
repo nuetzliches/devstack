@@ -1268,7 +1268,8 @@ struct Inner {
     public_url: String,
     fingerprint: String,
     /// One change of the pool's lists at a time: its MCP upstreams
-    /// (ADR-0069 option B) and its skill sets (ADR-0074).
+    /// (ADR-0069 option B), its skill sets (ADR-0074) and its deploy
+    /// targets (#701).
     upstreams: Mutex<()>,
     /// The skill sets to fetch again, and whether a fetch runs (ADR-0074).
     skill_fetch: Mutex<SkillFetch>,
@@ -1391,6 +1392,24 @@ fn router(shared: Shared) -> Router {
         .route(
             "/v1/admin/public-links/close",
             post(admin_public_links_close),
+        )
+        .route("/v1/deploy", get(deploy_targets))
+        .route("/v1/deploy/{target}", post(deploy_create))
+        .route("/v1/deploy/{target}/deployments", get(deploy_list))
+        .route("/v1/deploy/{target}/deployments/{id}", get(deploy_get))
+        .route("/v1/deploy/{target}/deployments/{id}/log", get(deploy_log))
+        .route(
+            "/v1/deploy/{target}/deployments/{id}/confirm",
+            post(deploy_confirm),
+        )
+        .route("/v1/deploy/{target}/rollback", post(deploy_rollback))
+        .route(
+            "/v1/admin/deploy-targets",
+            get(admin_deploy_targets).post(admin_deploy_target_put),
+        )
+        .route(
+            "/v1/admin/deploy-targets/{name}",
+            axum::routing::delete(admin_deploy_target_remove),
         )
         .route("/v1/admin/upstreams", post(admin_upstream_put))
         .route(
@@ -4017,6 +4036,377 @@ async fn admin_upstream_remove(
         .record(&by, "upstream-remove", &me.id, Some(name))
         .map_err(store_err)?;
     Ok(Json(crate::upstreams::load(&s.dir)))
+}
+
+// ------------------------------------------------------------ deploy targets
+// #701, review card approved 2026-12-10: the pool grants, the target deploys.
+
+/// The target `name` as `m` may use it; not found when no grant names them,
+/// so a member learns nothing of targets that are not theirs.
+fn deploy_target(s: &Inner, name: &str, m: &Member) -> ApiResult<crate::deploy::Target> {
+    crate::deploy::find(&s.dir, name)
+        .filter(|t| t.for_member(&m.id, &m.tags).is_some())
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            format!("the pool has no deploy target `{name}` for you"),
+        ))
+}
+
+/// A target's refusal or failure as the member's answer: it was not
+/// reached, or refused the coordinator, is the pool's problem (502); what it
+/// does not know is not found; any other refusal is a conflict with its
+/// state.
+fn target_err(e: crate::deploy::TargetError) -> (StatusCode, String) {
+    let status = match e.status {
+        404 => StatusCode::NOT_FOUND,
+        400..=499 if e.status != 401 && e.status != 403 => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    (status, e.message)
+}
+
+/// Call the target off the runtime's threads.
+async fn call_target<T: Send + 'static>(
+    t: &crate::deploy::Target,
+    f: impl FnOnce(crate::deploy::Client) -> std::result::Result<T, crate::deploy::TargetError>
+    + Send
+    + 'static,
+) -> ApiResult<T> {
+    let client = t.client();
+    tokio::task::spawn_blocking(move || f(client))
+        .await
+        .map_err(internal)?
+        .map_err(target_err)
+}
+
+fn requester(m: &Member) -> crate::deploy::Requester {
+    crate::deploy::Requester {
+        id: m.id.clone(),
+        name: m.name.clone(),
+    }
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+/// `GET /v1/deploy`: the targets granted to this member, with their
+/// environments and branch patterns.
+async fn deploy_targets(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+) -> ApiResult<Json<Vec<crate::deploy::MemberTarget>>> {
+    let m = member(&s, &peer)?;
+    Ok(Json(
+        crate::deploy::load(&s.dir)
+            .iter()
+            .filter_map(|t| t.for_member(&m.id, &m.tags))
+            .collect(),
+    ))
+}
+
+/// `POST /v1/deploy/{target}`: deploy a pushed commit (audited).
+async fn deploy_create(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath(name): UrlPath<String>,
+    Json(r): Json<crate::deploy::MemberDeploy>,
+) -> ApiResult<Json<crate::deploy::Deployment>> {
+    let m = member(&s, &peer)?;
+    let t = deploy_target(&s, &name, &m)?;
+    if !crate::deploy::valid_commit(&r.commit) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{}`: a deploy names the full commit id (40 or 64 hex digits) the remote has",
+                r.commit
+            ),
+        ));
+    }
+    let Some(branch) = crate::deploy::branch(&r.branch).map(str::to_string) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{}`: the branch the commit is on, such as `main`",
+                r.branch
+            ),
+        ));
+    };
+    if !t.environments.contains(&r.environment) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("`{name}` serves no environment `{}`", r.environment),
+        ));
+    }
+    if !t.grants_deploy(&m.id, &m.tags, &r.environment, &branch) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "the pool does not grant you deploying `{branch}` to `{}` of `{name}`",
+                r.environment
+            ),
+        ));
+    }
+    let req = crate::deploy::DeployRequest {
+        repository: t.repository.clone(),
+        environment: r.environment.clone(),
+        commit: r.commit.to_ascii_lowercase(),
+        branch: branch.clone(),
+        requested_by: requester(&m),
+    };
+    let d = call_target(&t, move |c| c.deploy(&req)).await?;
+    let by = format!("{} ({})", m.id, m.name);
+    s.store
+        .record(
+            &by,
+            "deploy",
+            &m.id,
+            Some(format!(
+                "{name} {} {branch} {} -> {}",
+                r.environment,
+                short(&r.commit),
+                d.id
+            )),
+        )
+        .map_err(store_err)?;
+    Ok(Json(d))
+}
+
+#[derive(Deserialize)]
+struct DeploymentsQuery {
+    environment: String,
+}
+
+/// `GET /v1/deploy/{target}/deployments?environment=`: newest first.
+async fn deploy_list(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath(name): UrlPath<String>,
+    axum::extract::Query(q): axum::extract::Query<DeploymentsQuery>,
+) -> ApiResult<Json<Vec<crate::deploy::Deployment>>> {
+    let m = member(&s, &peer)?;
+    let t = deploy_target(&s, &name, &m)?;
+    if !t.grants_env(&m.id, &m.tags, &q.environment) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("`{name}` has no environment `{}` for you", q.environment),
+        ));
+    }
+    let env = q.environment.clone();
+    let all = call_target(&t, move |c| c.list(&env)).await?;
+    Ok(Json(
+        all.into_iter()
+            .filter(|d| d.environment == q.environment)
+            .collect(),
+    ))
+}
+
+/// The deployment `id` of `t`, when the member may see its environment.
+async fn deployment(
+    t: &crate::deploy::Target,
+    m: &Member,
+    id: &str,
+) -> ApiResult<crate::deploy::Deployment> {
+    if !crate::deploy::valid_id(id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("`{id}`: not a deployment id"),
+        ));
+    }
+    let id = id.to_string();
+    let d = call_target(t, move |c| c.get_one(&id)).await?;
+    if !t.grants_env(&m.id, &m.tags, &d.environment) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("`{}` has no deployment `{}` for you", t.name, d.id),
+        ));
+    }
+    Ok(d)
+}
+
+/// `GET /v1/deploy/{target}/deployments/{id}`.
+async fn deploy_get(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath((name, id)): UrlPath<(String, String)>,
+) -> ApiResult<Json<crate::deploy::Deployment>> {
+    let m = member(&s, &peer)?;
+    let t = deploy_target(&s, &name, &m)?;
+    deployment(&t, &m, &id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    offset: u64,
+}
+
+/// `GET /v1/deploy/{target}/deployments/{id}/log?offset=`.
+async fn deploy_log(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath((name, id)): UrlPath<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<LogQuery>,
+) -> ApiResult<Json<crate::deploy::Log>> {
+    let m = member(&s, &peer)?;
+    let t = deploy_target(&s, &name, &m)?;
+    let d = deployment(&t, &m, &id).await?;
+    call_target(&t, move |c| c.log(&d.id, q.offset))
+        .await
+        .map(Json)
+}
+
+/// `POST /v1/deploy/{target}/deployments/{id}/confirm`: let a held
+/// deployment go on (audited). Only a member who may deploy its branch
+/// there confirms it.
+async fn deploy_confirm(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath((name, id)): UrlPath<(String, String)>,
+) -> ApiResult<Json<crate::deploy::Deployment>> {
+    let m = member(&s, &peer)?;
+    let t = deploy_target(&s, &name, &m)?;
+    let d = deployment(&t, &m, &id).await?;
+    if !t.grants_deploy(&m.id, &m.tags, &d.environment, &d.branch) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "the pool does not grant you deploying `{}` to `{}`, so you cannot confirm it",
+                d.branch, d.environment
+            ),
+        ));
+    }
+    if d.state != crate::deploy::State::Held {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("`{}` waits for no confirmation", d.id),
+        ));
+    }
+    let by = requester(&m);
+    let did = d.id.clone();
+    let done = call_target(&t, move |c| c.confirm(&did, &by)).await?;
+    s.store
+        .record(
+            &format!("{} ({})", m.id, m.name),
+            "deploy-confirm",
+            &m.id,
+            Some(format!("{name} {} {}", d.environment, d.id)),
+        )
+        .map_err(store_err)?;
+    Ok(Json(done))
+}
+
+/// `POST /v1/deploy/{target}/rollback`: put an earlier deployment of an
+/// environment back (audited).
+async fn deploy_rollback(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath(name): UrlPath<String>,
+    Json(r): Json<crate::deploy::MemberRollback>,
+) -> ApiResult<Json<crate::deploy::Deployment>> {
+    let m = member(&s, &peer)?;
+    let t = deploy_target(&s, &name, &m)?;
+    if !t.grants_env(&m.id, &m.tags, &r.environment) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "the pool does not grant you `{}` of `{name}`",
+                r.environment
+            ),
+        ));
+    }
+    if let Some(to) = r.to.as_deref().filter(|to| !crate::deploy::valid_id(to)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("`{to}`: not a deployment id"),
+        ));
+    }
+    let req = crate::deploy::RollbackRequest {
+        repository: t.repository.clone(),
+        environment: r.environment.clone(),
+        to: r.to.clone(),
+        requested_by: requester(&m),
+    };
+    let d = call_target(&t, move |c| c.rollback(&req)).await?;
+    s.store
+        .record(
+            &format!("{} ({})", m.id, m.name),
+            "deploy-rollback",
+            &m.id,
+            Some(format!(
+                "{name} {} -> {} ({})",
+                r.environment,
+                d.id,
+                short(&d.commit)
+            )),
+        )
+        .map_err(store_err)?;
+    Ok(Json(d))
+}
+
+/// `GET /v1/admin/deploy-targets`: every target with its grants, a token
+/// only as `true` (admins only).
+async fn admin_deploy_targets(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    admin(&s, &peer)?;
+    Ok(Json(
+        crate::deploy::load(&s.dir)
+            .iter()
+            .map(crate::deploy::Target::redacted)
+            .collect(),
+    ))
+}
+
+/// `POST /v1/admin/deploy-targets`: add a target, or change the one of its
+/// name, its grants included (admins only; audited).
+async fn admin_deploy_target_put(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    Json(t): Json<crate::deploy::Target>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let (me, by) = admin(&s, &peer)?;
+    let detail = format!(
+        "{} {} {} grants: {}",
+        t.name,
+        t.url,
+        t.repository,
+        serde_json::to_string(&t.grants).unwrap_or_default()
+    );
+    {
+        let _one = s.upstreams.lock().unwrap();
+        crate::deploy::put(&s.dir, t)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+            .map_err(internal)?;
+    }
+    s.store
+        .record(&by, "deploy-target", &me.id, Some(detail))
+        .map_err(store_err)?;
+    admin_deploy_targets(AxState(s), Extension(peer)).await
+}
+
+/// `DELETE /v1/admin/deploy-targets/{name}` (admins only; audited).
+async fn admin_deploy_target_remove(
+    AxState(s): AxState<Shared>,
+    Extension(peer): Extension<Peer>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let (me, by) = admin(&s, &peer)?;
+    let removed = {
+        let _one = s.upstreams.lock().unwrap();
+        crate::deploy::remove(&s.dir, &name).map_err(internal)?
+    };
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("the pool has no deploy target `{name}`"),
+        ));
+    }
+    s.store
+        .record(&by, "deploy-target-remove", &me.id, Some(name))
+        .map_err(store_err)?;
+    admin_deploy_targets(AxState(s), Extension(peer)).await
 }
 
 async fn admin_audit(

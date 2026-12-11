@@ -671,6 +671,86 @@ impl Local {
         self.delete(&format!("/v1/admin/upstreams/{name}"))
     }
 
+    /// The deploy targets the pool grants this member (#701); none from a
+    /// coordinator before them (`404`).
+    pub fn deploy_targets(&self) -> Result<Vec<crate::deploy::MemberTarget>> {
+        match self.get("/v1/deploy") {
+            Err(MemberError::Status(404, _)) => Ok(Vec::new()),
+            r => r,
+        }
+    }
+
+    /// Deploy a pushed commit through `target`.
+    pub fn deploy(
+        &self,
+        target: &str,
+        r: &crate::deploy::MemberDeploy,
+    ) -> Result<crate::deploy::Deployment> {
+        self.post(&format!("/v1/deploy/{target}"), r)
+    }
+
+    /// The deployments of `environment` at `target`, newest first.
+    pub fn deployments(
+        &self,
+        target: &str,
+        environment: &str,
+    ) -> Result<Vec<crate::deploy::Deployment>> {
+        self.get(&format!(
+            "/v1/deploy/{target}/deployments?environment={environment}"
+        ))
+    }
+
+    pub fn deployment(&self, target: &str, id: &str) -> Result<crate::deploy::Deployment> {
+        self.get(&format!("/v1/deploy/{target}/deployments/{id}"))
+    }
+
+    /// A deployment's log from `offset`.
+    pub fn deployment_log(
+        &self,
+        target: &str,
+        id: &str,
+        offset: u64,
+    ) -> Result<crate::deploy::Log> {
+        self.get(&format!(
+            "/v1/deploy/{target}/deployments/{id}/log?offset={offset}"
+        ))
+    }
+
+    /// Let a held deployment go on.
+    pub fn deployment_confirm(&self, target: &str, id: &str) -> Result<crate::deploy::Deployment> {
+        self.post(
+            &format!("/v1/deploy/{target}/deployments/{id}/confirm"),
+            &serde_json::json!({}),
+        )
+    }
+
+    /// Put an earlier deployment of an environment back.
+    pub fn rollback(
+        &self,
+        target: &str,
+        r: &crate::deploy::MemberRollback,
+    ) -> Result<crate::deploy::Deployment> {
+        self.post(&format!("/v1/deploy/{target}/rollback"), r)
+    }
+
+    /// Every deploy target with its grants, tokens as `true` (admins only).
+    pub fn admin_deploy_targets(&self) -> Result<Vec<serde_json::Value>> {
+        self.get("/v1/admin/deploy-targets")
+    }
+
+    /// Add a deploy target, or change it (admins only).
+    pub fn admin_deploy_target_put(
+        &self,
+        t: &crate::deploy::Target,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.post("/v1/admin/deploy-targets", t)
+    }
+
+    /// Take a deploy target off the pool (admins only).
+    pub fn admin_deploy_target_remove(&self, name: &str) -> Result<()> {
+        self.delete(&format!("/v1/admin/deploy-targets/{name}"))
+    }
+
     /// The skill sets the pool gives this member, as last fetched
     /// (ADR-0074); none from a coordinator before them (`404`).
     pub fn skills(&self) -> Result<Vec<crate::skills::SetManifest>> {
