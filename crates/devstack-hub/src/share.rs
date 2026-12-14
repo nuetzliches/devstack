@@ -570,7 +570,14 @@ mod tests {
         // The agent stops: the hub reports the machine again.
         let _ = stop.send(());
         agent.join().unwrap();
-        assert!(!node::agent_runs(md.path()));
+        // The agent closed its lock file when `serve` returned, but a process
+        // another test spawns at this moment holds a copy of the descriptor
+        // between its fork and its exec (close-on-exec acts only at the exec),
+        // and with it the lock (#691, #712). The hub's next round sees it
+        // free; so does this one, a moment later.
+        wait_for(5, "the agent's lock is free", || {
+            !node::agent_runs(md.path())
+        });
         assert!(matches!(
             round(md.path(), total, &[]),
             Ok(Round::Reported(_))
