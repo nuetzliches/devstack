@@ -605,6 +605,7 @@ pub fn tools() -> Vec<Value> {
             "Where a lane could start before starting it (ADR-0025, ADR-0026 point 3): this machine's free CPU and memory, and for each joined pool every node with its free and used CPU and memory, free disk, lanes running, devstack version, and the coordinator's rank and reason (`keeps this lane's data`, `the repository ran there`, `free capacity`, or why it cannot take it); and where lanes start without `on` (`default_on`). Read only. Choose `on` from it, or `pool` to let the coordinator decide. The coordinator's GET /v1/placement and /v1/nodes, with this member's certificate.",
             json!({
                 "lane": { "type": "string", "description": "The lane's name (see `lanes`)" },
+                "profile": { "type": "string", "description": "As it would start with this profile of the stack file (its `need`, GPUs included); without it, the profile the lane runs with" },
             }),
             &["lane"],
             true,
@@ -1229,8 +1230,9 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
         }
         "placement" => {
             let lane = name_arg(args, "lane")?;
+            let profile = args["profile"].as_str();
             Ok(serde_json::to_string_pretty(&client::placement(
-                file, lane,
+                file, lane, profile,
             )?)?)
         }
         "lanes" => {

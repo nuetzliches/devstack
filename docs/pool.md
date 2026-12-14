@@ -257,6 +257,7 @@ being asked each time, so it is set by hand, never by joining:
 devstack pool default-on pool          # or a pool's name, a node, <pool>:<node>; or the pool area
 devstack pool default-on local         # back to this machine
 devstack pool placement <lane>         # where it could go: each node's load, the coordinator's order and why
+devstack pool placement <lane> --profile face   # as it would start with that profile (its need, GPUs included)
 ```
 
 `devstack up` in a worktree, `devstack lane start` and an agent's `up` and

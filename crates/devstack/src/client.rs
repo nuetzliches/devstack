@@ -3310,14 +3310,18 @@ pub fn ensure_engine(stack_file: &Path, mut progress: impl FnMut(&str)) -> Resul
 /// free capacity, and per joined pool each node with its load, its lanes
 /// and the coordinator's order and reason; and where lanes go by default.
 /// What `devstack pool placement` prints and the MCP `placement` returns.
-pub fn placement(stack_file: &Path, lane: &str) -> Result<Value> {
+pub fn placement(stack_file: &Path, lane: &str, profile: Option<&str>) -> Result<Value> {
     use devstack_node::member;
     let stack = devstack_config::load(stack_file)?;
     let repo = stack.stack.name.clone();
-    let blocked = devstack_daemon::lanes::lane_not_in_pool(
-        &devstack_proc::long_path(&std::path::absolute(stack_file)?),
-        lane,
-    );
+    let file = devstack_proc::long_path(&std::path::absolute(stack_file)?);
+    let blocked = devstack_daemon::lanes::lane_not_in_pool(&file, lane);
+    // With the profile named, else the one the lane runs with.
+    let profile = profile
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| running_profile(stack_file, lane));
+    let need = placement_need(&file, lane, profile.as_deref());
     let state = devstack_daemon::remote::state_dir();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let here = serde_json::json!({
@@ -3341,7 +3345,7 @@ pub fn placement(stack_file: &Path, lane: &str) -> Result<Value> {
         // its nodes' reports, without their policies (it says so).
         let mut computed_here = false;
         let order = local
-            .placement(&repo, lane, devstack_node::share::Need::default(), None)
+            .placement(&repo, lane, need, profile.as_deref())
             .or_else(|e| {
                 if !e.to_string().starts_with("404") {
                     return Err(e.to_string());
@@ -3359,7 +3363,7 @@ pub fn placement(stack_file: &Path, lane: &str) -> Result<Value> {
                     &me.id,
                     &repo,
                     lane,
-                    devstack_node::policy::floor_need(devstack_node::share::Need::default()),
+                    devstack_node::policy::floor_need(need),
                     Some(&devstack_node::version::Release::this()),
                 ))
             });
@@ -3421,25 +3425,60 @@ pub fn placement(stack_file: &Path, lane: &str) -> Result<Value> {
     Ok(serde_json::json!({
         "lane": lane,
         "repository": repo,
+        "profile": profile,
+        "gpus": need.gpus,
         "default_on": member::default_on(&state).unwrap_or_else(|| "local".into()),
         "here": here,
         "pools": pools,
     }))
 }
 
+/// What a placement asks the pool for `lane` of the stack in `file`, with
+/// `profile`: what its lease will hold at least (#728), the floor its stack
+/// file declares (`[lanes.need]` raised by the profile's `need`, GPUs
+/// included), as the lease of `up --on pool` takes it (ADR-0049 point 5,
+/// ADR-0114). The coordinator raises it to what its runs took.
+fn placement_need(file: &Path, lane: &str, profile: Option<&str>) -> devstack_node::share::Need {
+    devstack_daemon::lanes::lane_declared_need(file, lane, profile).unwrap_or_default()
+}
+
+/// The profile `lane` runs with, if this stack's daemon runs it.
+fn running_profile(stack_file: &Path, lane: &str) -> Option<String> {
+    let c = Client::probe(&state_dir(stack_file).ok()?).ok()??;
+    let lanes: Vec<Value> = serde_json::from_str(&c.get("/v1/lanes").ok()?).ok()?;
+    lanes
+        .iter()
+        .find(|l| l["name"] == lane)?
+        .get("profile")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// `devstack pool placement <lane>`: [`placement`] as a table.
-pub fn print_placement(stack_file: &Path, lane: &str) -> Result<()> {
-    let p = placement(stack_file, lane)?;
+pub fn print_placement(stack_file: &Path, lane: &str, profile: Option<&str>) -> Result<()> {
+    let p = placement(stack_file, lane, profile)?;
     let gib = |v: &Value| {
         v.as_u64().map_or("-".into(), |b| {
             format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
         })
     };
     println!(
-        "lane `{lane}` of `{}`; without --on it starts: {}",
+        "lane `{lane}` of `{}`{}; without --on it starts: {}",
         p["repository"].as_str().unwrap_or(""),
+        p["profile"]
+            .as_str()
+            .map_or(String::new(), |p| format!(" with profile `{p}`")),
         p["default_on"].as_str().unwrap_or("local")
     );
+    if let Some(n) = p["gpus"]["count"].as_u64() {
+        println!(
+            "it needs {n} GPU(s){}",
+            match p["gpus"]["memory"].as_u64().unwrap_or(0) {
+                0 => String::new(),
+                m => format!(" with {} each", gib(&m.into())),
+            }
+        );
+    }
     println!(
         "here: {} cores, {} of {} memory free",
         p["here"]["cpus"],
@@ -3527,6 +3566,70 @@ mod tests {
             super::Verdict::Ready => "ready".into(),
             super::Verdict::Pending(p) => format!("pending: {}", p.join("; ")),
             super::Verdict::Failed { service, reason } => format!("failed: {service}: {reason}"),
+        }
+    }
+
+    #[test]
+    fn placement_asks_for_the_gpus_the_profile_needs() {
+        // #728: a profile's `gpus` did not reach the placement, which then
+        // ranked a node without a GPU as able to take the lane.
+        use devstack_node::coordinator::{Report, rank};
+        use devstack_node::share::Gpu;
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devstack.toml");
+        std::fs::write(
+            &file,
+            "version = 1\n[stack]\nname = \"t\"\n[services.api]\nrun = \"x\"\n\
+             [lanes.need]\ncpus = 2\n\
+             [profiles.face]\nneed = { cpus = 6, disk = \"60G\", gpus = { count = 1, memory = \"14G\" } }\n",
+        )
+        .unwrap();
+        let plain = super::placement_need(&file, "wt", None);
+        assert_eq!((plain.cpus, plain.gpus), (2.0, None));
+        let need = super::placement_need(&file, "wt", Some("face"));
+        assert_eq!(need.cpus, 6.0);
+        let g = need.gpus.expect("the profile's GPUs");
+        assert_eq!((g.count, g.memory), (1, 14 * GIB));
+
+        let node = |gpus: Vec<Gpu>| Report {
+            sharing: true,
+            cpus: 12.0,
+            memory: 48 * GIB,
+            api: Some("https://n:1".into()),
+            devstack: Some(devstack_node::version::Release::this()),
+            disk_free: Some(900 * GIB),
+            gpus,
+            ..Report::default()
+        };
+        let gpu = |memory: u64| Gpu {
+            name: "gpu".into(),
+            memory,
+            offered: true,
+            ..Gpu::default()
+        };
+        let (none, small, big) = (
+            node(Vec::new()),
+            node(vec![gpu(8 * GIB)]),
+            node(vec![gpu(16 * GIB)]),
+        );
+        let got = rank(
+            &[
+                ("a", "none", &none),
+                ("b", "small", &small),
+                ("c", "big", &big),
+            ],
+            "me",
+            "t",
+            "wt",
+            devstack_node::policy::floor_need(need),
+            Some(&devstack_node::version::Release::this()),
+        );
+        let by = |n: &str| got.iter().find(|p| p.name == n).unwrap();
+        assert!(by("big").eligible, "{got:?}");
+        for n in ["none", "small"] {
+            assert!(!by(n).eligible, "{n} takes it: {got:?}");
+            assert!(by(n).why.contains("no GPU with 14.0 GiB"), "{got:?}");
         }
     }
 

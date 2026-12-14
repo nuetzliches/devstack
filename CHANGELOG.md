@@ -64,6 +64,17 @@ and listed with their assets on the
 
 ### Fixed
 
+- `devstack pool placement` and the MCP `placement` ask the pool for what
+  the lane's stack file declares it needs (`[lanes.need]`, raised by its
+  profile's `need`), GPUs included (#728). They sent no need at all, so a
+  node without a GPU was listed as able to take a lane whose profile needs
+  one. They take `--profile` (MCP `profile`), else the profile the lane
+  runs with; a node without a fitting GPU now says `cannot take it: offers
+  no GPU with 14.0 GiB or more, the lane asks for 1`. `devstack up --on
+  pool` was not affected: its lease carries the need, and both the
+  coordinator and the node refuse a node without such a GPU; its refusal
+  when no node has one now names the GPUs too.
+
 - `devstack secret set` with a value piped from Windows PowerShell 5.1
   kept the byte order mark PowerShell puts in front, as the first
   character of the secret (#653).

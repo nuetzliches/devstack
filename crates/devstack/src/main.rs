@@ -584,6 +584,11 @@ enum PoolAction {
     Placement {
         /// The lane (its name, see `devstack lane list`).
         lane: String,
+        /// As it would start with this profile of the stack file (its
+        /// `need`, GPUs included); without it, the profile the lane runs
+        /// with.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
     },
     /// The pool's deploy targets and who may deploy what through them.
     /// Only an admin adds, changes or removes one.
@@ -1578,7 +1583,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["pool", "placement", "feature"]).cmd,
-            Cmd::Pool { action: Some(PoolAction::Placement { lane }), .. } if lane == "feature"
+            Cmd::Pool { action: Some(PoolAction::Placement { lane, profile: None }), .. } if lane == "feature"
+        ));
+        assert!(matches!(
+            parse(&["pool", "placement", "feature", "--profile", "face"]).cmd,
+            Cmd::Pool { action: Some(PoolAction::Placement { profile: Some(p), .. }), .. } if p == "face"
         ));
         // `--dir` of `node members` is global to its actions.
         assert!(matches!(
