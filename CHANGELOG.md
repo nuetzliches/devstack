@@ -9,6 +9,21 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- `devstack status --wait [--timeout <dur>]` waits until the stack is ready,
+  instead of a polling loop around `devstack status` (#715): every started
+  service healthy, running or completed with 0, no change `not yet active`,
+  a lane's prepared links made. "Ready" means what `devstack up` waits for;
+  a service started by hand counts too, one stopped by someone does not. A
+  stack or lane that has not started yet (an `up` in the background) is
+  waited for. Exit code 0 when ready, 1 when a service failed or its latest
+  change failed or is held (named on stderr), 2 on timeout (default 10
+  minutes); the status table is printed at the end. The MCP tool `status`
+  takes the same as `wait: true` and `timeout_s` (default 300), and answers
+  `ready`, or an error starting with `failed: <service>` or `timeout:`
+  (ADR-0129).
+
 ### Fixed
 
 - A file the pool keeps and changes that cannot be read is no longer

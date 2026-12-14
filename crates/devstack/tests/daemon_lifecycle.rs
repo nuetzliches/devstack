@@ -1751,6 +1751,91 @@ run = "{brief}"
     s.ok(&["down"]);
 }
 
+/// `devstack status --wait` (#715): it waits for a stack not started yet
+/// (an `up` in the background) and exits 0 once it is ready, 1 naming a
+/// service that failed, 2 when its timeout runs out; the MCP tool alike.
+#[test]
+fn status_wait_waits_for_the_stack_and_names_a_failure() {
+    if !enabled("DEVSTACK_INTEGRATION") {
+        eprintln!("skipped: set DEVSTACK_INTEGRATION=1");
+        return;
+    }
+    let s = Stack::new(false);
+    let long = if cfg!(windows) {
+        "ping -n 600 127.0.0.1 >NUL"
+    } else {
+        "sleep 600"
+    };
+    std::fs::write(
+        s.file(),
+        format!(
+            r#"version = 1
+[stack]
+name = "wait"
+[services.web]
+kind = "devserver"
+run = "{long}"
+[services.broken]
+run = "exit 3"
+autostart = false
+"#
+        ),
+    )
+    .unwrap();
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+
+    // Nothing started: it waits, and says so when the time is up.
+    let o = s.cli(&["status", "--wait", "--timeout", "2s"], None);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("not started yet"), "{}", text(&o));
+
+    // An `up` in the background, `status --wait` right after it.
+    std::thread::scope(|sc| {
+        let up = sc.spawn(|| s.cli(&["up"], None));
+        let o = s.cli(&["status", "--wait", "--timeout", "120s"], None);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", text(&o), s.diag());
+        assert!(text(&o).contains("web"), "{}", text(&o));
+        let up = up.join().unwrap();
+        assert!(up.status.success(), "{}", text(&up));
+    });
+
+    // The MCP tool: the same rule, `ready` first.
+    let mut m = s.mcp();
+    m.request(
+        "initialize",
+        serde_json::json!({ "protocolVersion": "2025-06-18" }),
+    );
+    let (out, err) = m.call(
+        "status",
+        serde_json::json!({ "wait": true, "timeout_s": 60 }),
+    );
+    assert!(!err && out.starts_with("ready"), "{out}");
+
+    // A service started by hand counts: its failure is named, exit code 1.
+    let _ = s.cli(&["start", "broken"], None);
+    let o = s.cli(&["status", "--wait", "--timeout", "60s"], None);
+    assert_eq!(o.status.code(), Some(1), "{}\n{}", text(&o), s.diag());
+    assert!(text(&o).contains("broken failed"), "{}", text(&o));
+    let (out, err) = m.call(
+        "status",
+        serde_json::json!({ "wait": true, "timeout_s": 60 }),
+    );
+    assert!(err && out.contains("failed: broken"), "{out}");
+    m.close();
+
+    // Stopped by someone, it is no longer waited for.
+    s.ok(&["stop", "broken"]);
+    let o = s.cli(&["status", "--wait", "--timeout", "30s"], None);
+    assert_eq!(o.status.code(), Some(0), "{}\n{}", text(&o), s.diag());
+    s.ok(&["down"]);
+}
+
 /// The main tree's `up` right after a `down` that only stopped it (the MCP
 /// tool's `POST /v1/down`): the daemon, in its few seconds before it ends by
 /// itself, still held the stack file it read at its start, and the `up` ran

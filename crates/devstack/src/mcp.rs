@@ -482,8 +482,11 @@ pub fn tools() -> Vec<Value> {
     vec![
         tool(
             "status",
-            "State of every service (build id, port, pid), the infrastructure containers and the commands the stack offers. GET /v1/stack.",
-            json!({}),
+            "State of every service (build id, port, pid), the infrastructure containers and the commands the stack offers. GET /v1/stack. With `wait`: first wait until the stack is ready, instead of polling `status` yourself: every started service healthy or running, a job completed with 0, no change `not yet active`, the lane's prepared links made; a stack or lane still starting (an `up` in the background) is waited for. Answers `ready` and the status, or an error starting with `failed: <service>` or `timeout:`.",
+            json!({
+                "wait": { "type": "boolean", "description": "Wait until the stack is ready, a service failed, or `timeout_s` ran out" },
+                "timeout_s": { "type": "integer", "minimum": 1, "description": "With `wait`: give up after this many seconds (default 300); the stack keeps starting" },
+            }),
             &[],
             true,
         ),
@@ -812,6 +815,17 @@ fn connect(file: &Path) -> Result<Client> {
         .ok_or_else(|| anyhow::anyhow!("no daemon is running for this stack; call `up` first"))
 }
 
+/// The `status` tool's text of `stack`: the table, the lanes, the dashboard.
+fn status_view(c: &Client, stack: Value, file: &Path) -> String {
+    let mut text = client::status_text(&client::with_shift_back(stack, file));
+    if let Some(n) = client::lanes_note(c) {
+        text.push_str(&format!("\n{n}\n"));
+    }
+    let lane = c.lane().filter(|l| *l != "-");
+    text.push_str(&format!("\n{}\n", dashboard_line(file, lane)));
+    text
+}
+
 fn checked(status: u16, body: String) -> Result<String> {
     if status >= 400 {
         anyhow::bail!("{}", client::error_text(&body));
@@ -827,15 +841,35 @@ fn dashboard_line(file: &Path, lane: Option<&str>) -> String {
 
 fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
     match name {
+        "status" if args["wait"] == true => {
+            // The rule of `devstack status --wait` (#715); shorter by default
+            // than the CLI's 10 minutes, as clients end a tool call sooner.
+            let timeout = Duration::from_secs(args["timeout_s"].as_u64().unwrap_or(300));
+            let view = |stack: Option<Value>| -> String {
+                match (stack, connect(file)) {
+                    (Some(s), Ok(c)) => status_view(&c, s, file),
+                    _ => String::new(),
+                }
+            };
+            match client::wait_ready(file, timeout, |_, _| {})? {
+                client::WaitOutcome::Ready(stack) => Ok(format!("ready\n\n{}", view(Some(stack)))),
+                client::WaitOutcome::Failed {
+                    service,
+                    reason,
+                    stack,
+                } => anyhow::bail!("failed: {service}\n{reason}\n\n{}", view(stack)),
+                client::WaitOutcome::TimedOut { stack, pending } => anyhow::bail!(
+                    "timeout: not ready within {}; still waiting for:\n  {}\n\n{}",
+                    client::duration_text(timeout),
+                    pending.join("\n  "),
+                    view(stack)
+                ),
+            }
+        }
         "status" => {
             let c = connect(file)?;
-            let mut text = client::status_text(&client::with_shift_back(c.stack()?, file));
-            if let Some(n) = client::lanes_note(&c) {
-                text.push_str(&format!("\n{n}\n"));
-            }
-            let lane = c.lane().filter(|l| *l != "-");
-            text.push_str(&format!("\n{}\n", dashboard_line(file, lane)));
-            Ok(text)
+            let stack = c.stack()?;
+            Ok(status_view(&c, stack, file))
         }
         "up" => {
             let timeout = Duration::from_secs(args["timeout_s"].as_u64().unwrap_or(600));
