@@ -3,10 +3,13 @@
 //! memory and CPU time.
 
 use crate::{ProcError, Result, Usage};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ machine
 
@@ -109,10 +112,72 @@ fn live(pid: i32) -> bool {
 /// CPU time (user plus kernel, microseconds) and memory (bytes) of one
 /// process; zero for what cannot be read.
 pub(crate) fn process_usage(pid: u32) -> (u64, u64) {
-    (
-        proc_cpu_us(pid),
-        proc_pss(pid).unwrap_or_else(|| proc_rss(pid)),
-    )
+    (proc_cpu_us(pid), proc_memory(pid))
+}
+
+/// How long a process's exact proportional set stands for it (#636): the
+/// kernel walks every mapping of the process for `smaps_rollup`, about 12 ms
+/// for a .NET service of 0.9 GB, against a few microseconds for `statm`.
+const PSS_EVERY: Duration = Duration::from_secs(30);
+
+/// The last exact reading of a process: when, and how much of its resident
+/// set it shares with others (resident less proportional set).
+struct Exact {
+    /// The process's start time: a reused pid is another process.
+    start: u64,
+    at: Instant,
+    shared: u64,
+}
+
+static EXACT: LazyLock<Mutex<HashMap<u32, Exact>>> = LazyLock::new(Mutex::default);
+
+/// Its proportional set ([`proc_pss`]), read exactly at most every
+/// [`PSS_EVERY`]; in between its resident set less the part it shared at
+/// the last reading. What a process shares (the runtime's pages) stays
+/// about the same while what it owns grows, and that counts fully in both.
+fn proc_memory(pid: u32) -> u64 {
+    let rss = proc_rss(pid);
+    let start = start_time(pid as i32).unwrap_or(0);
+    let mut exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    memory(&mut exact, pid, start, rss, Instant::now(), || {
+        proc_pss(pid)
+    })
+}
+
+fn memory(
+    exact: &mut HashMap<u32, Exact>,
+    pid: u32,
+    start: u64,
+    rss: u64,
+    now: Instant,
+    pss: impl FnOnce() -> Option<u64>,
+) -> u64 {
+    if let Some(e) = exact.get(&pid)
+        && e.start == start
+        && now.duration_since(e.at) < PSS_EVERY
+    {
+        return rss.saturating_sub(e.shared);
+    }
+    // Who was not read for two periods is gone, or no longer measured.
+    exact.retain(|_, e| now.duration_since(e.at) < 2 * PSS_EVERY);
+    match pss() {
+        Some(pss) => {
+            let shared = rss.saturating_sub(pss);
+            exact.insert(
+                pid,
+                Exact {
+                    start,
+                    at: now,
+                    shared,
+                },
+            );
+            pss
+        }
+        None => {
+            exact.remove(&pid);
+            rss
+        }
+    }
 }
 
 /// Its proportional set: each page it shares with others counted by its
@@ -318,6 +383,65 @@ mod tests {
         // Read again: the process lives, its pages change by a few.
         let used = process_usage(me).1;
         assert!(used.abs_diff(pss) < pss / 4, "used {used}, pss {pss}");
+    }
+
+    #[test]
+    fn the_exact_figure_is_read_every_period_and_estimated_between() {
+        const MB: u64 = 1 << 20;
+        let mut exact = HashMap::new();
+        let t0 = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        fn counted(reads: &std::cell::Cell<u32>, v: u64) -> impl FnOnce() -> Option<u64> + '_ {
+            move || {
+                reads.set(reads.get() + 1);
+                Some(v)
+            }
+        }
+        let pss = |v| counted(&reads, v);
+        // First sample: exact. 900 MB resident, 700 MB its own share.
+        assert_eq!(
+            memory(&mut exact, 7, 100, 900 * MB, t0, pss(700 * MB)),
+            700 * MB
+        );
+        // It grows by 1.1 GB of its own: the 200 MB it shares stay.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(memory(&mut exact, 7, 100, 2000 * MB, t1, pss(0)), 1800 * MB);
+        assert_eq!(reads.get(), 1, "not read again within the period");
+        // After the period: exact again.
+        let t2 = t0 + PSS_EVERY;
+        assert_eq!(
+            memory(&mut exact, 7, 100, 2000 * MB, t2, pss(1750 * MB)),
+            1750 * MB
+        );
+        assert_eq!(reads.get(), 2);
+        // The pid reused by another process: exact, not the old estimate.
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(
+            memory(&mut exact, 7, 555, 50 * MB, t3, pss(40 * MB)),
+            40 * MB
+        );
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_read_exactly_counts_its_resident_set() {
+        let mut exact = HashMap::new();
+        let t0 = Instant::now();
+        assert_eq!(memory(&mut exact, 7, 1, 500, t0, || None), 500);
+        assert!(exact.is_empty());
+        // Every sample tries again: the estimate needs an exact reading.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(memory(&mut exact, 7, 1, 500, t1, || Some(300)), 300);
+    }
+
+    #[test]
+    fn processes_no_longer_measured_are_forgotten() {
+        let mut exact = HashMap::new();
+        let t0 = Instant::now();
+        memory(&mut exact, 1, 1, 10, t0, || Some(5));
+        let later = t0 + 2 * PSS_EVERY;
+        memory(&mut exact, 2, 1, 10, later, || Some(5));
+        assert!(!exact.contains_key(&1) && exact.contains_key(&2));
     }
 
     #[test]

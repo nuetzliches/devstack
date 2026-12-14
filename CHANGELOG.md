@@ -34,6 +34,13 @@ and listed with their assets on the
   pools keep working. *ring*, which rustls deprecated, is no longer built;
   ureq is at 3.6. Building devstack from source needs a C compiler on every
   platform (aws-lc); the archives are about 0.5 to 0.8 MB larger.
+- Linux: a service's memory without a usable cgroup costs the daemon far
+  less (#636). The exact proportional set (`smaps_rollup`, which walks every
+  mapping of a process: about 12 ms for a .NET service of 0.9 GB, 68 ms for
+  a lane with .NET, Node and Chrome) is read at most every 30 seconds per
+  process instead of every two; in between devstack takes the resident set
+  less the part the process shared at the last exact reading. A new process
+  is read exactly first (ADR-0119, addendum 2026-12-14).
 
 ### Fixed
 

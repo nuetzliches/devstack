@@ -78,3 +78,26 @@ As built (point 3, a pull request of its own after #626):
 - The build servers are still counted, now where one sees them; ending them
   sooner (fewer MSBuild nodes per build) is the user's build command's
   choice, not devstack's.
+
+## Addendum 2026-12-14: the proportional set is read every 30 seconds
+
+Card approved by the owner on 2026-12-14 (points 1–3, #636). For
+`smaps_rollup` the kernel walks every mapping of the process. Measured on a
+pool node (Linux 6.8) in a lane with a .NET service, Node processes and
+headless Chrome (42 processes): about 12 ms of kernel time for the .NET
+process with 0.9 GB resident, about 68 ms for the whole lane per sample,
+against 2.5 ms for `statm`. Every two seconds that was 3–4 % of a core per
+lane, and it grows with the resident set (about 13 ms per GB).
+
+1. A process without a usable cgroup is read exactly from `smaps_rollup`
+   at most every 30 seconds (`PSS_EVERY` in `crates/devstack-proc/src/linux.rs`).
+   In between its memory is the resident set from `statm` less the part it
+   shared at the last exact reading (resident less proportional set): what
+   a process shares, such as the runtime's pages, stays about the same,
+   while what it owns grows and counts fully in both. A ratio would take a
+   growing process too low.
+2. A process seen for the first time, or a pid now held by another process
+   (told by its start time), is read exactly first. One whose
+   `smaps_rollup` cannot be read counts its resident set, as before, and is
+   tried again at the next sample.
+3. Unchanged: the cgroup's `memory.current`, Windows and macOS.
