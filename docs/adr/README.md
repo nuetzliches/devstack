@@ -211,3 +211,4 @@ stay.
 | [0126](0126-the-hubs-summary-carries-each-trees-state.md) | The hub's summary carries each tree's state; the sidebar's dots come from it | Accepted (card in the pull request); built |
 | [0127](0127-a-build-context-a-node-refuses-shows-before-the-lane-goes-there.md) | A build context a node refuses shows before the lane goes there: `check --compose` warns, `up --on` refuses before the lease | Accepted (card in the pull request); built |
 | [0128](0128-a-pushed-commit-is-deployed-through-a-deploy-target-the-pool-calls.md) | A pushed commit is deployed through a deploy target the pool calls; devstack ships the protocol and its clients, not a hosting agent | Accepted (card in #702); built |
+| [0129](0129-status-wait-is-the-ready-rule-of-up-for-scripts-and-agents.md) | `status --wait` is the ready rule of `up`, for scripts and agents: exit 0/1/2, waits for a stack still starting; the MCP `status` alike | Accepted (card in the pull request); built |

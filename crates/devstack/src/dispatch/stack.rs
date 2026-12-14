@@ -44,10 +44,44 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
             print!("{}", client::journal_text(&c.journal()?, lines));
             Ok(())
         }
-        Cmd::Status => {
+        Cmd::Status { wait: false, .. } => {
             let c = client::need(&client::state_dir(file)?)?;
             client::print_status_for(&c.stack()?, file);
             Ok(())
+        }
+        Cmd::Status {
+            wait: true,
+            timeout,
+        } => {
+            // Exit codes 0, 1, 2 are what scripts branch on (#715).
+            match client::wait_ready(file, timeout, |_, _| {})? {
+                client::WaitOutcome::Ready(stack) => {
+                    client::print_status_for(&stack, file);
+                    Ok(())
+                }
+                client::WaitOutcome::Failed {
+                    service,
+                    reason,
+                    stack,
+                } => {
+                    if let Some(s) = stack {
+                        client::print_status_for(&s, file);
+                    }
+                    eprintln!("\n{service} failed:\n{reason}");
+                    std::process::exit(1);
+                }
+                client::WaitOutcome::TimedOut { stack, pending } => {
+                    if let Some(s) = stack {
+                        client::print_status_for(&s, file);
+                    }
+                    eprintln!(
+                        "\nnot ready within {}; still waiting for:\n  {}",
+                        client::duration_text(timeout),
+                        pending.join("\n  ")
+                    );
+                    std::process::exit(2);
+                }
+            }
         }
         Cmd::Mcp => mcp::serve(file),
         Cmd::Secret { action } => secret(file, action),

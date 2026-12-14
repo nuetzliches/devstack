@@ -105,7 +105,18 @@ enum Cmd {
         all: bool,
     },
     /// State of services and infrastructure.
-    Status,
+    Status {
+        /// Wait until every started service is ready (healthy, running, a
+        /// job completed with 0), no change is still on its way and the
+        /// prepared links are made; also while the stack or lane is still
+        /// starting. Exit code 0 ready, 1 a service failed, 2 timed out.
+        #[arg(long)]
+        wait: bool,
+        /// How long `--wait` waits: `90s`, `10m`.
+        #[arg(long, requires = "wait", default_value = "10m",
+              value_parser = devstack_config::model::parse_duration)]
+        timeout: std::time::Duration,
+    },
     /// What changed the stack at runtime, and through which client: the
     /// dashboard, the CLI, an agent's MCP server, the tray, or devstack
     /// itself (ADR-0067). Look here before taking a state for a fault.
@@ -1148,7 +1159,7 @@ fn needs_stack_file(cmd: &Cmd) -> bool {
         Cmd::Check { .. }
             | Cmd::Build { .. }
             | Cmd::Up { .. }
-            | Cmd::Status
+            | Cmd::Status { .. }
             | Cmd::Journal { .. }
             | Cmd::Env { .. }
             | Cmd::Start { .. }
@@ -1215,7 +1226,7 @@ fn main() -> Result<()> {
         | Cmd::Build { .. }
         | Cmd::Up { .. }
         | Cmd::Down { .. }
-        | Cmd::Status
+        | Cmd::Status { .. }
         | Cmd::Journal { .. }
         | Cmd::Env { .. }
         | Cmd::Schema

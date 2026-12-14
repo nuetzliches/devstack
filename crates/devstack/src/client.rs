@@ -1364,150 +1364,370 @@ pub fn start_and_wait(
     if status >= 400 {
         bail!("{}", error_text(&body));
     }
-    let stack_cfg = devstack_config::load(stack_file)?;
-    // What starts is what the profile the tree runs with says (ADR-0041).
-    let profile = c.stack()?["profile"].as_str().map(str::to_string);
-    // The containers the profile leaves out (`skip`, ADR-0058) never start.
-    let skip: Vec<String> = profile
-        .as_deref()
-        .and_then(|p| stack_cfg.profiles.get(p))
-        .map(|p| p.skip.clone())
-        .unwrap_or_default();
-    let stack_cfg = match profile.as_deref() {
-        Some(p) => stack_cfg.with_profile(p).unwrap_or(stack_cfg),
-        None => stack_cfg,
-    };
-    let expected: Vec<String> = stack_cfg
-        .services
-        .iter()
-        .filter(|(_, s)| {
-            s.autostart
-                && (s.platforms.is_empty()
-                    || s.platforms
-                        .contains(&devstack_config::model::Platform::current()))
-                && (c.lane().is_none() || !s.singleton())
-        })
-        .map(|(n, _)| n.clone())
-        .collect();
-    let mut last: std::collections::BTreeMap<String, String> = Default::default();
+    let mut ready = Readiness::new(c, stack_file, false)?;
     let t0 = Instant::now();
-    // Since when the containers alone hold the start up, and since when a
-    // group's view has carried an error.
-    let mut containers_since: Option<Instant> = None;
-    let mut errored: std::collections::BTreeMap<String, Instant> = Default::default();
     loop {
         let stack = c.stack()?;
-        // A lane serves the main ports: what it took over is stopped here
-        // and stays so (a restart gives a carried lane the main slot back
-        // right after `up`, ADR-0052); waiting for it would never end.
-        let served_elsewhere = stack["main_served_by"].is_string();
-        let mut done = true;
-        let mut failed: Vec<(String, String)> = Vec::new();
-        for s in stack["services"].as_array().into_iter().flatten() {
-            let name = s["name"].as_str().unwrap_or("").to_string();
-            let st = state_of(s);
-            if last.get(&name) != Some(&st) {
-                progress(&name, &st);
-                last.insert(name.clone(), st);
+        match ready.judge(&stack, &mut progress) {
+            Verdict::Ready => return Ok(UpOutcome::Ready(stack)),
+            Verdict::Failed { service, reason } => {
+                return Ok(UpOutcome::Failed { service, reason });
             }
-            if expected.contains(&name) {
-                let state = s["status"]["state"].as_str().unwrap_or("");
-                match state {
-                    // A job runs until it ends (#544): `up` waits for it.
-                    "running" if s["kind"] == "job" => done = false,
-                    "healthy" | "running" => {}
-                    "stopped" if served_elsewhere => {}
-                    "completed" if s["status"]["exit_code"] == 0 => {}
-                    "failed" | "exited" => failed.push((
-                        name.clone(),
-                        s["status"]["reason"].as_str().unwrap_or("").to_string(),
-                    )),
-                    _ => done = false,
-                }
-            }
-        }
-        // Its containers too: a stack of Compose groups alone has no service
-        // to wait for, and `up` answered while its images were still built.
-        let mut waiting = Vec::new();
-        for (g, group) in &stack_cfg.compose {
-            if skip.iter().any(|k| k == &format!("compose.{g}")) {
-                continue;
-            }
-            let view = stack["infra"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|v| v["group"] == g.as_str());
-            match view.and_then(|v| v["error"].as_str()) {
-                Some(e) => {
-                    let since = *errored.entry(g.clone()).or_insert_with(Instant::now);
-                    if since.elapsed() >= CONTAINER_ERROR_FOR {
-                        failed.push((format!("compose.{g}"), e.to_string()));
-                        continue;
-                    }
-                }
-                None => {
-                    errored.remove(g);
-                }
-            }
-            for (svc, st) in container_states(group, view, c.lane().is_some()) {
-                let name = format!("{g}.{svc}");
-                if skip.iter().any(|k| k == &format!("compose.{name}")) {
-                    continue;
-                }
-                let shown = st.as_deref().unwrap_or("not created yet").to_string();
-                if st.is_some() && last.get(&name) != Some(&shown) {
-                    progress(&name, &shown);
-                    last.insert(name.clone(), shown.clone());
-                }
-                if !st.as_deref().is_some_and(container_ready) {
-                    waiting.push(format!("{name}: {shown}"));
-                }
-            }
-        }
-        if done && failed.is_empty() && !waiting.is_empty() {
-            done = false;
-            let since = *containers_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= CONTAINERS_READY_WITHIN {
-                return Ok(UpOutcome::Failed {
-                    service: "the containers".into(),
-                    reason: format!(
-                        "not ready within {} s:
-{}",
-                        CONTAINERS_READY_WITHIN.as_secs(),
-                        waiting.join(
-                            "
-"
-                        )
-                    ),
-                });
-            }
-        } else if waiting.is_empty() {
-            containers_since = None;
-        }
-        // Wait until every autostart service is ready or failed: one failure
-        // does not stop the others (the daemon starts what does not depend on it).
-        if done && !failed.is_empty() {
-            return Ok(UpOutcome::Failed {
-                service: failed
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                reason: failed
-                    .iter()
-                    .map(|(n, r)| format!("{n}: {r}"))
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            });
-        }
-        if done {
-            return Ok(UpOutcome::Ready(stack));
+            Verdict::Pending(_) => {}
         }
         if timeout.is_some_and(|t| t0.elapsed() >= t) {
             return Ok(UpOutcome::TimedOut(stack));
         }
         std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Whether a stack is ready: the rule `devstack up` waits with, and
+/// `devstack status --wait` (#715) with it, so that both mean the same.
+/// Every service that should run is healthy or running, a job completed
+/// with 0, and every container of its Compose groups is ready.
+pub struct Readiness {
+    cfg: devstack_config::Stack,
+    /// The containers the profile leaves out (`skip`, ADR-0058).
+    skip: Vec<String>,
+    /// The autostart services of the tree's profile on this platform.
+    expected: Vec<String>,
+    in_lane: bool,
+    /// For `status --wait`: a service started by hand counts too, one
+    /// stopped by someone does not, and a change that is not yet active
+    /// holds the stack up (or fails it, when it cannot become active).
+    status_wait: bool,
+    last: std::collections::BTreeMap<String, String>,
+    /// Since when the containers alone hold the start up.
+    containers_since: Option<Instant>,
+    /// Since when a group's view has carried an error.
+    errored: std::collections::BTreeMap<String, Instant>,
+}
+
+/// What [`Readiness::judge`] makes of one stack view.
+pub enum Verdict {
+    Ready,
+    /// What it still waits for, one line each.
+    Pending(Vec<String>),
+    Failed {
+        service: String,
+        reason: String,
+    },
+}
+
+impl Readiness {
+    pub fn new(c: &Client, stack_file: &Path, status_wait: bool) -> Result<Self> {
+        let stack_cfg = devstack_config::load(stack_file)?;
+        // What starts is what the profile the tree runs with says (ADR-0041).
+        let profile = c.stack()?["profile"].as_str().map(str::to_string);
+        // The containers the profile leaves out (`skip`, ADR-0058) never start.
+        let skip: Vec<String> = profile
+            .as_deref()
+            .and_then(|p| stack_cfg.profiles.get(p))
+            .map(|p| p.skip.clone())
+            .unwrap_or_default();
+        let stack_cfg = match profile.as_deref() {
+            Some(p) => stack_cfg.with_profile(p).unwrap_or(stack_cfg),
+            None => stack_cfg,
+        };
+        let expected: Vec<String> = stack_cfg
+            .services
+            .iter()
+            .filter(|(_, s)| {
+                s.autostart
+                    && (s.platforms.is_empty()
+                        || s.platforms
+                            .contains(&devstack_config::model::Platform::current()))
+                    && (c.lane().is_none() || !s.singleton())
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        Ok(Self {
+            cfg: stack_cfg,
+            skip,
+            expected,
+            in_lane: c.lane().is_some(),
+            status_wait,
+            last: Default::default(),
+            containers_since: None,
+            errored: Default::default(),
+        })
+    }
+
+    /// Judge one stack view (`GET /v1/stack`); `progress` hears every change
+    /// of a service's or a container's state since the last view.
+    pub fn judge(&mut self, stack: &Value, progress: &mut dyn FnMut(&str, &str)) -> Verdict {
+        {
+            // A lane serves the main ports: what it took over is stopped here
+            // and stays so (a restart gives a carried lane the main slot back
+            // right after `up`, ADR-0052); waiting for it would never end.
+            let served_elsewhere = stack["main_served_by"].is_string();
+            let mut done = true;
+            let mut pending: Vec<String> = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for s in stack["services"].as_array().into_iter().flatten() {
+                let name = s["name"].as_str().unwrap_or("").to_string();
+                let st = state_of(s);
+                if self.last.get(&name) != Some(&st) {
+                    progress(&name, &st);
+                    self.last.insert(name.clone(), st.clone());
+                }
+                let state = s["status"]["state"].as_str().unwrap_or("");
+                let counts = if self.status_wait {
+                    // Stopped by someone (`devstack stop`, the dashboard): not
+                    // to wait for; started by hand: to wait for.
+                    let stopped_on_purpose = state == "stopped"
+                        && s["last_action"].is_object()
+                        && !s["waiting_for"].is_object();
+                    (self.expected.contains(&name) && !stopped_on_purpose)
+                        || !matches!(state, "stopped" | "")
+                } else {
+                    self.expected.contains(&name)
+                };
+                if !counts {
+                    continue;
+                }
+                let waits = match state {
+                    // A job runs until it ends (#544): `up` waits for it.
+                    "running" if s["kind"] == "job" => true,
+                    "healthy" | "running" => false,
+                    "stopped" if served_elsewhere => false,
+                    "completed" if s["status"]["exit_code"] == 0 => false,
+                    "failed" | "exited" => {
+                        failed.push((
+                            name.clone(),
+                            s["status"]["reason"].as_str().unwrap_or("").to_string(),
+                        ));
+                        false
+                    }
+                    _ => true,
+                };
+                if waits {
+                    done = false;
+                    pending.push(format!("{name}: {st}"));
+                }
+                // A change on its way is not live yet (ADR-0003); one that
+                // cannot get there (failed, or held for a promotion) never is.
+                if self.status_wait && !failed.iter().any(|(n, _)| n == &name) {
+                    let c = &s["candidate"];
+                    match c["state"].as_str() {
+                    None => {}
+                    Some("failed") => failed.push((
+                        name.clone(),
+                        format!(
+                            "the latest change did not become active: {}",
+                            c["reason"]
+                                .as_str()
+                                .and_then(|r| r.lines().find(|l| !l.trim().is_empty()))
+                                .unwrap_or("its build failed")
+                                .trim()
+                        ),
+                    )),
+                    Some("held") => failed.push((
+                        name.clone(),
+                        format!(
+                            "the latest change is held for a promotion (`devstack promote {name}` lets it go on)"
+                        ),
+                    )),
+                    Some(other) => {
+                        done = false;
+                        pending.push(format!("{name}: not yet active: {other}"));
+                    }
+                }
+                }
+            }
+            // Its containers too: a stack of Compose groups alone has no service
+            // to wait for, and `up` answered while its images were still built.
+            let mut waiting = Vec::new();
+            for (g, group) in &self.cfg.compose {
+                if self.skip.iter().any(|k| k == &format!("compose.{g}")) {
+                    continue;
+                }
+                let view = stack["infra"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|v| v["group"] == g.as_str());
+                match view.and_then(|v| v["error"].as_str()) {
+                    Some(e) => {
+                        let since = *self.errored.entry(g.clone()).or_insert_with(Instant::now);
+                        if since.elapsed() >= CONTAINER_ERROR_FOR {
+                            failed.push((format!("compose.{g}"), e.to_string()));
+                            continue;
+                        }
+                    }
+                    None => {
+                        self.errored.remove(g);
+                    }
+                }
+                for (svc, st) in container_states(group, view, self.in_lane) {
+                    let name = format!("{g}.{svc}");
+                    if self.skip.iter().any(|k| k == &format!("compose.{name}")) {
+                        continue;
+                    }
+                    let shown = st.as_deref().unwrap_or("not created yet").to_string();
+                    if st.is_some() && self.last.get(&name) != Some(&shown) {
+                        progress(&name, &shown);
+                        self.last.insert(name.clone(), shown.clone());
+                    }
+                    if !st.as_deref().is_some_and(container_ready) {
+                        waiting.push(format!("{name}: {shown}"));
+                    }
+                }
+            }
+            if done && failed.is_empty() && !waiting.is_empty() {
+                done = false;
+                let since = *self.containers_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= CONTAINERS_READY_WITHIN {
+                    return Verdict::Failed {
+                        service: "the containers".into(),
+                        reason: format!(
+                            "not ready within {} s:
+{}",
+                            CONTAINERS_READY_WITHIN.as_secs(),
+                            waiting.join(
+                                "
+"
+                            )
+                        ),
+                    };
+                }
+            } else if waiting.is_empty() {
+                self.containers_since = None;
+            }
+            // Wait until every autostart service is ready or failed: one failure
+            // does not stop the others (the daemon starts what does not depend on it).
+            if done && !failed.is_empty() {
+                return Verdict::Failed {
+                    service: failed
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    reason: failed
+                        .iter()
+                        .map(|(n, r)| format!("{n}: {r}"))
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                };
+            }
+            if done {
+                return Verdict::Ready;
+            }
+            pending.extend(waiting);
+            Verdict::Pending(pending)
+        }
+    }
+}
+
+/// How [`wait_ready`] ended; `devstack status --wait` exits with 0, 1 or 2.
+pub enum WaitOutcome {
+    Ready(Value),
+    Failed {
+        service: String,
+        reason: String,
+        stack: Option<Value>,
+    },
+    /// The stack view last seen (none while nothing had started) and what
+    /// it still waited for.
+    TimedOut {
+        stack: Option<Value>,
+        pending: Vec<String>,
+    },
+}
+
+/// `devstack status --wait` (#715): wait until this tree's stack is ready by
+/// the rule `up` waits with ([`Readiness`]), every prepared link of its lane
+/// made, or a service failed, or `timeout` ran out. A stack that has not
+/// started yet (an `up` in the background, a lane not joined yet) is waited
+/// for, not an error: that is what a script runs this right after.
+pub fn wait_ready(
+    stack_file: &Path,
+    timeout: Duration,
+    mut progress: impl FnMut(&str, &str),
+) -> Result<WaitOutcome> {
+    let sd = state_dir(stack_file)?;
+    let t0 = Instant::now();
+    let mut client: Option<Client> = None;
+    let mut ready: Option<Readiness> = None;
+    let mut seen: Option<Value> = None;
+    let mut pending = vec!["the stack: not started yet".to_string()];
+    loop {
+        if client.is_none() {
+            // A worktree whose lane is not joined yet probes as lane `-`.
+            client = Client::probe(&sd)?.filter(|c| c.lane() != Some("-"));
+        }
+        if let Some(c) = &client {
+            match c.stack() {
+                Ok(stack) => {
+                    let r = match ready.as_mut() {
+                        Some(r) => r,
+                        None => ready.insert(Readiness::new(c, stack_file, true)?),
+                    };
+                    let mut links = links_pending(c);
+                    match r.judge(&stack, &mut progress) {
+                        Verdict::Ready if links.is_empty() => return Ok(WaitOutcome::Ready(stack)),
+                        Verdict::Ready => pending = links,
+                        Verdict::Failed { service, reason } => {
+                            return Ok(WaitOutcome::Failed {
+                                service,
+                                reason,
+                                stack: Some(stack),
+                            });
+                        }
+                        Verdict::Pending(mut p) => {
+                            p.append(&mut links);
+                            pending = p;
+                        }
+                    }
+                    seen = Some(stack);
+                }
+                // The daemon went away (a restart): find it again.
+                Err(e) => {
+                    pending = vec![format!("the daemon: {e:#}")];
+                    client = None;
+                    ready = None;
+                }
+            }
+        }
+        if t0.elapsed() >= timeout {
+            return Ok(WaitOutcome::TimedOut {
+                stack: seen,
+                pending,
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The links of this worktree's lane that `prepare` still makes
+/// (`preparing`, ADR-0063), one line each.
+fn links_pending(c: &Client) -> Vec<String> {
+    let Some(lane) = c.lane().filter(|l| *l != "-") else {
+        return Vec::new();
+    };
+    let Ok(body) = c.get("/v1/lanes") else {
+        return Vec::new();
+    };
+    let lanes: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+    lanes
+        .iter()
+        .find(|l| l["name"] == lane)
+        .and_then(|l| l["links"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|k| k["state"] == "preparing")
+        .map(|k| format!("{}: preparing", k["path"].as_str().unwrap_or("?")))
+        .collect()
+}
+
+/// `90s`, `10m`, `1h`: a timeout as a person gave it.
+pub fn duration_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        _ if s >= 3600 && s.is_multiple_of(3600) => format!("{}h", s / 3600),
+        _ if s >= 60 && s.is_multiple_of(60) => format!("{}m", s / 60),
+        _ => format!("{s}s"),
     }
 }
 
@@ -3281,6 +3501,93 @@ pub fn print_placement(stack_file: &Path, lane: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A [`super::Readiness`] for `api` (autostart) and `tool` (not), as
+    /// `status --wait` (`status_wait`) or `up` judges.
+    fn readiness(status_wait: bool) -> super::Readiness {
+        let cfg = devstack_config::from_str(
+            "version = 1\n[stack]\nname = \"t\"\n[services.api]\nrun = \"x\"\n\
+             [services.tool]\nrun = \"y\"\nautostart = false\n",
+            std::path::Path::new("devstack.toml"),
+        )
+        .unwrap();
+        super::Readiness {
+            cfg,
+            skip: Vec::new(),
+            expected: vec!["api".into()],
+            in_lane: false,
+            status_wait,
+            last: Default::default(),
+            containers_since: None,
+            errored: Default::default(),
+        }
+    }
+
+    fn verdict(r: &mut super::Readiness, services: serde_json::Value) -> String {
+        match r.judge(&serde_json::json!({ "services": services }), &mut |_, _| {}) {
+            super::Verdict::Ready => "ready".into(),
+            super::Verdict::Pending(p) => format!("pending: {}", p.join("; ")),
+            super::Verdict::Failed { service, reason } => format!("failed: {service}: {reason}"),
+        }
+    }
+
+    #[test]
+    fn status_wait_holds_for_a_change_on_its_way_and_fails_on_one_that_cannot_arrive() {
+        // #715: healthy with a candidate building is not live yet.
+        use serde_json::json;
+        let api = |c: serde_json::Value| json!([{ "name": "api", "status": { "state": "healthy" }, "candidate": c }]);
+        let mut r = readiness(true);
+        assert_eq!(verdict(&mut r, api(json!(null))), "ready");
+        assert_eq!(
+            verdict(
+                &mut r,
+                api(json!({ "state": "building", "build_id": "b2" }))
+            ),
+            "pending: api: not yet active: building"
+        );
+        assert!(verdict(&mut r, api(json!({ "state": "held" }))).contains("devstack promote api"),);
+        assert_eq!(
+            verdict(
+                &mut r,
+                api(json!({ "state": "failed", "reason": "\nerror CS1002: ; expected\nmore" }))
+            ),
+            "failed: api: api: the latest change did not become active: error CS1002: ; expected"
+        );
+        // `up` does not wait for candidates: what runs is up.
+        assert_eq!(
+            verdict(&mut readiness(false), api(json!({ "state": "building" }))),
+            "ready"
+        );
+    }
+
+    #[test]
+    fn status_wait_counts_what_was_started_by_hand_not_what_someone_stopped() {
+        use serde_json::json;
+        let mut r = readiness(true);
+        // `tool` started by hand and still starting: waited for; `up` would not.
+        let started = json!([
+            { "name": "api", "status": { "state": "healthy" } },
+            { "name": "tool", "status": { "state": "starting" } }
+        ]);
+        assert_eq!(verdict(&mut r, started.clone()), "pending: tool: starting");
+        assert_eq!(verdict(&mut readiness(false), started), "ready");
+        // `api` stopped by someone: not waited for; never started: waited for.
+        let stopped = |action: serde_json::Value| {
+            json!([{ "name": "api", "status": { "state": "stopped" }, "last_action": action },
+                   { "name": "tool", "status": { "state": "stopped" } }])
+        };
+        assert_eq!(
+            verdict(
+                &mut r,
+                stopped(json!({ "action": "stop", "via": "cli", "at": 1 }))
+            ),
+            "ready"
+        );
+        assert_eq!(
+            verdict(&mut r, stopped(json!(null))),
+            "pending: api: stopped"
+        );
+    }
+
     #[test]
     fn a_state_says_a_failed_first_build_and_what_a_service_waits_for() {
         // #635: `starting` for minutes said nothing of either.
