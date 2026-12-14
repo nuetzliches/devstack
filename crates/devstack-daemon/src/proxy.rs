@@ -453,19 +453,53 @@ async fn connect(port: u16) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// What a request through a public link (Cloudflare) is told when the
+/// service does not answer: nothing of the machine behind it.
+pub const PUBLIC_UNAVAILABLE: &str = "The service is not available right now.\n";
+
+/// The diagnostic line of a request that failed on its way to the upstream,
+/// with the way it went (`connpool::error_chain`): one under load leaves
+/// nothing else to tell its cause by (#722). One line per service and port
+/// every ten seconds, with how many were left out: a burst (a backend
+/// restarting under a polling page, a public link) does not push every other
+/// line out of the log. The request's path stays in the file (`request_path`,
+/// `diag::LOCAL_ONLY`): it is the application's, and may hold a token. The
+/// line it wrote, if any.
+fn upstream_error(
+    service: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    error: &str,
+) -> Option<serde_json::Value> {
+    let fields = serde_json::json!({ "service": service, "port": port,
+                                     "method": method, "request_path": path, "error": error });
+    crate::diag::warn_limited(
+        &format!("upstream_error:{service}:{port}"),
+        "upstream_error",
+        fields.clone(),
+    )
+    .then_some(fields)
+}
+
 async fn handle(
     sh: Arc<Shared>,
     client: Arc<Bound<u16, Body>>,
     mut req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
+    // A visitor of a public link (review before 0.60.0) learns that the
+    // service does not answer, not its name, its port or why: that is in the
+    // daemon's log and the dashboard.
+    let public = devstack_node::connpool::through_cloudflare(req.headers());
     let up = match wait_upstream(&sh).await {
         Ok(u) => u,
         Err((state, reason)) => {
-            return Ok(text(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &state,
-                format!("devstack: {reason}\n"),
-            ));
+            let body = if public {
+                PUBLIC_UNAVAILABLE.to_string()
+            } else {
+                format!("devstack: {reason}\n")
+            };
+            return Ok(text(StatusCode::SERVICE_UNAVAILABLE, &state, body));
         }
     };
     let track = sh.track(up.port);
@@ -473,25 +507,19 @@ async fn handle(
     let guard = Active(track.clone());
     let (method, path) = (req.method().to_string(), req.uri().path().to_string());
     let fail = |e: String| {
-        // Each one in the daemon's log, with the way the request went
-        // (`connpool::error_chain`): one under load leaves nothing else to
-        // tell its cause by (#722).
-        crate::diag::warn(
-            "upstream_error",
-            serde_json::json!({ "service": sh.name, "port": up.port,
-                                "method": method, "path": path, "error": e }),
-        );
+        upstream_error(&sh.name, up.port, &method, &path, &e);
         *sh.last_error.lock().unwrap() = Some(e.clone());
-        Ok(text(
-            StatusCode::BAD_GATEWAY,
-            "upstream-error",
-            format!("devstack: `{}` (port {}): {e}\n", sh.name, up.port),
-        ))
+        let body = if public {
+            PUBLIC_UNAVAILABLE.to_string()
+        } else {
+            format!("devstack: `{}` (port {}): {e}\n", sh.name, up.port)
+        };
+        Ok(text(StatusCode::BAD_GATEWAY, "upstream-error", body))
     };
 
     // A public link's tunnel carries many visitors on one connection: it
     // binds no login (review before 0.53.0).
-    if devstack_node::connpool::through_cloudflare(req.headers()) {
+    if public {
         client.shared();
     }
     let client_upgrade = req
@@ -645,7 +673,16 @@ mod tests {
         auth: Option<&str>,
     ) -> (u16, String, String) {
         let auth = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
-        write!(conn, "GET {path} HTTP/1.1\r\nHost: x\r\n{auth}\r\n").unwrap();
+        get_with(conn, path, &auth)
+    }
+
+    /// The same, with `headers` (each line ending in `\r\n`).
+    fn get_with(
+        conn: &mut std::net::TcpStream,
+        path: &str,
+        headers: &str,
+    ) -> (u16, String, String) {
+        write!(conn, "GET {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n").unwrap();
         let mut r = BufReader::new(conn.try_clone().unwrap());
         let mut head = String::new();
         loop {
@@ -869,6 +906,56 @@ mod tests {
             1,
             "one upstream connection"
         );
+    }
+
+    #[test]
+    fn a_burst_of_failures_is_one_line_and_the_path_stays_here() {
+        // Review before 0.60.0: a 502 per request filled the log, and the
+        // application's path (a token, an address) went to the pool.
+        let line = upstream_error("burst-api", 4100, "GET", "/reset/tok-123", "refused")
+            .expect("the first of a burst is written");
+        let out = serde_json::Value::Object(crate::diag::outbound(line.as_object().unwrap()));
+        assert!(!out.to_string().contains("tok-123"), "{out}");
+        assert_eq!(
+            (&out["service"], &out["port"], &out["method"]),
+            (&"burst-api".into(), &4100.into(), &"GET".into()),
+            "{out}"
+        );
+        assert_eq!(line["request_path"], "/reset/tok-123", "kept in the file");
+        for _ in 0..50 {
+            assert!(upstream_error("burst-api", 4100, "GET", "/", "refused").is_none());
+        }
+        assert!(
+            upstream_error("burst-api", 4101, "GET", "/", "refused").is_some(),
+            "another port is a burst of its own"
+        );
+    }
+
+    #[test]
+    fn a_public_link_learns_nothing_of_the_inside() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let port = free_port();
+        let p = Proxy::bind("secret-api", port, rt.handle()).unwrap();
+        let cf = "cf-ray: 8f1-FRA\r\n";
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (s, _, body) = get_with(&mut c, "/", cf);
+        assert_eq!(s, 503);
+        assert!(!body.contains("secret-api"), "{body}");
+        let dead = free_port();
+        p.set_upstream(Some(Upstream {
+            port: dead,
+            build: None,
+        }));
+        let (s, _, body) = get_with(&mut c, "/", cf);
+        assert_eq!(s, 502);
+        assert!(
+            !body.contains("secret-api") && !body.contains(&dead.to_string()),
+            "{body}"
+        );
+        // Here, the whole story.
+        let (s, _, body) = get(&mut c, "/");
+        assert_eq!(s, 502);
+        assert!(body.contains("secret-api") && body.contains(&dead.to_string()));
     }
 
     #[test]

@@ -114,9 +114,12 @@ impl DiagLog {
 /// command lines, environment values, service output, paths outside the
 /// repository): a command line (`run`, `cmd`, `command_line`, `args`), an
 /// environment (`env`), a process's output (`output`), a path on this
-/// machine (`repo`, `worktree`, `file`, `cwd`, `dir`). A diagnostic line
-/// that carries such a value uses one of these names.
+/// machine (`repo`, `worktree`, `file`, `cwd`, `dir`), the path of a request
+/// to a service (`request_path`: the application's, which may hold a token or
+/// an address). A diagnostic line that carries such a value uses one of these
+/// names.
 pub const LOCAL_ONLY: &[&str] = &[
+    "request_path",
     "run",
     "cmd",
     "command_line",
@@ -495,8 +498,9 @@ pub fn error(event: &str, fields: Value) {
 
 /// A warning that may repeat many times a second (an accept loop that
 /// fails, a tunnel per connection): at most one line per `key` every ten
-/// seconds, with how many were left out since (`suppressed`).
-pub fn warn_limited(key: &str, event: &str, fields: Value) {
+/// seconds, with how many were left out since (`suppressed`). Whether this
+/// one was written.
+pub fn warn_limited(key: &str, event: &str, fields: Value) -> bool {
     static LAST: Mutex<Option<std::collections::HashMap<String, (std::time::Instant, u64)>>> =
         Mutex::new(None);
     let suppressed = {
@@ -505,7 +509,7 @@ pub fn warn_limited(key: &str, event: &str, fields: Value) {
         match map.get_mut(key) {
             Some((at, n)) if at.elapsed() < std::time::Duration::from_secs(10) => {
                 *n += 1;
-                return;
+                return false;
             }
             Some((at, n)) => {
                 *at = std::time::Instant::now();
@@ -524,6 +528,7 @@ pub fn warn_limited(key: &str, event: &str, fields: Value) {
         f.insert("suppressed".into(), suppressed.into());
     }
     warn(event, fields);
+    true
 }
 
 /// The last `n` lines of a log and its rotated predecessor, oldest first,

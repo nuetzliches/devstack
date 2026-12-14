@@ -636,6 +636,10 @@ MAIL_PASSWORD   = { secret = "dev/mail/password", provider = "exec:vault" }
     lane of it too), and without an `origin` by the main working tree's
     path. `--for <origin|dir>` (repeatable) adds projects, `--any` lets
     every project use it; outside a repository one of them is required.
+    An origin typed without a scheme names its host
+    (`github.com/owner/name`, not `owner/name`). The project is the
+    repository, not the stack file: every stack file in its tree (a
+    subfolder without a `.git` of its own included) gets its secrets.
     The binding is kept with the value and changes only with it: setting
     a secret again replaces both. A stack of another project that names
     it fails its start with `refused (keychain)`. A secret set before

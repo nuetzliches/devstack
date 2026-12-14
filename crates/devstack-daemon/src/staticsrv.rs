@@ -225,19 +225,24 @@ fn app(root: PathBuf, spa: bool, forwards: Vec<(String, Target)>) -> axum::Route
 async fn pass(to: &Target, client: &Client, mut req: Request) -> Response<Body> {
     let peer = client.peer;
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    // A visitor of a public link learns that the target does not answer, not
+    // where it is (review before 0.60.0).
+    let public = devstack_node::connpool::through_cloudflare(req.headers());
     let fail = |e: String| {
         // In the service's log too, which outlives the answer (#722).
         eprintln!(
             "devstack: {method} {path}: forward to http://{}:{}: {e}",
             to.host, to.port
         );
+        let body = if public {
+            crate::proxy::PUBLIC_UNAVAILABLE.to_string()
+        } else {
+            format!("devstack: forward to http://{}:{}: {e}\n", to.host, to.port)
+        };
         Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from(format!(
-                "devstack: forward to http://{}:{}: {e}\n",
-                to.host, to.port
-            )))
+            .body(Body::from(body))
             .unwrap()
     };
     let client_upgrade = req
@@ -279,7 +284,7 @@ async fn pass(to: &Target, client: &Client, mut req: Request) -> Response<Body> 
     let bound = client.to(to.port);
     // A public link's tunnel carries many visitors on one connection: it
     // binds no login (review before 0.53.0).
-    if devstack_node::connpool::through_cloudflare(req.headers()) {
+    if public {
         bound.shared();
     }
     let (sender, mut resp) = match to.pool.send(&(), &bound, req, || to.connect()).await {
@@ -592,6 +597,13 @@ mod tests {
         let (_, r) = talk(port, get("/gone/x").as_bytes(), "\0").await;
         assert!(
             r.starts_with("HTTP/1.1 502") && r.contains(&format!("127.0.0.1:{closed}")),
+            "{r}"
+        );
+        // Through a public link, without naming it (review before 0.60.0).
+        let public = "GET /gone/x HTTP/1.1\r\nHost: shop.test\r\ncf-ray: 8f1-FRA\r\nConnection: close\r\n\r\n";
+        let (_, r) = talk(port, public.as_bytes(), "\0").await;
+        assert!(
+            r.starts_with("HTTP/1.1 502") && !r.contains(&closed.to_string()),
             "{r}"
         );
     }
