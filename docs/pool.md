@@ -1477,6 +1477,7 @@ until it is approved.
 | Coordinator | `DEVSTACK_COORDINATOR_DIR`; `members.json` (changed under `members.lock`), `audit.jsonl`, `telemetry.json`, `upstreams.json` (the MCP upstreams it names), `deploy-targets.json` (the deploy targets with their grants and tokens); `public-links.json` (the settings, the members' tunnels with their secrets, the records, readable by its user only), `cloudflare.token`; with a provisioner `provisioning.json` (the settings), `machines.json` (the machines asked for, until deleted), `provisioner.token` |
 | Node agent state (leases, mirrors, uploaded files per member, `policy.json`, `secret`) | `node/` beside its membership |
 | Ports | coordinator and node agent: as you choose (`--listen`); mutual TLS with the pool's CA |
+| Key exchange | aws-lc-rs, X25519MLKEM768 (post-quantum hybrid) preferred, X25519 for a peer without it (a member older than this change) ([ADR-0130](adr/0130-the-pool-speaks-tls-with-aws-lc-rs-and-a-post-quantum-key-exchange.md)) |
 | Certificates | the pool's CA 20 years, the coordinator's server certificate 10, a member's 5; not renewed: when one expires, that member (for the CA, the pool) is set up again |
 | Leases | live an hour without a renewal on a dedicated node, 15 minutes on another (`lease_grace_minutes`), a warm lease at most 3 minutes; the requester renews every 30 s; a started lease whose lane container no longer runs ends within 30 s |
 | Event stream | `GET /v1/events` (members): an event per change of a part (within 2 s), a comment every 15 s; silent for 45 s is lost |

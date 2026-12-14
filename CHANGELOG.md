@@ -24,6 +24,17 @@ and listed with their assets on the
   `ready`, or an error starting with `failed: <service>` or `timeout:`
   (ADR-0129).
 
+### Changed
+
+- The pool's TLS (coordinator, nodes, members, tunnels) and every other TLS
+  connection of devstack use aws-lc-rs instead of *ring*, and prefer the
+  post-quantum hybrid key exchange X25519MLKEM768 (#720, ADR-0130): traffic
+  recorded today stays protected against a later quantum computer. A peer
+  without it (a member on an older devstack) gets X25519 as before, so mixed
+  pools keep working. *ring*, which rustls deprecated, is no longer built;
+  ureq is at 3.6. Building devstack from source needs a C compiler on every
+  platform (aws-lc); the archives are about 0.5 to 0.8 MB larger.
+
 ### Fixed
 
 - A file the pool keeps and changes that cannot be read is no longer
