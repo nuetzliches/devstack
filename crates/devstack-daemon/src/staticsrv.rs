@@ -224,7 +224,13 @@ fn app(root: PathBuf, spa: bool, forwards: Vec<(String, Target)>) -> axum::Route
 /// knows whether it is starting.
 async fn pass(to: &Target, client: &Client, mut req: Request) -> Response<Body> {
     let peer = client.peer;
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let fail = |e: String| {
+        // In the service's log too, which outlives the answer (#722).
+        eprintln!(
+            "devstack: {method} {path}: forward to http://{}:{}: {e}",
+            to.host, to.port
+        );
         Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

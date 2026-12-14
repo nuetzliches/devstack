@@ -81,6 +81,11 @@ where
 
     /// An idle connection for `key` that can take a request, if there is one.
     pub fn kept(&self, key: &K) -> Option<SendRequest<B>> {
+        self.kept_idle(key).map(|(s, _)| s)
+    }
+
+    /// [`Self::kept`], with how long the connection was idle.
+    fn kept_idle(&self, key: &K) -> Option<(SendRequest<B>, Duration)> {
         let mut idle = self.idle.lock().unwrap();
         let list = idle.get_mut(key)?;
         while let Some((s, since)) = list.pop() {
@@ -90,7 +95,7 @@ where
                 return None;
             }
             if s.is_ready() {
-                return Some(s);
+                return Some((s, since.elapsed()));
             }
             // closed meanwhile: next
         }
@@ -154,6 +159,9 @@ where
         // Every later request of a client connection a login bound goes
         // over that connection, credentials or not: the login is the
         // connection's. Closed meanwhile, the binding ends.
+        // What failed before a new connection was tried, for its error: a
+        // 502 says which way the request went (#722).
+        let mut before: Option<String> = None;
         if let Some(mut s) = client.take(key)
             && s.ready().await.is_ok()
         {
@@ -164,8 +172,16 @@ where
                     return Ok((None, r));
                 }
                 Err(e) => match again(e, copy) {
-                    Ok(back) => req = back,
-                    Err(e) => return Err(e.to_string()),
+                    Ok(back) => {
+                        req = back;
+                        before = Some("the connection bound to this client".into());
+                    }
+                    Err((e, why)) => {
+                        return Err(format!(
+                            "{} (on the connection bound to this client; {why})",
+                            error_chain(&e)
+                        ));
+                    }
                 },
             }
         }
@@ -178,21 +194,34 @@ where
                 Some(s)
             }
         };
-        let req = match self.kept(key) {
+        let req = match self.kept_idle(key) {
             None => req,
-            Some(mut s) => {
+            Some((mut s, idle)) => {
                 let copy = replay(&req);
+                let kept = format!("a kept connection idle {} ms", idle.as_millis());
                 match s.try_send_request(req).await {
                     Ok(r) => return Ok((reusable(s, &r), r)),
                     Err(e) => match again(e, copy) {
-                        Ok(req) => req,
-                        Err(e) => return Err(e.to_string()),
+                        Ok(req) => {
+                            before = Some(kept);
+                            req
+                        }
+                        Err((e, why)) => {
+                            return Err(format!("{} (on {kept}; {why})", error_chain(&e)));
+                        }
                     },
                 }
             }
         };
-        let mut s = connect().await?;
-        let r = s.send_request(req).await.map_err(|e| e.to_string())?;
+        let after = |what: String| match &before {
+            Some(b) => format!("{what} (on a new connection, sent again after {b} failed)"),
+            None => format!("{what} (on a new connection)"),
+        };
+        let mut s = connect().await.map_err(after)?;
+        let r = s
+            .send_request(req)
+            .await
+            .map_err(|e| after(error_chain(&e)))?;
         Ok((reusable(s, &r), r))
     }
 }
@@ -289,17 +318,42 @@ pub fn binds_connection(request: &hyper::HeaderMap, answer: &hyper::HeaderMap) -
 /// failed with `e`: the request hyper hands back unsent, else `copy` (from
 /// [`replay`]) if the upstream closed the connection before it answered;
 /// otherwise the error.
+/// With the error, why the request was not sent again.
 fn again<B>(
     mut e: hyper::client::conn::TrySendError<Request<B>>,
     copy: Option<Request<B>>,
-) -> Result<Request<B>, hyper::Error> {
+) -> Result<Request<B>, (hyper::Error, &'static str)> {
     if let Some(back) = e.take_message() {
         return Ok(back);
     }
     match copy {
         Some(copy) if closed_unanswered(e.error()) => Ok(copy),
-        _ => Err(e.into_error()),
+        Some(_) => Err((
+            e.into_error(),
+            "not sent again: not a close of the connection",
+        )),
+        None => Err((
+            e.into_error(),
+            "not sent again: it has a body or is not idempotent",
+        )),
     }
+}
+
+/// `e` with each of its causes, an I/O error with its kind: what a 502
+/// says of why the connection to the upstream failed (#722). hyper's own
+/// text alone ("error writing a body to connection") is the same for a
+/// reset, a closed pipe and a write that timed out.
+pub fn error_chain(e: &hyper::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        match s.downcast_ref::<std::io::Error>() {
+            Some(io) => out.push_str(&format!(": {io} ({:?})", io.kind())),
+            None => out.push_str(&format!(": {s}")),
+        }
+        source = s.source();
+    }
+    out
 }
 
 /// A copy of `req` to send again if the first is lost to a closed kept
@@ -446,6 +500,10 @@ mod tests {
         ClosesKept,
         /// Closes on every request without an answer.
         ClosesAll,
+        /// Answers the first request of the first connection only, then
+        /// closes on every request without an answer: a request sent again
+        /// on a new connection fails there too.
+        ServesOnce,
         /// Windows NTLM as Kestrel does it, per connection: a request without
         /// credentials gets the challenge (401 `NTLM`), `NTLM t1` the second
         /// leg (401 `NTLM t2`), `NTLM t3` on the same connection after it
@@ -465,7 +523,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
-                c.fetch_add(1, Ordering::SeqCst);
+                let nth = c.fetch_add(1, Ordering::SeqCst) + 1;
                 tokio::spawn(async move {
                     let mut served = 0;
                     // `Ntlm`: 0 nothing, 1 challenged (t2 sent), 2 logged in.
@@ -483,6 +541,7 @@ mod tests {
                         let close = match mode {
                             Upstream::ClosesKept => served > 0,
                             Upstream::ClosesAll => true,
+                            Upstream::ServesOnce => served > 0 || nth > 1,
                             Upstream::Ntlm => false,
                         };
                         if close {
@@ -601,6 +660,71 @@ mod tests {
             let e = through(&pool, port, request(method, body)).await;
             assert!(e.is_err(), "{method} {body:?}: {e:?}");
             assert_eq!(conns.load(Ordering::SeqCst), 1, "{method} {body:?}");
+        }
+    }
+
+    /// #722: a 502 says which way the request went, and the I/O error's
+    /// kind, not only hyper's "error writing a body to connection".
+    #[tokio::test]
+    async fn a_failure_says_which_connection_and_whether_it_was_sent_again() {
+        // On a kept one, not sent again: a body.
+        let (port, _) = upstream(Upstream::ClosesKept).await;
+        let pool = Pool::new(IDLE_MAX);
+        assert_eq!(through(&pool, port, request("GET", "")).await, Ok(200));
+        kept_again(&pool).await;
+        let e = through(&pool, port, request("PUT", "x")).await.unwrap_err();
+        assert!(
+            e.contains("(on a kept connection idle ")
+                && e.contains(" ms; not sent again: it has a body or is not idempotent)"),
+            "{e}"
+        );
+        // Sent again on a new one, which failed too.
+        let (port, conns) = upstream(Upstream::ServesOnce).await;
+        let pool = Pool::new(IDLE_MAX);
+        assert_eq!(through(&pool, port, request("GET", "")).await, Ok(200));
+        kept_again(&pool).await;
+        let e = through(&pool, port, request("GET", "")).await.unwrap_err();
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "{e}");
+        assert!(
+            e.contains("(on a new connection, sent again after a kept connection idle ")
+                && e.ends_with(" ms failed)"),
+            "{e}"
+        );
+        // Only a new one.
+        let (port, _) = upstream(Upstream::ClosesAll).await;
+        let e = through(&Pool::new(IDLE_MAX), port, request("GET", ""))
+            .await
+            .unwrap_err();
+        assert!(e.ends_with("(on a new connection)"), "{e}");
+    }
+
+    #[test]
+    fn an_io_cause_is_named_with_its_kind() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let e = rt.block_on(async {
+            // A connection whose other end is gone: the request cannot be written.
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = l.local_addr().unwrap().port();
+            let s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            drop(l.accept().await.unwrap());
+            let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, B>(TokioIo::new(s))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            sender.send_request(request("GET", "")).await.unwrap_err()
+        });
+        let text = error_chain(&e);
+        assert!(text.starts_with(&e.to_string()), "{text}");
+        // An incomplete message has no I/O cause; one that has names its kind.
+        if std::error::Error::source(&e).is_some_and(|s| s.is::<std::io::Error>()) {
+            assert!(text.ends_with(')'), "{text}");
         }
     }
 
