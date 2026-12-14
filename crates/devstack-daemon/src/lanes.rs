@@ -514,8 +514,11 @@ pub struct Lanes {
     /// machine (ADR-0063), as [`Lanes::follow_node_links`] last made them.
     node_links: Mutex<BTreeMap<String, Vec<crate::supervisor::NodeLink>>>,
     /// Of lanes stopped on a node, what of their logs could not be kept
-    /// here at the stop (ADR-0132), until the next stop.
+    /// here at the stop (ADR-0132), until the lane starts again.
     logs_notes: Mutex<BTreeMap<String, String>>,
+    /// Lanes on a node whose stop copies their logs now: still leased and
+    /// in `remote` (their reads go to the node), but no start takes them.
+    stopping: Mutex<BTreeSet<String>>,
 }
 
 /// What a daemon that restarts leaves for the next one, in
@@ -1288,6 +1291,7 @@ impl Lanes {
             remote: Mutex::new(BTreeMap::new()),
             node_links: Mutex::new(BTreeMap::new()),
             logs_notes: Mutex::new(BTreeMap::new()),
+            stopping: Mutex::new(BTreeSet::new()),
             moves: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(BTreeSet::new()),
             forgetting: Mutex::new(BTreeSet::new()),
@@ -2191,8 +2195,17 @@ impl Lanes {
 
     /// Throw the data of lane `name` away, here and on the nodes it ran on
     /// (ADR-0038 point 5): its containers and volumes; its next start is a
-    /// fresh one, seeded again. Not while it runs.
+    /// fresh one, seeded again. Not while it runs. Its kept logs go too
+    /// (ADR-0132).
     pub fn reset(&self, name: &str) -> Result<Vec<Pruned>, String> {
+        self.reset_data(name, true)
+    }
+
+    /// [`Self::reset`]; with `logs` its kept logs too. A cold restart keeps
+    /// them: they are the evidence of the run it replaces, and a log a
+    /// process still holds open (Windows) must not keep the lane from
+    /// starting again.
+    fn reset_data(&self, name: &str, logs: bool) -> Result<Vec<Pruned>, String> {
         if !self.known.lock().unwrap().contains_key(name) {
             return Err(format!("no lane `{name}` (see `devstack lane list`)"));
         }
@@ -2202,8 +2215,12 @@ impl Lanes {
             ));
         }
         // Its kept logs are its data too (ADR-0132).
-        let logs = crate::keptlogs::remove(&self.state_dir(name));
-        self.logs_notes.lock().unwrap().remove(name);
+        let logs = if logs {
+            self.logs_notes.lock().unwrap().remove(name);
+            crate::keptlogs::remove(&self.state_dir(name))
+        } else {
+            Ok(())
+        };
         let here = match (self.remove_infra(name), logs) {
             (Ok(()), Ok(())) => Ok(()),
             (a, b) => Err([a.err(), b.err()]
@@ -2774,6 +2791,7 @@ impl Lanes {
                 )
             })?;
         let name = entry.name.clone();
+        self.not_stopping(&name)?;
         // Started, stopped by `down`, its stack file changed: read again.
         self.reread(&name)?;
         if let Some(l) = self.map.lock().unwrap().get(&name) {
@@ -2822,7 +2840,9 @@ impl Lanes {
         })();
         self.pending.lock().unwrap().remove(&name);
         if result.is_ok() {
-            // Started here: a start on a node that failed before is over.
+            // Started here: a start on a node that failed before is over,
+            // and so is what its last stop could not keep.
+            self.logs_notes.lock().unwrap().remove(&name);
             self.forget_failed(Some(&name));
             self.announce();
         }
@@ -2834,7 +2854,7 @@ impl Lanes {
     /// there are for their inputs, its data kept; `rebuild` builds them
     /// again even so. On a node through the lane's own API: the lease, the
     /// node and the ports stay. `cold` stops it, throws its data away
-    /// ([`Self::reset`]) and starts it again at the same place, with the
+    /// ([`Self::reset`], its kept logs excepted) and starts it again at the same place, with the
     /// same profile and workers: built again and seeded again, as a lane
     /// that moves is (ADR-0038). Its containers stay up on `warm` and
     /// `rebuild`. `need`: what a start on a node is expected to take.
@@ -2881,7 +2901,7 @@ impl Lanes {
         let gpus = self.gpus.lock().unwrap().get(name).copied();
         self.stop(name)?;
         let failed: Vec<String> = self
-            .reset(name)?
+            .reset_data(name, false)?
             .into_iter()
             .filter(|p| !p.removed)
             .map(|p| {
@@ -2962,6 +2982,11 @@ impl Lanes {
             ));
         }
         let t0 = std::time::Instant::now();
+        let remote = self.remote(name);
+        // One stop of a lane on a node at a time: its copy takes a while.
+        if remote.is_some() && !self.stopping.lock().unwrap().insert(name.to_string()) {
+            return Err(format!("lane `{name}` is being stopped"));
+        }
         // A profile holds while the lane runs (ADR-0041), and so do the GPUs
         // its start asked for (ADR-0114); a cold restart took both before.
         self.profiles.lock().unwrap().remove(name);
@@ -2969,13 +2994,16 @@ impl Lanes {
         self.gpus.lock().unwrap().remove(name);
         // Stopped: a start or move that failed before is no longer news.
         self.forget_failed(Some(name));
-        let remote = self.remote.lock().unwrap().remove(name);
         if let Some(r) = remote {
             let node = r.node.name.clone();
             // Its logs stay readable here once the node lets it go
             // (ADR-0132): copied before the lease is released, bounded.
+            // Meanwhile it is still the lane on the node (its reads go
+            // there, never to half a copy) that no start takes.
             let copied = self.keep_logs(&r);
+            self.remote.lock().unwrap().remove(name);
             self.stop_remote(r);
+            self.stopping.lock().unwrap().remove(name);
             self.unlink_node(name);
             crate::diag::info(
                 "lane_stopped",
@@ -3004,6 +3032,18 @@ impl Lanes {
                 "ms": t0.elapsed().as_millis() as u64 }),
         );
         self.announce();
+        Ok(())
+    }
+
+    /// Refused while lane `name` is being stopped (its logs are copied from
+    /// its node): a start then would ask for a second lease, or be taken
+    /// for the lane that stops.
+    fn not_stopping(&self, name: &str) -> Result<(), String> {
+        if self.stopping.lock().unwrap().contains(name) {
+            return Err(format!(
+                "lane `{name}` is being stopped: start it again once it is"
+            ));
+        }
         Ok(())
     }
 
@@ -3371,8 +3411,25 @@ impl Lanes {
         {
             failed.push(format!("the main ports: {e}"));
         }
-        for name in self.active() {
-            if let Err(e) = self.stop(&name) {
+        // The lanes on nodes side by side: each copies its logs first
+        // (ADR-0132, up to 30 s), which would add up one after another.
+        let (remote, local): (Vec<String>, Vec<String>) = self
+            .active()
+            .into_iter()
+            .partition(|n| self.remote(n).is_some());
+        let stopped: Vec<(String, Result<(), String>)> = std::thread::scope(|s| {
+            let each: Vec<_> = remote
+                .into_iter()
+                .map(|n| s.spawn(move || (n.clone(), self.stop(&n))))
+                .collect();
+            each.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let local = local.into_iter().map(|n| {
+            let r = self.stop(&n);
+            (n, r)
+        });
+        for (name, r) in stopped.into_iter().chain(local) {
+            if let Err(e) = r {
                 failed.push(format!("lane `{name}`: {e}"));
             }
         }
@@ -3922,7 +3979,19 @@ impl Lanes {
     /// logs copied.
     fn keep_logs(&self, r: &Arc<RemoteLane>) -> usize {
         let (rt, lane, into) = (self.rt.clone(), r.clone(), self.state_dir(&r.name));
-        let copied = std::thread::spawn(move || rt.block_on(lane.copy_logs(&into)))
+        // The services its stack file here names: what is kept is this
+        // machine's choice, not the node's.
+        let path = self
+            .known
+            .lock()
+            .unwrap()
+            .get(&r.name)
+            .map(|k| k.entry.path.clone());
+        let services: Vec<String> = path
+            .and_then(|p| devstack_config::load(&self.stack_file_of(&p)).ok())
+            .map(|s| s.services.keys().cloned().collect())
+            .unwrap_or_else(|| self.main.stack().services.keys().cloned().collect());
+        let copied = std::thread::spawn(move || rt.block_on(lane.copy_logs(&into, &services)))
             .join()
             .unwrap_or_else(|_| crate::keptlogs::Copied {
                 errors: vec!["the copy failed".into()],
@@ -3989,6 +4058,7 @@ impl Lanes {
                 )
             })?;
         let name = entry.name.clone();
+        self.not_stopping(&name)?;
         if self.map.lock().unwrap().contains_key(&name) {
             return Err(format!(
                 "lane `{name}` runs on this machine: `devstack lane stop {name}` first"
@@ -4114,6 +4184,8 @@ impl Lanes {
                 // Listed as running on the node before `moving` goes, so a
                 // client never sees it neither starting nor started.
                 self.remote.lock().unwrap().insert(name.clone(), lane);
+                // What its last stop could not keep is no longer news.
+                self.logs_notes.lock().unwrap().remove(name);
                 self.finish(name, None);
                 self.pending.lock().unwrap().remove(name);
             }
@@ -4370,6 +4442,7 @@ impl Lanes {
             .get(name)
             .map(|k| k.entry.clone())
             .ok_or_else(|| format!("no lane `{name}` (see `devstack lane list`)"))?;
+        self.not_stopping(name)?;
         if !here {
             self.secrets_stay_here(&entry.path)?;
         }
@@ -5303,6 +5376,74 @@ KEY = {{ secret = \"a/b\" }}
         assert!(!logs.exists());
         let (s, _) = get("/v1/lanes/wt/v1/services/web/logs");
         assert_eq!(s, 404);
+        main.close();
+    }
+
+    /// Code review before 0.60.0, findings 1, 4 and 6: a cold restart keeps
+    /// the lane's kept logs (one a process holds open on Windows refused the
+    /// start again); a start forgets what the last stop could not keep; no
+    /// start takes a lane whose stop is under way.
+    #[test]
+    fn a_cold_restart_keeps_the_logs_and_a_start_forgets_the_note() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = repo_with_worktree(dir.path());
+        let text = "version = 1\n[stack]\nname = \"t\"\n";
+        std::fs::write(repo.join("devstack.toml"), text).unwrap();
+        std::fs::write(wt.join("devstack.toml"), text).unwrap();
+        let state = repo.join(".devstack");
+        let main = Supervisor::new(
+            devstack_config::from_str(text, Path::new("t")).unwrap(),
+            repo.join("devstack.toml"),
+            repo.clone(),
+            state.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let lanes = Lanes::load(
+            state,
+            main.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+            Arc::new("t".into()),
+            0,
+        );
+        let run = lanes
+            .stopped_state("wt")
+            .unwrap()
+            .join("logs/web/run-1000-4300-aaaa.log");
+        std::fs::create_dir_all(run.parent().unwrap()).unwrap();
+        std::fs::write(&run, "the run that failed\n").unwrap();
+        // Finding 4: while its stop copies its logs, no start takes it.
+        lanes.stopping.lock().unwrap().insert("wt".into());
+        match lanes.activate(&wt, None) {
+            Ok(_) => panic!("a start took a lane whose stop is under way"),
+            Err(e) => assert!(e.contains("being stopped"), "{e}"),
+        }
+        lanes.stopping.lock().unwrap().clear();
+        // Finding 6: what the last stop could not keep is no news once
+        // the lane runs again.
+        lanes
+            .logs_notes
+            .lock()
+            .unwrap()
+            .insert("wt".into(), "its logs on n1 were not all kept here".into());
+        lanes.activate(&wt, None).unwrap();
+        assert_eq!(lanes.logs_notes.lock().unwrap().get("wt"), None);
+        // Finding 1: a cold restart throws its data away, not its logs.
+        lanes
+            .restart("wt", "cold", crate::remote::Expected::default())
+            .unwrap();
+        assert!(run.exists(), "the kept logs went with a cold restart");
+        lanes.stop("wt").unwrap();
+        // `lane reset` takes them.
+        assert!(lanes.reset("wt").unwrap()[0].removed);
+        assert!(!run.exists());
         main.close();
     }
 

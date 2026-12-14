@@ -2210,8 +2210,10 @@ impl RemoteLane {
     }
 
     /// One read of the lane daemon's API (`path` is its `/v1/...`): the
-    /// body when it answered with success, at most [`READ_MAX`].
-    async fn read(&self, path: String) -> Result<Vec<u8>, String> {
+    /// body when it answered with success, at most [`READ_MAX`]; `None` when
+    /// it answered 404 (it has no such thing, or, on an earlier release, no
+    /// such read). Its text of another failure, shortened and plain.
+    async fn read(&self, path: String) -> Result<Option<Vec<u8>>, String> {
         use http_body_util::BodyExt;
         let req = hyper::Request::get(path.as_str())
             .body(axum::body::Body::empty())
@@ -2222,6 +2224,9 @@ impl RemoteLane {
             .await
             .map_err(|e| e.to_string())?;
         let status = res.status();
+        if status == axum::http::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         let body = http_body_util::Limited::new(res.into_body(), READ_MAX)
             .collect()
             .await
@@ -2230,20 +2235,22 @@ impl RemoteLane {
         if !status.is_success() {
             return Err(format!(
                 "the node answered {status}: {}",
-                String::from_utf8_lossy(&body).trim()
+                crate::keptlogs::clean(&String::from_utf8_lossy(&body), crate::keptlogs::ERROR_MAX)
             ));
         }
-        Ok(body.to_vec())
+        Ok(Some(body.to_vec()))
     }
 
     /// Copy the lane's logs on the node into `into`, its state here
-    /// (ADR-0132), at most [`crate::keptlogs::COPY_WITHIN`].
-    pub async fn copy_logs(&self, into: &Path) -> crate::keptlogs::Copied {
+    /// (ADR-0132), of the `services` its stack file here names, at most
+    /// [`crate::keptlogs::COPY_WITHIN`].
+    pub async fn copy_logs(&self, into: &Path, services: &[String]) -> crate::keptlogs::Copied {
         crate::keptlogs::copy(
             |path| self.read(path),
             into,
             &self.name,
             &self.node.name,
+            services,
             crate::keptlogs::COPY_WITHIN,
         )
         .await

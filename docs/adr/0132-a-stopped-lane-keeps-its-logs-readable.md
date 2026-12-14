@@ -71,6 +71,32 @@ not asked):
   output (`devstack logs <container>`) is Docker's and goes with its
   container.
 
+*Amended 2026-12-14* (the code and security reviews before 0.60.0):
+
+- A cold restart ([ADR-0072](0072-a-restart-is-warm-a-rebuild-or-cold.md)) throws the lane's data away but
+  keeps its logs: they are the evidence of the run it replaces, and a log a
+  process still holds open (Windows) refused the start again. Only `lane
+  reset` and `lane prune` remove them.
+- A lane on a node stays listed there (its reads go to the node) while its
+  stop copies; a start or move of it is refused meanwhile. `down --all`
+  copies the lanes on nodes side by side, not 30 s each in turn.
+- What a copy takes is this machine's choice: the services the lane's stack
+  file here names; of each as many run and build logs as a lane here keeps,
+  counting those kept here already (none fetched that the rotation here
+  would delete again); each cut to its last 20 000 lines and 8 MiB; at most
+  128 MiB per copy. A time from the future is taken as now.
+- Copied diagnostic lines are told apart per node and by the whole line (a
+  node's clock is its own; a line of the same instant as the last kept one
+  is new; one without a time is not added again). Each carries this
+  machine's `lane` and `node`, whatever the node wrote, and `copied: true`;
+  one dated in the future (or not at all) gets the time of the copy, the
+  node's in `node_at`. Its text and a node's error in the note are without
+  escape sequences and control characters, the error at most 300
+  characters.
+- A node of an earlier release answers `404` to `/v1/logs/daemon`: it kept
+  no lines for this, and that is no note.
+- `logs_note` lasts until the lane starts again, here or on a node.
+
 ## Built
 
 - `crates/devstack-daemon/src/keptlogs.rs`: which reads the kept files
