@@ -72,12 +72,15 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
                     },
                 )
             } else if daemon || hub {
-                let path = if hub {
-                    devstack_hub::log_path()
+                let (path, kept) = if hub {
+                    (devstack_hub::log_path(), None)
                 } else {
-                    client::state_dir(file)?.join("daemon.log")
+                    (
+                        client::state_dir(file)?.join("daemon.log"),
+                        client::kept_daemon_log(file),
+                    )
                 };
-                client::diag_log(&path, tail, grep.as_deref(), follow, json)
+                client::diag_log(&path, kept.as_deref(), tail, grep.as_deref(), follow, json)
             } else if let Some(service) = service {
                 match grep.as_deref() {
                     Some(g) if follow => {

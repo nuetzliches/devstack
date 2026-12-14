@@ -125,6 +125,10 @@ pub struct LaneView {
     /// from a copy on this machine, per path (ADR-0063).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::supervisor::NodeLink>,
+    /// Of a stopped lane that ran on a node, what of its logs there could
+    /// not be kept here at its stop (ADR-0132).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs_note: Option<String>,
 }
 
 /// Of a lane, what the lists show that changes on its own: name, services
@@ -509,6 +513,9 @@ pub struct Lanes {
     /// Of each lane on a node, its worktree's links to a copy on this
     /// machine (ADR-0063), as [`Lanes::follow_node_links`] last made them.
     node_links: Mutex<BTreeMap<String, Vec<crate::supervisor::NodeLink>>>,
+    /// Of lanes stopped on a node, what of their logs could not be kept
+    /// here at the stop (ADR-0132), until the next stop.
+    logs_notes: Mutex<BTreeMap<String, String>>,
 }
 
 /// What a daemon that restarts leaves for the next one, in
@@ -1280,6 +1287,7 @@ impl Lanes {
             map: Mutex::new(BTreeMap::new()),
             remote: Mutex::new(BTreeMap::new()),
             node_links: Mutex::new(BTreeMap::new()),
+            logs_notes: Mutex::new(BTreeMap::new()),
             moves: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(BTreeSet::new()),
             forgetting: Mutex::new(BTreeSet::new()),
@@ -2193,7 +2201,17 @@ impl Lanes {
                 "lane `{name}` runs: `devstack lane stop {name}` first"
             ));
         }
-        let here = self.remove_infra(name);
+        // Its kept logs are its data too (ADR-0132).
+        let logs = crate::keptlogs::remove(&self.state_dir(name));
+        self.logs_notes.lock().unwrap().remove(name);
+        let here = match (self.remove_infra(name), logs) {
+            (Ok(()), Ok(())) => Ok(()),
+            (a, b) => Err([a.err(), b.err()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; ")),
+        };
         let mut out = vec![Pruned {
             place: "this machine".into(),
             lane: name.to_string(),
@@ -2289,6 +2307,35 @@ impl Lanes {
                         error,
                     });
                 }
+            }
+        }
+        // The kept logs of stopped lanes not written for `older_than`
+        // (ADR-0132); those of a lane whose worktree is gone went with it.
+        if let Some(older_than) = older_than {
+            for lane in &known {
+                if self.map.lock().unwrap().contains_key(lane) || self.remote(lane).is_some() {
+                    continue;
+                }
+                let state = self.state_dir(lane);
+                let Some((idle, bytes)) = crate::keptlogs::age(&state) else {
+                    continue;
+                };
+                if idle < older_than {
+                    continue;
+                }
+                let r = if dry_run {
+                    Ok(())
+                } else {
+                    crate::keptlogs::remove(&state)
+                };
+                out.push(Pruned {
+                    place: "this machine".into(),
+                    lane: lane.clone(),
+                    bytes: Some(bytes),
+                    why: format!("its kept logs, not written for {} h", idle.as_secs() / 3600),
+                    removed: !dry_run && r.is_ok(),
+                    error: r.err(),
+                });
             }
         }
         // What `prepare` made, kept in this machine's store (ADR-0062): an
@@ -2568,6 +2615,23 @@ impl Lanes {
         }
     }
 
+    /// The state of lane `name` when it is known and not started, here or
+    /// on a node: where its kept logs are (ADR-0132). `None` for a started
+    /// lane, and for none.
+    pub fn stopped_state(&self, name: &str) -> Option<PathBuf> {
+        if self.map.lock().unwrap().contains_key(name) || self.remote(name).is_some() {
+            return None;
+        }
+        if !self.known.lock().unwrap().contains_key(name) {
+            self.sync();
+        }
+        self.known
+            .lock()
+            .unwrap()
+            .contains_key(name)
+            .then(|| self.state_dir(name))
+    }
+
     pub fn list(&self) -> Vec<LaneView> {
         self.sync();
         self.views()
@@ -2677,6 +2741,11 @@ impl Lanes {
                         .get(&k.entry.name)
                         .cloned()
                         .unwrap_or_default(),
+                    logs_note: if lane.is_none() && on_node.is_none() {
+                        self.logs_notes.lock().unwrap().get(&k.entry.name).cloned()
+                    } else {
+                        None
+                    },
                 }
             })
             .collect()
@@ -2903,12 +2972,15 @@ impl Lanes {
         let remote = self.remote.lock().unwrap().remove(name);
         if let Some(r) = remote {
             let node = r.node.name.clone();
+            // Its logs stay readable here once the node lets it go
+            // (ADR-0132): copied before the lease is released, bounded.
+            let copied = self.keep_logs(&r);
             self.stop_remote(r);
             self.unlink_node(name);
             crate::diag::info(
                 "lane_stopped",
                 serde_json::json!({ "lane": name, "place": "remote", "node": node,
-                    "ms": t0.elapsed().as_millis() as u64 }),
+                    "ms": t0.elapsed().as_millis() as u64, "logs_copied": copied }),
             );
             self.announce();
             return Ok(());
@@ -3841,6 +3913,34 @@ impl Lanes {
     fn stop_remote(&self, r: Arc<RemoteLane>) {
         let rt = self.rt.clone();
         let _ = std::thread::spawn(move || r.stop(&rt)).join();
+    }
+
+    /// Copy the logs of lane `r` on its node into its state here (ADR-0132),
+    /// on a thread of its own (the copy blocks on the node, at most
+    /// [`crate::keptlogs::COPY_WITHIN`]). What could not be copied is noted
+    /// with the lane, for its stop to say; the stop goes on regardless. The
+    /// logs copied.
+    fn keep_logs(&self, r: &Arc<RemoteLane>) -> usize {
+        let (rt, lane, into) = (self.rt.clone(), r.clone(), self.state_dir(&r.name));
+        let copied = std::thread::spawn(move || rt.block_on(lane.copy_logs(&into)))
+            .join()
+            .unwrap_or_else(|_| crate::keptlogs::Copied {
+                errors: vec!["the copy failed".into()],
+                ..Default::default()
+            });
+        let note = copied.note(&r.node.name);
+        crate::diag::log(
+            if note.is_some() { "warn" } else { "info" },
+            "lane_logs_kept",
+            serde_json::json!({ "lane": r.name, "node": r.node.name, "files": copied.files,
+                "lines": copied.lines, "errors": copied.errors }),
+        );
+        let mut notes = self.logs_notes.lock().unwrap();
+        match note {
+            Some(n) => notes.insert(r.name.clone(), n),
+            None => notes.remove(&r.name),
+        };
+        copied.files
     }
 
     /// A started lane that runs on a node.
@@ -5084,6 +5184,126 @@ KEY = {{ secret = \"a/b\" }}
             serde_json::to_vec(&entries).unwrap(),
         )
         .unwrap();
+    }
+
+    /// A stopped lane's logs stay readable from what it kept (ADR-0132):
+    /// its last log, by time, listed, searched across its services;
+    /// following one needs it to run; `lane reset` takes them with the rest.
+    #[test]
+    fn a_stopped_lanes_logs_stay_readable_until_its_reset() {
+        use tower::ServiceExt;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _wt) = repo_with_worktree(dir.path());
+        let stack = devstack_config::from_str(
+            "version = 1\n[stack]\nname = \"t\"\n[services.web]\nrun = \"x\"\nport = 4200\n",
+            Path::new("t"),
+        )
+        .unwrap();
+        let state = repo.join(".devstack");
+        let main = Supervisor::new(
+            stack,
+            repo.join("devstack.toml"),
+            repo.clone(),
+            state.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let lanes = Lanes::load(
+            state,
+            main.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+            Arc::new("t".into()),
+            0,
+        );
+        assert!(
+            lanes.list().iter().any(|l| l.name == "wt" && !l.active),
+            "{:?}",
+            lanes.list()
+        );
+        let logs = lanes.stopped_state("wt").unwrap().join("logs").join("web");
+        std::fs::create_dir_all(&logs).unwrap();
+        let first = logs.join("run-1000-4300-aaaa.log");
+        std::fs::write(&first, "first run\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600))
+            .unwrap();
+        std::fs::write(logs.join("run-2000-4300-bbbb.log"), "second run\nboom\n").unwrap();
+        std::fs::write(logs.join("build-bbbb.log"), "built\n").unwrap();
+        let app = crate::api::router(crate::api::AppState {
+            sup: main.clone(),
+            runs: Arc::new(crate::commands::Runs::default()),
+            usage: crate::usage::Sampler::start(main.clone()),
+            token: Arc::new("t".into()),
+            port: 0,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            lanes: Some(lanes.clone()),
+            idle: None,
+        });
+        let get = |path: &str| -> (u16, String) {
+            rt.block_on(async {
+                let req = axum::http::Request::get(path)
+                    .header("host", "127.0.0.1:0")
+                    .header("authorization", "Bearer t")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            })
+        };
+        // `devstack logs web`: its last run.
+        let (s, b) = get("/v1/lanes/wt/v1/services/web/logs");
+        assert_eq!((s, b.as_str()), (200, "second run\nboom"));
+        // `--since`: the runs written to within it.
+        let (s, b) = get("/v1/lanes/wt/v1/services/web/logs?since=1h");
+        assert!(
+            s == 200 && b.contains("second run") && !b.contains("first run"),
+            "{s} {b}"
+        );
+        assert!(!b.contains("running now"), "{b}");
+        let (_, b) = get("/v1/lanes/wt/v1/services/web/logs?since=5h");
+        assert!(b.contains("first run") && b.contains("second run"), "{b}");
+        // `--build`, `--log`, `--grep`.
+        let (s, b) = get("/v1/lanes/wt/v1/services/web/logs?build=bbbb");
+        assert!(s == 200 && b.contains("built") && b.contains("boom"), "{b}");
+        let (_, b) = get("/v1/lanes/wt/v1/services/web/logs?file=run-1000-4300-aaaa.log");
+        assert_eq!(b, "first run");
+        let (_, b) = get("/v1/lanes/wt/v1/services/web/logs?grep=BOOM");
+        assert_eq!(b, "boom");
+        let (_, b) = get("/v1/lanes/wt/v1/logs?grep=boom");
+        assert_eq!(b, "web | boom");
+        // `--list`.
+        let (s, b) = get("/v1/lanes/wt/v1/services/web/logs/files");
+        let files: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
+        assert_eq!((s, files.len()), (200, 3), "{b}");
+        // `--follow` needs it to run; a service it kept nothing of says so.
+        let (s, b) = get("/v1/lanes/wt/v1/services/web/logs/stream");
+        assert!(s == 404 && b.contains("not started"), "{s} {b}");
+        let (s, b) = get("/v1/lanes/wt/v1/services/api/logs");
+        assert!(s == 404 && b.contains("kept no log of `api`"), "{s} {b}");
+        // Nothing else of a stopped lane answers.
+        let (s, _) = get("/v1/lanes/wt/v1/stack");
+        assert_eq!(s, 404);
+        // `lane reset` throws them away with the rest of its data.
+        let reset = lanes.reset("wt").unwrap();
+        assert!(reset[0].removed, "{reset:?}");
+        assert!(!logs.exists());
+        let (s, _) = get("/v1/lanes/wt/v1/services/web/logs");
+        assert_eq!(s, 404);
+        main.close();
     }
 
     #[test]

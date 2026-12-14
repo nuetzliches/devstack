@@ -23,6 +23,17 @@ and listed with their assets on the
   takes the same as `wait: true` and `timeout_s` (default 300), and answers
   `ready`, or an error starting with `failed: <service>` or `timeout:`
   (ADR-0129).
+- A stopped lane's logs stay readable until `devstack lane reset` or `lane
+  prune --older-than` removes them (#725, ADR-0132): in its worktree
+  `devstack logs <service>` (its last run), with `--since`, `--build`,
+  `--list`, `--log` and `--grep`, reads what the lane kept; only `--follow`
+  still needs it started. A lane on a node has its services' logs and its
+  daemon's diagnostic lines copied here at `lane stop`, before its lease is
+  released (at most 30 s; a node that does not answer does not hold the stop
+  up, and the stop says what is missing); `devstack logs --daemon` in its
+  worktree then shows those lines among its own (an `upstream_error`, say).
+  New route `GET /v1/logs/daemon`; a node needs this release for its
+  daemon's lines to be copied.
 
 ### Changed
 

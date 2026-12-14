@@ -3,6 +3,7 @@
 //! checked on mutating requests, no CORS.
 
 use crate::commands::{self, RunError, Runs};
+use crate::keptlogs::Read as KeptRead;
 use crate::logfiles;
 use crate::supervisor::{ContainerTarget, Supervisor};
 use axum::Json;
@@ -94,6 +95,7 @@ fn routes(state: AppState) -> axum::Router {
         .route("/v1/services/{name}/{action}", post(service_action))
         .route("/v1/groups/{name}/{action}", post(group_action))
         .route("/v1/logs", get(logs_all))
+        .route("/v1/logs/daemon", get(daemon_log))
         .route("/v1/services/{name}/logs", get(logs))
         .route("/v1/services/{name}/env", get(service_env))
         .route("/v1/services/{name}/logs/stream", get(log_stream))
@@ -1423,6 +1425,27 @@ async fn lane_forward(
         *out.status_mut() = parts.status;
         return out;
     }
+    // A stopped lane's logs stay readable from what it kept (ADR-0132);
+    // following one needs it to run.
+    if req.method() == Method::GET
+        && let Some(read) = crate::keptlogs::read_of(&rest)
+    {
+        let q = match Query::<LogQuery>::try_from_uri(req.uri()) {
+            Ok(Query(q)) => q,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let (lanes, lane) = (lanes.clone(), lane.clone());
+        let served = tokio::task::spawn_blocking(move || {
+            let state = lanes.stopped_state(&lane)?;
+            Some(stopped_logs(&state, &lane, read, &q))
+        })
+        .await;
+        match served {
+            Ok(Some(r)) => return r,
+            Ok(None) => {}
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
     // `up` in a lane stopped by `down`: its stack file as it is now (#487).
     let up = req.method() == axum::http::Method::POST && rest == "up";
     let l = {
@@ -1581,12 +1604,34 @@ async fn logs(
 }
 
 fn service_logs(s: &AppState, name: &str, q: &LogQuery) -> Response {
+    let current = s.sup.service_log(name);
+    kept_logs(
+        name,
+        &s.sup.log_dir(name),
+        current.as_deref(),
+        current.as_deref(),
+        q,
+        &format!("`{name}` has no log yet"),
+        &|t: &str| s.sup.repo_paths(t),
+    )
+}
+
+/// `name`'s logs in `dir` as `q` asks: `current` is the log of the instance
+/// that runs now (marked so), `last` what is shown without a selection
+/// (`none` when there is none); `repo_paths` shapes a build log's paths.
+fn kept_logs(
+    name: &str,
+    dir: &std::path::Path,
+    current: Option<&std::path::Path>,
+    last: Option<&std::path::Path>,
+    q: &LogQuery,
+    none: &str,
+    repo_paths: &dyn Fn(&str) -> String,
+) -> Response {
     let tail = q.tail.unwrap_or(200).min(MAX_TAIL);
     let grep = q.grep.as_deref().filter(|g| !g.is_empty());
-    let dir = s.sup.log_dir(name);
-    let current = s.sup.service_log(name);
     if let Some(file) = q.file.as_deref() {
-        let Some(path) = logfiles::resolve(&dir, file) else {
+        let Some(path) = logfiles::resolve(dir, file) else {
             return err(
                 StatusCode::NOT_FOUND,
                 format!("`{name}` has no log `{file}`"),
@@ -1594,7 +1639,7 @@ fn service_logs(s: &AppState, name: &str, q: &LogQuery) -> Response {
         };
         let lines = matching(&path, tail, grep).join("\n");
         return text(if file.starts_with("build-") {
-            s.sup.repo_paths(&lines)
+            repo_paths(&lines)
         } else {
             lines
         });
@@ -1605,12 +1650,12 @@ fn service_logs(s: &AppState, name: &str, q: &LogQuery) -> Response {
     };
     let build = q.build.as_deref().filter(|b| !b.is_empty());
     if build.is_none() && since.is_none() {
-        return match current {
-            None => err(StatusCode::NOT_FOUND, format!("`{name}` has no log yet")),
-            Some(p) => text(matching(&p, tail, grep).join("\n")),
+        return match last {
+            None => err(StatusCode::NOT_FOUND, none),
+            Some(p) => text(matching(p, tail, grep).join("\n")),
         };
     }
-    let sel = logfiles::select(&logfiles::list(&dir, current.as_deref()), build, since);
+    let sel = logfiles::select(&logfiles::list(dir, current), build, since);
     if sel.is_empty() {
         return match build {
             Some(b) => err(
@@ -1620,7 +1665,66 @@ fn service_logs(s: &AppState, name: &str, q: &LogQuery) -> Response {
             None => text(String::new()),
         };
     }
-    text(s.sup.repo_paths(&combined(&dir, &sel, tail, grep, None)))
+    text(repo_paths(&combined(dir, &sel, tail, grep, None)))
+}
+
+/// A stopped lane's logs, from what it kept in its state `state` (ADR-0132):
+/// as a started lane's API answers `read`, without an instance running now.
+fn stopped_logs(state: &std::path::Path, lane: &str, read: KeptRead, q: &LogQuery) -> Response {
+    let logs = state.join("logs");
+    // The newest run log: what a plain read shows, the lane's last run.
+    let last = |dir: &std::path::Path| {
+        logfiles::list(dir, None)
+            .into_iter()
+            .find(|f| f.kind == "run")
+            .map(|f| dir.join(f.file))
+    };
+    match read {
+        KeptRead::Files(svc) => Json(logfiles::list(&logs.join(svc), None)).into_response(),
+        KeptRead::Service(svc) => {
+            let dir = logs.join(&svc);
+            kept_logs(
+                &svc,
+                &dir,
+                None,
+                last(&dir).as_deref(),
+                q,
+                &format!("lane `{lane}` is stopped, and kept no log of `{svc}`"),
+                &|t: &str| t.to_string(),
+            )
+        }
+        KeptRead::All => {
+            let Some(grep) = q.grep.as_deref().filter(|g| !g.is_empty()) else {
+                return err(StatusCode::BAD_REQUEST, "`grep` is required");
+            };
+            let since = match q.since() {
+                Ok(v) => v,
+                Err(e) => return err(StatusCode::BAD_REQUEST, e),
+            };
+            let mut svcs: Vec<_> = std::fs::read_dir(&logs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            svcs.sort();
+            let svcs = svcs
+                .into_iter()
+                .map(|svc| {
+                    let dir = logs.join(&svc);
+                    let l = last(&dir);
+                    (svc, dir, None, l)
+                })
+                .collect();
+            text(grep_all(
+                svcs,
+                grep,
+                since,
+                q.tail.unwrap_or(50).min(MAX_TAIL),
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1759,26 +1863,84 @@ async fn logs_all(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Respo
     let tail = q.tail.unwrap_or(50).min(MAX_TAIL);
     let grep = grep.to_string();
     tokio::task::spawn_blocking(move || {
-        let grep = grep.as_str();
-        let mut out = Vec::new();
-        for svc in s.sup.view().services {
-            if let Some(since) = since {
-                // Every instance written to within `since`, not only the current one.
-                let dir = s.sup.log_dir(&svc.name);
+        let svcs = s
+            .sup
+            .view()
+            .services
+            .into_iter()
+            .map(|svc| {
                 let current = s.sup.service_log(&svc.name);
-                let sel =
-                    logfiles::select(&logfiles::list(&dir, current.as_deref()), None, Some(since));
-                let text = combined(&dir, &sel, tail, Some(grep), Some(&svc.name));
-                if !text.is_empty() {
-                    out.push(text);
-                }
-            } else if let Some(p) = s.sup.service_log(&svc.name) {
-                for line in matching(&p, tail, Some(grep)) {
-                    out.push(format!("{} | {line}", svc.name));
-                }
+                (
+                    svc.name.clone(),
+                    s.sup.log_dir(&svc.name),
+                    current.clone(),
+                    current,
+                )
+            })
+            .collect();
+        text(grep_all(svcs, &grep, since, tail))
+    })
+    .await
+    .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// The lines containing `grep` of each service `(name, its log dir, the log
+/// running now, the log shown without `since`)`, each prefixed with its
+/// service; `tail` per service. With `since` every instance written to
+/// within it, not only the last one. Blocking.
+fn grep_all(
+    svcs: Vec<(
+        String,
+        std::path::PathBuf,
+        Option<std::path::PathBuf>,
+        Option<std::path::PathBuf>,
+    )>,
+    grep: &str,
+    since: Option<std::time::Duration>,
+    tail: usize,
+) -> String {
+    let mut out = Vec::new();
+    for (name, dir, current, last) in svcs {
+        if let Some(since) = since {
+            let sel =
+                logfiles::select(&logfiles::list(&dir, current.as_deref()), None, Some(since));
+            let text = combined(&dir, &sel, tail, Some(grep), Some(&name));
+            if !text.is_empty() {
+                out.push(text);
+            }
+        } else if let Some(p) = last {
+            for line in matching(&p, tail, Some(grep)) {
+                out.push(format!("{name} | {line}"));
             }
         }
-        text(out.join("\n"))
+    }
+    out.join("\n")
+}
+
+/// `GET /v1/logs/daemon?tail=&grep=`: the last lines of this daemon's
+/// diagnostic log, as written (JSON lines); in a lane's API only the lane's.
+/// What a lane on a node leaves its member to keep at its stop (ADR-0132).
+async fn daemon_log(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Response {
+    let Some(path) = crate::diag::path() else {
+        return text(String::new());
+    };
+    let tail = q.tail.unwrap_or(200).min(MAX_TAIL);
+    let lane = s.sup.lane.clone();
+    tokio::task::spawn_blocking(move || {
+        let grep = q.grep.as_deref().filter(|g| !g.is_empty());
+        let lines = if lane.is_empty() {
+            crate::diag::tail(&path, tail, grep)
+        } else {
+            let mut own: Vec<String> = crate::diag::tail(&path, usize::MAX, grep)
+                .into_iter()
+                .filter(|l| {
+                    serde_json::from_str::<serde_json::Value>(l)
+                        .is_ok_and(|v| v["lane"].as_str() == Some(lane.as_str()))
+                })
+                .collect();
+            own.split_off(own.len().saturating_sub(tail))
+        };
+        text(lines.join("\n"))
     })
     .await
     .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

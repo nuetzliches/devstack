@@ -1141,6 +1141,10 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
                 anyhow::bail!("{}", client::error_text(&text));
             }
             let mut out = format!("lane `{lane}` stopped; `lane_start` starts it again");
+            if let Some(note) = client::logs_note(&text, lane) {
+                out.push('\n');
+                out.push_str(&note);
+            }
             let texts = client::lane_stop_texts(&c, lane);
             if !texts.is_empty() {
                 out.push_str("\n\n");
@@ -1314,13 +1318,21 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
         }
         "doctor" => Ok(crate::doctor::text(&crate::doctor::run(file))),
         "diagnostics" => {
-            let path = if args["source"].as_str() == Some("hub") {
-                devstack_hub::log_path()
+            let (path, kept) = if args["source"].as_str() == Some("hub") {
+                (devstack_hub::log_path(), None)
             } else {
-                client::state_dir(file)?.join("daemon.log")
+                (
+                    client::state_dir(file)?.join("daemon.log"),
+                    client::kept_daemon_log(file),
+                )
             };
             let tail = args["tail"].as_u64().unwrap_or(100) as usize;
-            let lines = devstack_daemon::diag::tail(&path, tail, args["grep"].as_str());
+            let lines = devstack_daemon::keptlogs::daemon_tail(
+                &path,
+                kept.as_deref(),
+                tail,
+                args["grep"].as_str(),
+            );
             Ok(if lines.is_empty() {
                 format!("nothing in {}", path.display())
             } else {

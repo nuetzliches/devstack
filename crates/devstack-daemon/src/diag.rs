@@ -469,6 +469,11 @@ pub fn otlp_body(service: &str, repository: Option<&str>, lines: &[Value]) -> Va
     }]})
 }
 
+/// Where the process's log is, if [`init`] ran.
+pub fn path() -> Option<PathBuf> {
+    GLOBAL.get().map(|d| d.path().to_path_buf())
+}
+
 /// Write to the process's log, if [`init`] ran (tests and the CLI skip it).
 pub fn log(level: &str, event: &str, fields: Value) {
     if let Some(d) = GLOBAL.get() {
