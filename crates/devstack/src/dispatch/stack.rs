@@ -128,6 +128,14 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
     }
 }
 
+/// The value `devstack secret set` keeps of what it read: without the line
+/// end a terminal or a pipe adds, and without the byte order mark Windows
+/// PowerShell 5.1 puts in front of what it pipes to a program.
+fn secret_value(read: &str) -> &str {
+    let read = read.strip_prefix('\u{feff}').unwrap_or(read);
+    read.trim_end_matches(['\r', '\n'])
+}
+
 /// `devstack secret set|rm|list` (ADR-0121): the keychain's secrets, and
 /// the stack's references to them. A value is read from stdin and never
 /// printed.
@@ -135,12 +143,42 @@ fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
     use devstack_config::secret::{SecretRef, valid_path};
     use devstack_daemon::secrets;
     match action {
-        crate::SecretAction::Set { path } => {
+        crate::SecretAction::Set {
+            path,
+            projects,
+            any,
+        } => {
             if !valid_path(&path) {
                 anyhow::bail!(
                     "`{path}`: a secret's path uses letters, digits, `/`, `_`, `.` and `-`"
                 );
             }
+            // The projects it is for (#653), before the value is asked for.
+            let scope = if any {
+                secrets::Scope::Any
+            } else {
+                let mut keys = Vec::new();
+                let cwd = std::env::current_dir()?;
+                if secrets::in_repository(&cwd) {
+                    keys.push(secrets::project_of(&cwd));
+                }
+                for p in &projects {
+                    let key = secrets::project_arg(p).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "`--for {p}`: neither a directory nor an origin like `https://github.com/owner/name`"
+                        )
+                    })?;
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                if keys.is_empty() {
+                    anyhow::bail!(
+                        "not in a repository: name the projects that may use `{path}` with `--for <origin|dir>`, or let every project use it with `--any`"
+                    );
+                }
+                secrets::Scope::For(keys)
+            };
             use std::io::{IsTerminal as _, Read as _};
             // On a terminal without echo: scrollback, a recording or an
             // agent reading the terminal never sees it.
@@ -151,12 +189,16 @@ fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
                 std::io::stdin().read_to_string(&mut v)?;
                 v
             };
-            let value = value.trim_end_matches(['\r', '\n']);
+            let value = secret_value(&value);
             if value.is_empty() {
                 anyhow::bail!("no value given for `{path}`");
             }
-            let place = secrets::keychain_set(&path, value).map_err(anyhow::Error::msg)?;
-            println!("kept `{path}` in {place}");
+            let place = secrets::keychain_set(&path, value, &scope).map_err(anyhow::Error::msg)?;
+            let to = match &scope {
+                secrets::Scope::Any => "every project".to_string(),
+                secrets::Scope::For(keys) => keys.join(", "),
+            };
+            println!("kept `{path}` in {place}, for {to}");
             Ok(())
         }
         crate::SecretAction::Rm { path } => {
@@ -174,14 +216,31 @@ fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
                 .secrets
                 .clone()
                 .unwrap_or_else(|| secrets::DEFAULT_PROVIDER.into());
+            let dir = file
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let project = secrets::project_of(dir);
             let mut rows = Vec::new();
             let mut add = |at: String, env: &std::collections::BTreeMap<String, String>| {
                 for (var, v) in env {
                     if let Some(r) = SecretRef::of(v) {
                         let provider = r.provider.unwrap_or_else(|| default.clone());
                         let state = match provider.as_str() {
-                            "keychain" if secrets::keychain_has(&r.path) => "set here".to_string(),
-                            "keychain" => format!("not set: `devstack secret set {}`", r.path),
+                            "keychain" => match secrets::keychain_access(&r.path, &project) {
+                                secrets::Access::Allowed => "set here".to_string(),
+                                secrets::Access::NotSet => {
+                                    format!("not set: `devstack secret set {}`", r.path)
+                                }
+                                secrets::Access::OtherProjects => format!(
+                                    "set, for other projects: `devstack secret set {}` (with `--for` for each other project)",
+                                    r.path
+                                ),
+                                secrets::Access::Unbound => format!(
+                                    "set, not bound to a project: set it again with `devstack secret set {}`",
+                                    r.path
+                                ),
+                            },
                             "env" if std::env::var(secrets::env_name(&r.path)).is_ok() => {
                                 "set in this shell".to_string()
                             }
@@ -335,4 +394,17 @@ fn check(file: &Path, compose: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secret_value;
+
+    #[test]
+    fn a_piped_secret_keeps_neither_a_bom_nor_the_line_end() {
+        // Windows PowerShell 5.1 pipes UTF-8 with a BOM.
+        assert_eq!(secret_value("\u{feff}s3cret\r\n"), "s3cret");
+        assert_eq!(secret_value("s3cret\n"), "s3cret");
+        assert_eq!(secret_value("a\nb\n"), "a\nb");
+    }
 }

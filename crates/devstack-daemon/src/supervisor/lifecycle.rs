@@ -1462,7 +1462,7 @@ impl Supervisor {
     ) -> Result<BTreeMap<String, String>, String> {
         // What a helper is told the project is: the repository's origin
         // without credentials, else the stack's name.
-        let project = {
+        let helper = {
             let mut c = std::process::Command::new("git");
             c.arg("-C")
                 .arg(&self.repo)
@@ -1478,13 +1478,17 @@ impl Supervisor {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| self.stack().stack.name.clone())
         };
-        let r = crate::secrets::resolve(wanted, &project);
+        // What a keychain secret must be bound to (#653): the repository's
+        // origin, a lane's the same as its main tree's.
+        let key = crate::secrets::project_of(&self.repo);
+        let r = crate::secrets::resolve(wanted, &crate::secrets::Project { key, helper });
         let states = wanted
             .iter()
             .map(|w| {
-                let state = match &r {
-                    Ok(v) if v.contains_key(&w.var) => format!("resolved ({})", w.provider),
-                    _ => format!("missing ({})", w.provider),
+                let state = match r.failed.get(&w.var) {
+                    None => format!("resolved ({})", w.provider),
+                    Some(f) if f.refused => format!("refused ({})", w.provider),
+                    Some(_) => format!("missing ({})", w.provider),
                 };
                 (w.var.clone(), state)
             })
@@ -1493,7 +1497,10 @@ impl Supervisor {
             .lock()
             .unwrap()
             .insert(name.to_string(), states);
-        r.map_err(|e| format!("secrets: {e}"))
+        match r.error() {
+            None => Ok(r.values),
+            Some(e) => Err(format!("secrets: {e}")),
+        }
     }
 
     /// How the last start of `name` resolved each of its secret references.

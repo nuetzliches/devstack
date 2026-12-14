@@ -628,7 +628,18 @@ MAIL_PASSWORD   = { secret = "dev/mail/password", provider = "exec:vault" }
     Linux, and a Linux without one keeps them in a file in devstack's
     profile directory only the user may read). Filled with
     `devstack secret set <path>` (typed without echo, or piped in) and
-    emptied with `devstack secret rm <path>`.
+    emptied with `devstack secret rm <path>`. A keychain secret is bound
+    to the projects that may use it ([ADR-0131](adr/0131-a-keychain-secret-is-bound-to-the-projects-that-may-use-it.md)):
+    `set` binds it to the repository of the current directory, compared
+    by its `origin` (`https://github.com/owner/name` and
+    `git@github.com:owner/name.git` are one project; every worktree and
+    lane of it too), and without an `origin` by the main working tree's
+    path. `--for <origin|dir>` (repeatable) adds projects, `--any` lets
+    every project use it; outside a repository one of them is required.
+    The binding is kept with the value and changes only with it: setting
+    a secret again replaces both. A stack of another project that names
+    it fails its start with `refused (keychain)`. A secret set before
+    0.60.0 is bound to none and refused until it is set again.
   - `env`: `DEVSTACK_SECRET_<PATH>` (upper case, every character other
     than a letter or a digit as `_`, so `a/b` and `a-b` read the same
     variable) in the environment the daemon started with; for CI. The
@@ -645,8 +656,9 @@ MAIL_PASSWORD   = { secret = "dev/mail/password", provider = "exec:vault" }
     line of its message, cut short. The helper signs in by itself;
     devstack never sees its credentials.
 - `devstack secret list` names each reference of the stack, its provider
-  and whether it is set here; `GET /v1/services/{name}/env` gives a secret
-  as `{"value": "", "secret": "resolved (keychain)"}`, and
+  and whether it is set here (and for this project); `GET
+  /v1/services/{name}/env` gives a secret as `{"value": "", "secret":
+  "resolved (keychain)"}` (or `missing (…)`, `refused (keychain)`), and
   `devstack env --export dotenv` writes it as a comment.
 - A secret reference goes into a service's `env`, or a profile's
   `[profiles.<name>.services.<service>.env]`; not into a profile's `env`
@@ -655,8 +667,10 @@ MAIL_PASSWORD   = { secret = "dev/mail/password", provider = "exec:vault" }
   secret reference runs on this machine only: `devstack up --on`, `lane
   move` and a restart on a node refuse, so no value leaves it.
 - A stack file of a repository you do not trust can name any secret path
-  of this machine, as `devstack up` runs its commands anyway: run only
-  stacks you trust.
+  of this machine, but gets a keychain secret only if it is bound to that
+  repository (or `--any`). This is hardening, not a wall: `devstack up`
+  runs the repository's commands anyway, and on Windows and Linux any
+  process of yours can read the keychain. Run only stacks you trust.
 - A devstack before 0.55.0 does not know secret references: `devstack
   check` warns while `requires` is lower.
 
