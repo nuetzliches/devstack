@@ -10,6 +10,7 @@ pub mod egress;
 pub mod events;
 pub mod footprint;
 pub mod hooks;
+pub mod kept;
 pub mod laneinfra;
 pub mod lanerun;
 pub mod linkrouter;

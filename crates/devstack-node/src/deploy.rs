@@ -332,19 +332,7 @@ pub fn load(dir: &Path) -> Vec<Target> {
 /// read. A change never writes over such a file: it would drop every other
 /// target and its token.
 pub fn read(dir: &Path) -> Result<Vec<Target>, String> {
-    let path = dir.join(FILE);
-    match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice::<File>(&b)
-            .map(|f| f.targets)
-            .map_err(|e| {
-                format!(
-                    "{} cannot be read: {e}; repair or remove it",
-                    path.display()
-                )
-            }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    crate::kept::read::<File>(&dir.join(FILE)).map(|f| f.targets)
 }
 
 /// The target `name` in `dir`.

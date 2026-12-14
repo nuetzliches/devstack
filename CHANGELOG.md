@@ -9,6 +9,22 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- A file the pool keeps and changes that cannot be read is no longer
+  written over by the next change (#708). The coordinator's MCP upstreams
+  (`upstreams.json`) and skill sets (`skills.json`) took such a file for an
+  empty list, and an admin's next change saved over it: every other entry,
+  an upstream's client secret with it, was gone. Now the change is refused
+  with the file's path (*repair or remove it*), as the deploy targets'
+  already was; the listings show none meanwhile. The same holds for the
+  coordinator's provisioned machines (`machines.json`: the coordinator does
+  not start on one it cannot read, instead of forgetting every machine it
+  made), a node's ledger of a lane's Compose projects (the lane does not
+  start), and a hub's skill settings (`skills.json` in the hub's state: a
+  sync installs and removes nothing and names the file on the Skills page,
+  where it wrote over the user's decisions before).
+
 ## [0.59.0] - 2026-12-11
 
 A pool can now deploy: a member deploys the pushed HEAD of a tree to an
