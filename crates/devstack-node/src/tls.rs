@@ -24,14 +24,11 @@ pub type Result<T> = std::result::Result<T, TlsError>;
 
 /// The crypto provider of every TLS connection in the pool.
 ///
-/// rustls 0.23.48 deprecated *ring*'s provider because it has no
-/// post-quantum key exchange; only aws-lc-rs offers one. The pool's links
-/// authenticate by pinned keys (ADR-0027), and moving to aws-lc-rs (a C build
-/// on every platform, Windows included) is a decision of its own, so ring
-/// stays until then. Keep this the only place that names the provider.
-#[allow(deprecated)]
+/// aws-lc-rs, the one provider that offers a post-quantum key exchange
+/// (X25519MLKEM768, preferred); rustls deprecated *ring*'s in 0.23.48 for
+/// lacking one (#720). Keep this the only place that names the provider.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn roots(ca_pem: &str) -> Result<Arc<rustls::RootCertStore>> {
@@ -350,4 +347,50 @@ where
     s.send_request(req)
         .await
         .map_err(|e| TlsError::Other(format!("{authority}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The pool's own TLS, server and client as the coordinator and a member
+    /// build them, agrees on the post-quantum key exchange (#720).
+    #[test]
+    fn the_pool_negotiates_a_post_quantum_key_exchange() {
+        use crate::pki;
+        let ca = pki::new_ca().unwrap();
+        let server = pki::server_cert(&ca, &["coordinator.test".into()]).unwrap();
+        let (key, csr) = pki::member_request("member").unwrap();
+        let id = pki::member_id(&csr).unwrap();
+        let cert = pki::sign_member(&ca, &csr, &id).unwrap();
+        let sc = super::server_config(&ca.cert, &server.cert, &server.key, true).unwrap();
+        let cc = super::client_config(&ca.cert, &cert, &key).unwrap();
+        let mut s = rustls::ServerConnection::new(std::sync::Arc::new(sc)).unwrap();
+        let mut c = rustls::ClientConnection::new(
+            std::sync::Arc::new(cc),
+            "coordinator.test".try_into().unwrap(),
+        )
+        .unwrap();
+        // The handshake in memory: each side's records to the other.
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            s.read_tls(&mut buf.as_slice()).unwrap();
+            s.process_new_packets().unwrap();
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            c.read_tls(&mut buf.as_slice()).unwrap();
+            c.process_new_packets().unwrap();
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!c.is_handshaking(), "the handshake did not finish");
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 }
