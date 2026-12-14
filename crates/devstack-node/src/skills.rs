@@ -407,13 +407,17 @@ struct File {
     sets: Vec<SkillSet>,
 }
 
-/// The sets in the coordinator's `dir`.
+/// The sets in the coordinator's `dir`; none without a file, or with one
+/// that cannot be read (what only reads; a change goes through [`read`]).
 pub fn load(dir: &Path) -> Vec<SkillSet> {
-    std::fs::read(dir.join(FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
-        .map(|f| f.sets)
-        .unwrap_or_default()
+    read(dir).unwrap_or_default()
+}
+
+/// The sets in `dir`: none without a file, `Err` for one that cannot be
+/// read. A change never writes over such a file: it would drop every other
+/// set (#708).
+pub fn read(dir: &Path) -> Result<Vec<SkillSet>, String> {
+    crate::kept::read::<File>(&dir.join(FILE)).map(|f| f.sets)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -434,10 +438,11 @@ fn save(dir: &Path, sets: &[SkillSet]) -> std::io::Result<()> {
 }
 
 /// Add `s` to the sets in `dir`, or replace the one of its name. `Err` with
-/// why not, an I/O error as `Ok(Err)`.
+/// why not (the caller's mistake, or a file that cannot be read), an I/O
+/// error as `Ok(Err)`.
 pub fn put(dir: &Path, s: SkillSet) -> Result<std::io::Result<()>, String> {
     s.check()?;
-    let mut all = load(dir);
+    let mut all = read(dir)?;
     let full = all.len() >= MAX_SETS;
     match all.iter_mut().find(|o| o.name == s.name) {
         Some(o) => *o = s,
@@ -449,7 +454,7 @@ pub fn put(dir: &Path, s: SkillSet) -> Result<std::io::Result<()>, String> {
 
 /// Remove the set `name` and what was fetched for it; whether it was there.
 pub fn remove(dir: &Path, name: &str) -> std::io::Result<bool> {
-    let mut all = load(dir);
+    let mut all = read(dir).map_err(std::io::Error::other)?;
     let before = all.len();
     all.retain(|s| s.name != name);
     if all.len() == before {
@@ -1351,6 +1356,32 @@ mod tests {
         assert!(failed.error.is_some());
         assert_eq!(failed.skills, ok.skills);
         assert!(archive(dir.path(), "core", "a").is_some());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        // #708: a change saved from the empty list an unreadable file was
+        // taken for, and every other set was gone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let broken = b"{\"sets\": [{\"name\": \"core\", \"source\": {\"kind\": \"fold";
+        std::fs::write(&path, broken).unwrap();
+        let fetched = dir.path().join(CACHE).join("core");
+        write(&fetched, "manifest.json", "{}");
+        let mut other = set("other");
+        other.name = "other".into();
+        let why = match put(dir.path(), other) {
+            Err(e) => e,
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(())) => panic!("a change was saved over a file that cannot be read"),
+        };
+        assert!(why.contains(FILE), "{why}");
+        let why = remove(dir.path(), "core").expect_err("a removal from it");
+        assert!(why.to_string().contains(FILE), "{why}");
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        assert!(fetched.join("manifest.json").is_file());
+        // What only reads it shows none.
+        assert!(load(dir.path()).is_empty());
     }
 
     #[test]

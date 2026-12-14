@@ -143,13 +143,17 @@ struct File {
     upstreams: Vec<PoolUpstream>,
 }
 
-/// The list in the coordinator's `dir`; none without a file.
+/// The list in the coordinator's `dir`; none without a file, or with one
+/// that cannot be read (what only reads; a change goes through [`read`]).
 pub fn load(dir: &Path) -> Vec<PoolUpstream> {
-    std::fs::read(dir.join(FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
-        .map(|f| f.upstreams)
-        .unwrap_or_default()
+    read(dir).unwrap_or_default()
+}
+
+/// The list in `dir`: none without a file, `Err` for one that cannot be
+/// read. A change never writes over such a file: it would drop every other
+/// upstream and its client secret (#708).
+pub fn read(dir: &Path) -> Result<Vec<PoolUpstream>, String> {
+    crate::kept::read::<File>(&dir.join(FILE)).map(|f| f.upstreams)
 }
 
 fn save(dir: &Path, all: &[PoolUpstream]) -> std::io::Result<()> {
@@ -171,9 +175,10 @@ fn save(dir: &Path, all: &[PoolUpstream]) -> std::io::Result<()> {
 /// Add `u` to the list in `dir`, or replace the entry of its name. A
 /// change without a client secret keeps the one set (the dashboard never
 /// has it to send back); an empty one takes it away. `Err` with why not
-/// (the caller's mistake), or an I/O error as `Ok(Err)`.
+/// (the caller's mistake, or a file that cannot be read), or an I/O error
+/// as `Ok(Err)`.
 pub fn put(dir: &Path, mut u: PoolUpstream) -> Result<std::io::Result<()>, String> {
-    let mut all = load(dir);
+    let mut all = read(dir)?;
     if let PoolAuth::Oauth { client_secret, .. } = &mut u.auth {
         match client_secret.as_deref() {
             Some("") => *client_secret = None,
@@ -209,7 +214,7 @@ pub fn put(dir: &Path, mut u: PoolUpstream) -> Result<std::io::Result<()>, Strin
 
 /// Remove the entry `name` from the list in `dir`: whether there was one.
 pub fn remove(dir: &Path, name: &str) -> std::io::Result<bool> {
-    let mut all = load(dir);
+    let mut all = read(dir).map_err(std::io::Error::other)?;
     let before = all.len();
     all.retain(|u| u.name != name);
     if all.len() == before {
@@ -311,6 +316,27 @@ mod tests {
         let back = serde_json::to_value(&v).unwrap();
         assert!(back.get("command").is_none());
         assert!(back["auth"].get("env").is_none());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        // #708: a change saved from the empty list an unreadable file was
+        // taken for, and every other upstream (and its secret) was gone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let broken = b"{\"upstreams\": [{\"name\": \"wiki\", \"url\": \"https://a.exa";
+        std::fs::write(&path, broken).unwrap();
+        let why = match put(dir.path(), up("tracker", "https://t.example.com/mcp")) {
+            Err(e) => e,
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(())) => panic!("a change was saved over a file that cannot be read"),
+        };
+        assert!(why.contains(FILE), "{why}");
+        let why = remove(dir.path(), "wiki").expect_err("a removal from it");
+        assert!(why.to_string().contains(FILE), "{why}");
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        // What only reads it shows none.
+        assert!(load(dir.path()).is_empty());
     }
 
     #[test]

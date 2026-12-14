@@ -270,19 +270,25 @@ struct Stored {
     token_hash: String,
 }
 
-/// The machines in the coordinator's `dir`.
+/// The machines in the coordinator's `dir`; none without a file, or with
+/// one that cannot be read (what only shows them).
 pub fn load_machines(dir: &Path) -> Vec<Machine> {
-    let stored: Vec<Stored> = std::fs::read(dir.join(MACHINES))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    stored
+    read_machines(dir).unwrap_or_default()
+}
+
+/// The machines in `dir`: none without a file, `Err` for one that cannot
+/// be read. The coordinator does not start on such a file: it keeps the
+/// list and writes it back with every change, which would forget every
+/// machine it made and the token each enrolls with (#708).
+pub fn read_machines(dir: &Path) -> Result<Vec<Machine>, String> {
+    let stored: Vec<Stored> = crate::kept::read(&dir.join(MACHINES))?;
+    Ok(stored
         .into_iter()
         .map(|s| Machine {
             token_hash: s.token_hash,
             ..s.machine
         })
-        .collect()
+        .collect())
 }
 
 pub fn save_machines(dir: &Path, machines: &[Machine]) -> std::io::Result<()> {
@@ -709,5 +715,20 @@ mod tests {
         let sent = serde_json::to_string(&m).unwrap();
         assert!(!sent.contains(&m.token_hash), "{sent}");
         assert_eq!(Settings::load(dir.path()), Settings::default());
+    }
+
+    #[test]
+    fn a_machines_file_that_cannot_be_read_is_an_error() {
+        // #708: the coordinator took it for no machines and wrote that
+        // over it with its next change: every machine it had made, and
+        // the token each enrolls with, forgotten.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_machines(dir.path()), Ok(Vec::new()));
+        let path = dir.path().join(MACHINES);
+        std::fs::write(&path, b"[{\"request\": \"r1\", \"mach").unwrap();
+        let why = read_machines(dir.path()).unwrap_err();
+        assert!(why.contains(MACHINES), "{why}");
+        // What only reads it shows none.
+        assert!(load_machines(dir.path()).is_empty());
     }
 }

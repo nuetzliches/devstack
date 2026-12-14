@@ -4533,7 +4533,7 @@ pub async fn serve_with(
         store: Store::new(dir),
         footprints: crate::footprint::Footprints::load(dir),
         reports: Mutex::new(HashMap::new()),
-        machines: Mutex::new(provision::load_machines(dir)),
+        machines: Mutex::new(provision::read_machines(dir).map_err(CoordError::Other)?),
         waits: Mutex::new(HashMap::new()),
         begun: Mutex::new(HashMap::new()),
         public_url: format!("https://{host}:{port}"),

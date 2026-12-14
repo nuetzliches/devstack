@@ -655,6 +655,19 @@ struct Project {
     networks: Vec<String>,
 }
 
+/// Note `p` in the ledger `file` of a lane's Compose projects. One that
+/// cannot be read is not written over: it names what the lane's end takes
+/// down (#708).
+fn record_project(file: &Path, p: &Project) -> Result<()> {
+    let mut all: Vec<Project> = crate::kept::read(file).map_err(RunError::Config)?;
+    if !all.contains(p) {
+        all.push(p.clone());
+        let text = serde_json::to_vec_pretty(&all).expect("projects serialise");
+        std::fs::write(file, text).map_err(|e| RunError::Io(file.to_path_buf(), e))?;
+    }
+    Ok(())
+}
+
 /// A group checked and rendered ([`LaneRun::check_group`]).
 struct Checked {
     /// The model as `config` read the lane's files, every service of it.
@@ -911,17 +924,7 @@ impl LaneRun {
     /// Note `p` among the projects of this lane, before anything of it is
     /// created.
     fn record(&self, p: &Project) -> Result<()> {
-        let file = self.compose_dir().join(PROJECTS);
-        let mut all: Vec<Project> = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if !all.contains(p) {
-            all.push(p.clone());
-            let text = serde_json::to_vec_pretty(&all).expect("projects serialise");
-            std::fs::write(&file, text).map_err(|e| RunError::Io(file.clone(), e))?;
-        }
-        Ok(())
+        record_project(&self.compose_dir().join(PROJECTS), p)
     }
 
     /// The group's model as `docker compose config` writes it in a
@@ -1852,6 +1855,29 @@ fn project_networks(project: &str, own: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #708: the ledger of a lane's Compose projects, unreadable, was taken
+    /// for none and written over with the one project being started: what
+    /// the lane's end takes down forgot every other.
+    #[test]
+    fn a_projects_ledger_that_cannot_be_read_is_never_written_over() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join(PROJECTS);
+        let p = |n: &str| Project {
+            project: n.into(),
+            networks: Vec::new(),
+        };
+        record_project(&file, &p("web-a")).unwrap();
+        record_project(&file, &p("db-a")).unwrap();
+        let text = std::fs::read(&file).unwrap();
+        let broken = &text[..text.len() / 2];
+        std::fs::write(&file, broken).unwrap();
+        let why = record_project(&file, &p("cache-a"))
+            .expect_err("a project noted over a ledger that cannot be read")
+            .to_string();
+        assert!(why.contains(PROJECTS), "{why}");
+        assert_eq!(std::fs::read(&file).unwrap(), broken);
+    }
 
     /// #621: a slot whose containers wrote a folder as root (a bind mount's
     /// source Docker made) was "removed" at every sweep and never left the

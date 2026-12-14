@@ -443,11 +443,18 @@ impl PoolSkills {
         self.tx.subscribe()
     }
 
+    /// The settings, for what only shows them: the defaults without a file,
+    /// or with one that cannot be read.
     fn settings(&self) -> Settings {
-        std::fs::read(self.dir.join("skills.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.read_settings().unwrap_or_default()
+    }
+
+    /// The settings, for a change or a sync: `Err` naming a file that
+    /// cannot be read. Both write the settings back, and taken for the
+    /// defaults, every decision and the record of what the hub installed
+    /// would go (#708).
+    fn read_settings(&self) -> Result<Settings, String> {
+        devstack_node::kept::read(&self.dir.join("skills.json"))
     }
 
     fn save(&self, s: &Settings) -> Result<(), String> {
@@ -518,7 +525,7 @@ impl PoolSkills {
         }
         {
             let _one = self.lock.lock().unwrap();
-            let mut s = self.settings();
+            let mut s = self.read_settings()?;
             s.agents.insert(id.to_string(), on);
             self.save(&s)?;
         }
@@ -610,7 +617,7 @@ impl PoolSkills {
         {
             let _one = self.lock.lock().unwrap();
             let m = self.manifest(pool, set)?;
-            let mut s = self.settings();
+            let mut s = self.read_settings()?;
             s.sets.retain(|d| !(d.pool == pool && d.set == set));
             s.sets.push(Decision {
                 pool: pool.into(),
@@ -636,7 +643,7 @@ impl PoolSkills {
         {
             let _one = self.lock.lock().unwrap();
             let m = self.manifest(pool, set)?;
-            let mut s = self.settings();
+            let mut s = self.read_settings()?;
             s.sets.retain(|d| !(d.pool == pool && d.set == set));
             s.sets.push(Decision {
                 pool: pool.into(),
@@ -657,7 +664,7 @@ impl PoolSkills {
     pub fn set_auto(&self, pool: &str, set: &str, auto: bool) -> Result<(), String> {
         {
             let _one = self.lock.lock().unwrap();
-            let mut s = self.settings();
+            let mut s = self.read_settings()?;
             let d = s
                 .sets
                 .iter_mut()
@@ -675,7 +682,7 @@ impl PoolSkills {
         {
             let _one = self.lock.lock().unwrap();
             let m = self.manifest(pool, set)?;
-            let mut s = self.settings();
+            let mut s = self.read_settings()?;
             let d = s
                 .sets
                 .iter_mut()
@@ -723,7 +730,7 @@ impl PoolSkills {
             if names.is_empty() {
                 return Err(format!("`{pool}:{set}` has no such skill"));
             }
-            let mut s = self.settings();
+            let mut s = self.read_settings()?;
             let d = s
                 .sets
                 .iter_mut()
@@ -819,7 +826,17 @@ impl PoolSkills {
     /// update, remove; leave alone what is not the hub's or was changed.
     pub fn sync(&self) {
         let _one = self.lock.lock().unwrap();
-        let mut s = self.settings();
+        let mut s = match self.read_settings() {
+            Ok(s) => s,
+            Err(e) => {
+                // Nothing installed, removed or written: the file says what
+                // is the hub's, and only its user can repair it.
+                *self.last.lock().unwrap() = (Vec::new(), vec![e], Some(now_ms()));
+                drop(_one);
+                self.publish();
+                return;
+            }
+        };
         let lists = self.lists();
         let (want, twice) = self.wanted(&s, &lists);
         let mut conflicts: Vec<Conflict> = twice
@@ -1743,6 +1760,41 @@ mod tests {
                 .unwrap()
                 .contains("devstack hook")
         );
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_never_written_over() {
+        // #708: a sync or a change saved from the empty settings an
+        // unreadable file was taken for: every decision and the record of
+        // what the hub installed were gone.
+        let (st, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hub, pool) = hub(st.path(), home.path());
+        let a = pool.put("work-issue", "v1");
+        hub.set_pool("default", Some(set(vec![a.clone()])));
+        hub.set_agent("claude-code", true).unwrap();
+        hub.accept("default", "core", true).unwrap();
+        let installed = home.path().join(".claude/skills/work-issue/SKILL.md");
+        assert!(installed.is_file());
+        let path = st.path().join("skills.json");
+        let text = std::fs::read(&path).unwrap();
+        let broken = &text[..text.len() / 2];
+        std::fs::write(&path, broken).unwrap();
+
+        hub.sync();
+        assert!(
+            hub.view().errors.iter().any(|e| e.contains("skills.json")),
+            "{:?}",
+            hub.view().errors
+        );
+        for why in [
+            hub.accept("default", "core", false).unwrap_err(),
+            hub.set_agent("codex", true).unwrap_err(),
+            hub.set_auto("default", "core", false).unwrap_err(),
+        ] {
+            assert!(why.contains("skills.json"), "{why}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        assert!(installed.is_file());
     }
 
     #[test]
