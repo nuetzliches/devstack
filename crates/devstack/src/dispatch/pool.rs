@@ -42,7 +42,9 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
                 hubcmd::disconnect_shared(&lane, pool.as_deref())
             }
             Some(PoolAction::DefaultOn { on }) => poolcmd::default_on(on.as_deref()),
-            Some(PoolAction::Placement { lane }) => crate::client::print_placement(file, &lane),
+            Some(PoolAction::Placement { lane, profile }) => {
+                crate::client::print_placement(file, &lane, profile.as_deref())
+            }
             Some(PoolAction::Skills { action }) => poolcmd::skills(
                 pool.as_deref()
                     .unwrap_or(devstack_node::member::DEFAULT_POOL),

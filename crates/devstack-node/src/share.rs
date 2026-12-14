@@ -407,6 +407,8 @@ mod tests {
         // A GPU whose id the tool did not say cannot be given to a container.
         let unnamed = offered_gpus(vec![gpu("", 24)], |_| None, usize::MAX);
         assert_eq!(assign_gpus(&unnamed, need(1, 0), usize::MAX), Err(0));
+        // A machine without a GPU admits no lane that asks for one (#728).
+        assert_eq!(assign_gpus(&[], need(1, 14), usize::MAX), Err(0));
     }
 
     #[test]

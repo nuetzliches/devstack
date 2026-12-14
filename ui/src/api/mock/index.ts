@@ -631,7 +631,7 @@ export class MockTransport implements Transport {
       const gpus = Number(url.searchParams.get('gpus') ?? 0);
       if (gpus > 1)
         return json(200, [
-          { node: '9f8e7d6c5b4a3921', name: 'build-server', eligible: false, why: `offers 1 GPU with 0 B or more, the lane asks for ${gpus}`, cpus: 12, memory: 48 * 2 ** 30 },
+          { node: '9f8e7d6c5b4a3921', name: 'build-server', eligible: false, why: `offers 1 GPU, the lane asks for ${gpus}`, cpus: 12, memory: 48 * 2 ** 30 },
         ]);
       return json(200, [
         {

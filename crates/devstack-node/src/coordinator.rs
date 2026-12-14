@@ -371,12 +371,16 @@ pub fn rank_filling(
                     )
                 })
             } else if let Some((g, fit)) = gpus.filter(|(g, fit)| (*fit as u32) < g.count) {
-                Some(format!(
-                    "offers {fit} GPU{} with {} or more, the lane asks for {}",
-                    if fit == 1 { "" } else { "s" },
-                    gib(g.memory),
-                    g.count
-                ))
+                // #728: a node without any says so first.
+                let with = match g.memory {
+                    0 => String::new(),
+                    m => format!(" with {} or more", gib(m)),
+                };
+                Some(match fit {
+                    0 => format!("offers no GPU{with}, the lane asks for {}", g.count),
+                    1 => format!("offers 1 GPU{with}, the lane asks for {}", g.count),
+                    n => format!("offers {n} GPUs{with}, the lane asks for {}", g.count),
+                })
             } else {
                 None
             };
@@ -2268,10 +2272,11 @@ async fn lease_create(
             });
         let Some(id) = best else {
             let refused = format!(
-                "no node of the pool can take the lane now ({:.1} CPU, {} MiB, {} of disk; {need_from}): none online, sharing, with that much free and a devstack that works with the requester's",
+                "no node of the pool can take the lane now ({:.1} CPU, {} MiB, {} of disk{}; {need_from}): none online, sharing, with that much free and a devstack that works with the requester's",
                 r.need.cpus,
                 r.need.memory >> 20,
-                gib(r.need.disk())
+                gib(r.need.disk()),
+                gpus_of(r.need)
             );
             // A node that takes it once the lanes starting there settle:
             // wait for that rather than refuse (#524).
@@ -2297,6 +2302,23 @@ async fn lease_create(
         (random_hex(8), random_hex(24)),
     )?;
     Ok(Json(offer).into_response())
+}
+
+/// The GPUs of `need` as a refusal names them (`, 1 GPU with 14.0 GiB`),
+/// or nothing (#728).
+fn gpus_of(need: crate::share::Need) -> String {
+    match need.gpus.filter(|g| g.count > 0) {
+        None => String::new(),
+        Some(g) => format!(
+            ", {} GPU{}{}",
+            g.count,
+            if g.count == 1 { "" } else { "s" },
+            match g.memory {
+                0 => String::new(),
+                m => format!(" with {}", gib(m)),
+            }
+        ),
+    }
 }
 
 /// Offer `r` (its need settled) on the node it names, as lease `id` with
