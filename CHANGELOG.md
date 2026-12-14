@@ -9,6 +9,17 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-14
+
+The pool speaks TLS with a post-quantum key exchange (aws-lc-rs,
+X25519MLKEM768, X25519 for older members), and a keychain secret is bound to
+the projects that may use it (breaking: set existing ones again in their
+repository). `devstack status --wait` waits until a stack or lane is ready,
+for scripts and agents, with the rule `devstack up` uses. A stopped lane's
+logs stay readable, a lane on a node's copied here at its stop, and a 502 of
+a proxy says which way the request went. Fixed: placement now weighs the
+GPUs a profile needs, and an unreadable pool file is no longer written over.
+
 ### Added
 
 - `devstack status --wait [--timeout <dur>]` waits until the stack is ready,
@@ -27,13 +38,16 @@ and listed with their assets on the
   prune --older-than` removes them (#725, ADR-0132): in its worktree
   `devstack logs <service>` (its last run), with `--since`, `--build`,
   `--list`, `--log` and `--grep`, reads what the lane kept; only `--follow`
-  still needs it started. A lane on a node has its services' logs and its
-  daemon's diagnostic lines copied here at `lane stop`, before its lease is
-  released (at most 30 s; a node that does not answer does not hold the stop
-  up, and the stop says what is missing); `devstack logs --daemon` in its
-  worktree then shows those lines among its own (an `upstream_error`, say).
-  New route `GET /v1/logs/daemon`; a node needs this release for its
-  daemon's lines to be copied.
+  still needs it started. A cold restart keeps them. A lane on a node has its
+  services' logs and its daemon's diagnostic lines copied here at `lane
+  stop`, before its lease is released (at most 30 s and 128 MB, only the
+  services its stack file names and as many logs as are kept here; a node
+  that does not answer does not hold the stop up, and the stop says what is
+  missing). Until the copy is done the lane counts as stopping: a start or a
+  move of it waits for the stop. `devstack logs --daemon` in its worktree
+  then shows those lines among its own (an `upstream_error`, say), marked
+  `copied=true`. New route `GET /v1/logs/daemon`; a node needs this release
+  for its daemon's lines to be copied.
 
 ### Changed
 
@@ -57,8 +71,12 @@ and listed with their assets on the
   its causes and the I/O error's kind (`ConnectionReset`, `BrokenPipe`, ...),
   and whether it failed on a kept connection (idle how long; not sent again
   because it has a body), on a new one, or on a new one after a kept one
-  failed. The daemon's log records each proxy 502 (`upstream_error`, with
-  method and path), a static site's log each failed forward.
+  failed. The daemon's log records the proxy's 502s (`upstream_error`: at
+  most one line per service and port every 10 s, with the number left out;
+  the request's path stays in the local log and never goes to telemetry), a
+  static site's log each failed forward. A request through a public link
+  gets a short text instead (`The service is not available right now.`, for
+  a 502 and a 503 alike): its visitors learn nothing of the inside.
 - A secret in the keychain is bound to the projects that may use it (#653,
   ADR-0131): `devstack secret set <path>` binds it to the repository of the
   current directory (its `origin`, so every worktree and lane of it; without
@@ -4602,7 +4620,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.59.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.60.0...HEAD
+[0.60.0]: https://github.com/nuetzliches/devstack/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/nuetzliches/devstack/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/nuetzliches/devstack/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/nuetzliches/devstack/compare/v0.56.0...v0.57.0
