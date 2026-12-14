@@ -36,7 +36,9 @@ Decided by the agent alone (told the owner before):
   missing. The copy is bounded (30 s in all), so a stop never hangs on a
   node.
 
-Decided by the agent alone while building (not asked):
+Decided by the agent alone while building (the first, the new route, approved
+by the owner afterwards on 2026-12-14 as an extension of point 2; the others
+not asked):
 
 - The lane daemon had no route for its diagnostic lines; "the existing log
   API" got one: `GET /v1/logs/daemon?tail=&grep=` (the daemon's own log as
