@@ -24,14 +24,11 @@ pub type Result<T> = std::result::Result<T, TlsError>;
 
 /// The crypto provider of every TLS connection in the pool.
 ///
-/// rustls 0.23.48 deprecated *ring*'s provider because it has no
-/// post-quantum key exchange; only aws-lc-rs offers one. The pool's links
-/// authenticate by pinned keys (ADR-0027), and moving to aws-lc-rs (a C build
-/// on every platform, Windows included) is a decision of its own, so ring
-/// stays until then. Keep this the only place that names the provider.
-#[allow(deprecated)]
+/// aws-lc-rs, the one provider that offers a post-quantum key exchange
+/// (X25519MLKEM768, preferred); rustls deprecated *ring*'s in 0.23.48 for
+/// lacking one (#720). Keep this the only place that names the provider.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn roots(ca_pem: &str) -> Result<Arc<rustls::RootCertStore>> {
