@@ -78,3 +78,17 @@ Decided by the agent alone (not asked):
 - An agent cannot widen a binding without the value; it can still change a
   repository's `origin` or read the keychain directly on Windows and
   Linux, which this does not prevent.
+
+*Amended 2026-12-14 (review before 0.60.0):*
+
+- The binding is to the repository, not to a stack file: every stack file
+  in its tree gets its secrets, also one in a subfolder without a `.git` of
+  its own (an example, a vendored project). Point 1 meant that; a folder
+  that must not get them is a repository of its own.
+- `--for` takes an origin without a scheme only with a host that looks like
+  one (a dot in it, or `localhost`): `owner/name` alone bound to a project
+  no repository is, and is now refused with "did you mean
+  `github.com/owner/name`?". The SSH form `alias:owner/name` stays allowed.
+- A start asks git for the project only when a reference uses the keychain
+  (the key) or an `exec:` helper (its project), and once per supervisor:
+  before, every start with any reference ran two more git calls.
