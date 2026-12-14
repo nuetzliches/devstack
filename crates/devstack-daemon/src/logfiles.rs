@@ -49,6 +49,11 @@ fn parse(name: &str) -> Option<Parsed> {
     Some(("run", Some(started), port, build))
 }
 
+/// Whether `name` is a kept log's file name (`run-…`, `build-…`).
+pub fn is_log(name: &str) -> bool {
+    !name.contains(['/', '\\']) && parse(name).is_some()
+}
+
 fn ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }

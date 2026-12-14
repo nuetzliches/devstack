@@ -758,8 +758,20 @@ fn a_lane_runs_on_a_node_of_the_pool() {
         "GET /health on {port} after the lane whose container was gone started again: {body}"
     );
     // Stopped, its lease goes and the node is clear.
-    cli(&main, &["lane", "stop", "wt"]);
+    let stop = cli(&main, &["lane", "stop", "wt"]);
     node_is_clear();
+    // Its logs stay here (ADR-0132): its service's, copied at the stop, and
+    // its daemon's diagnostic lines, shown with this daemon's.
+    assert!(!stop.contains("not all kept"), "{stop}");
+    let listed = cli(&wt, &["logs", "api", "--list"]);
+    assert!(listed.contains("run-"), "{listed}");
+    let kept = cli(&wt, &["logs", "api", "--since", "1h"]);
+    assert!(!kept.contains("no kept log matches"), "{kept}");
+    let copied = main.join(".devstack").join("lane-wt").join("daemon.log");
+    let lines = std::fs::read_to_string(&copied).unwrap_or_default();
+    assert!(lines.contains("\"node\":\"ci-node\""), "{lines}");
+    let diag = cli(&wt, &["logs", "--daemon", "--tail", "5000"]);
+    assert!(diag.contains("lane=wt"), "{diag}");
 
     // A daemon that ends while the lane starts there, its lease admitted on
     // the node but the lane not yet followed (#563): the next daemon

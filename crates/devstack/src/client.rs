@@ -17,6 +17,9 @@ pub struct Client {
     /// `/v1/lanes/<name>` when the CLI runs in a lane's working tree: every
     /// call goes to that lane's API (plan §3.5).
     prefix: String,
+    /// The lane of this worktree when it is not started: its kept logs
+    /// stay readable (ADR-0132), nothing else of it answers.
+    stopped: Option<String>,
 }
 
 /// A linked `git worktree` of a repository whose main working tree has a
@@ -123,6 +126,7 @@ impl Client {
             agent,
             version: info.version,
             prefix: String::new(),
+            stopped: None,
         };
         match c.call_timeout("GET", "/v1/stack", None, Some(PROBE)) {
             Ok((s, _)) if s < 400 => {}
@@ -159,16 +163,21 @@ impl Client {
             // The lane of this worktree, if it is started (`up` starts it).
             let lanes: Vec<Value> = serde_json::from_str(&c.get("/v1/lanes")?)?;
             let me = devstack_proc::long_path(&wt.path);
-            if let Some(l) = lanes.iter().find(|l| {
-                l["active"] != false
-                    && l["path"]
-                        .as_str()
-                        .map(|p| same_dir(&devstack_proc::long_path(Path::new(p)), &me))
-                        == Some(true)
-            }) {
+            let mine = |l: &&Value| {
+                l["path"]
+                    .as_str()
+                    .map(|p| same_dir(&devstack_proc::long_path(Path::new(p)), &me))
+                    == Some(true)
+            };
+            if let Some(l) = lanes.iter().filter(mine).find(|l| l["active"] != false) {
                 c.prefix = format!("/v1/lanes/{}", l["name"].as_str().unwrap_or(""));
             } else {
                 c.prefix = "/v1/lanes/-".into(); // not a lane yet: every call says so
+                c.stopped = lanes
+                    .iter()
+                    .find(mine)
+                    .and_then(|l| l["name"].as_str())
+                    .map(str::to_string);
             }
         }
         Ok(Some(c))
@@ -217,6 +226,7 @@ impl Client {
             self.follow_start(&name, within, &mut progress)?;
         }
         self.prefix = format!("/v1/lanes/{name}");
+        self.stopped = None;
         Ok(name)
     }
 
@@ -261,12 +271,23 @@ impl Client {
         }
     }
 
+    /// The lane of this worktree when it is not started (its kept logs
+    /// answer, ADR-0132).
+    pub fn stopped_lane(&self) -> Option<&str> {
+        self.stopped.as_deref()
+    }
+
     /// The path a call goes to: in a lane's worktree, the lane's API.
     fn route(&self, path: &str) -> Result<String> {
         if self.prefix == "/v1/lanes/-"
             && path.starts_with("/v1/")
             && !path.starts_with("/v1/lanes")
         {
+            if let Some(lane) = &self.stopped
+                && kept_log_read(path)
+            {
+                return Ok(format!("/v1/lanes/{lane}{path}"));
+            }
             bail!("this worktree's lane is not started: run `devstack up` here");
         }
         Ok(
@@ -1920,8 +1941,11 @@ pub fn public_links_all(stack_file: &Path, stop: bool) -> Result<()> {
 
 /// `devstack logs --daemon` / `--hub`: the diagnostic log, readable or raw.
 /// Reads the file directly, so it works after the daemon is gone too.
+/// `kept`: the lines a lane that ran on a node left here (ADR-0132), shown
+/// among them by time.
 pub fn diag_log(
     path: &Path,
+    kept: Option<&Path>,
     tail: usize,
     grep: Option<&str>,
     follow: bool,
@@ -1935,7 +1959,7 @@ pub fn diag_log(
             println!("{}", diag::pretty(l));
         }
     };
-    let lines = diag::tail(path, tail, grep);
+    let lines = devstack_daemon::keptlogs::daemon_tail(path, kept, tail, grep);
     if lines.is_empty() && !path.exists() {
         println!("no log yet at {}", path.display());
     }
@@ -2479,6 +2503,9 @@ pub fn lane_stop(stack_file: &Path, name: &str) -> Result<()> {
     println!(
         "lane `{name}` stopped; `devstack lane start {name}` (or `devstack up` in its worktree) starts it again"
     );
+    if let Some(note) = logs_note(&body, name) {
+        println!("{note}");
+    }
     // Its volumes stay for its next start (ADR-0030): said, with the way to
     // throw them away, so that nobody wonders later what holds the disk.
     let lane = lane_name_of(&c, name);
@@ -2505,6 +2532,17 @@ pub fn lane_stop(stack_file: &Path, name: &str) -> Result<()> {
         println!("\n{texts}");
     }
     Ok(())
+}
+
+/// What a lane stop's answer (the lanes) says the lane `name` (its name or
+/// branch) could not keep of its logs on its node (ADR-0132).
+pub fn logs_note(body: &str, name: &str) -> Option<String> {
+    let lanes: Vec<Value> = serde_json::from_str(body).ok()?;
+    lanes
+        .iter()
+        .find(|l| l["name"] == name || l["branch"] == name)?["logs_note"]
+        .as_str()
+        .map(str::to_string)
 }
 
 /// The lane `name` names (its name or branch, as `lane list` shows them);
@@ -2966,9 +3004,36 @@ pub fn container_group(c: &Client, name: &str) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
+/// Whether the daemon `path` (`/v1/...`, with its query) reads a lane's
+/// logs that its kept files answer once it stopped (ADR-0132).
+fn kept_log_read(path: &str) -> bool {
+    path.strip_prefix("/v1/")
+        .and_then(devstack_daemon::keptlogs::read_of)
+        .is_some()
+}
+
+/// The copy of the diagnostic lines of this worktree's lane, from the node
+/// it ran on (ADR-0132), if there is one: shown among the daemon's own.
+pub fn kept_daemon_log(stack_file: &Path) -> Option<PathBuf> {
+    let state = state_dir(stack_file).ok()?;
+    let me = devstack_proc::long_path(&worktree()?.path);
+    let lanes: Vec<devstack_daemon::lanes::LaneEntry> =
+        serde_json::from_slice(&std::fs::read(state.join("lanes.json")).ok()?).ok()?;
+    let lane = lanes
+        .iter()
+        .find(|l| same_dir(&devstack_proc::long_path(&l.path), &me))?;
+    let log = state
+        .join(format!("lane-{}", lane.name))
+        .join(devstack_daemon::keptlogs::DAEMON_LOG);
+    (log.is_file() || devstack_daemon::diag::rotated(&log).is_file()).then_some(log)
+}
+
 /// The path of `name`'s logs with `query` (`tail`, `grep`, `since`): a
-/// container's, or a service's.
+/// container's, or a service's. A stopped lane kept its services' logs only.
 pub fn logs_path(c: &Client, name: &str, query: &str) -> Result<String> {
+    if c.stopped_lane().is_some() {
+        return Ok(format!("/v1/services/{name}/logs?{query}"));
+    }
     Ok(match container_group(c, name)? {
         Some(g) => format!("/v1/infra/{g}/{name}/logs?{query}"),
         None => format!("/v1/services/{name}/logs?{query}"),
@@ -2979,6 +3044,11 @@ pub fn logs_path(c: &Client, name: &str, query: &str) -> Result<String> {
 /// every new one, from the daemon's log stream (a service's, or a Compose
 /// container's by its service name).
 pub fn follow_logs(c: &Client, name: &str, tail: usize, grep: Option<&str>) -> Result<()> {
+    if c.stopped_lane().is_some() {
+        bail!(
+            "this worktree's lane is not started: nothing to follow (`devstack up` here; its kept logs: `devstack logs {name} --since 2h`)"
+        );
+    }
     let path = match container_group(c, name)? {
         Some(g) => format!("/v1/infra/{g}/{name}/logs/stream?tail={tail}"),
         None => format!("/v1/services/{name}/logs/stream?tail={tail}"),
@@ -3649,6 +3719,56 @@ mod tests {
     }
 
     use super::*;
+
+    /// In a worktree whose lane is stopped, its kept logs answer and
+    /// nothing else (ADR-0132); following a log needs the lane to run.
+    #[test]
+    fn a_stopped_lane_answers_log_reads_only() {
+        let c = Client {
+            base: String::new(),
+            token: String::new(),
+            agent: ureq::Agent::new_with_defaults(),
+            version: String::new(),
+            prefix: "/v1/lanes/-".into(),
+            stopped: Some("wt".into()),
+        };
+        for read in [
+            "/v1/services/api/logs?tail=200",
+            "/v1/services/api/logs?since=2h&tail=200",
+            "/v1/services/api/logs/files",
+            "/v1/logs?grep=x&tail=50",
+        ] {
+            assert_eq!(c.route(read).unwrap(), format!("/v1/lanes/wt{read}"));
+        }
+        for refused in [
+            "/v1/services/api/logs/stream?tail=10",
+            "/v1/stack",
+            "/v1/up",
+        ] {
+            let e = c.route(refused).unwrap_err().to_string();
+            assert!(e.contains("not started"), "{refused}: {e}");
+        }
+        assert_eq!(c.route("/v1/lanes").unwrap(), "/v1/lanes");
+        assert!(
+            follow_logs(&c, "api", 10, None)
+                .unwrap_err()
+                .to_string()
+                .contains("--since")
+        );
+        let never = Client { stopped: None, ..c };
+        assert!(never.route("/v1/services/api/logs").is_err());
+    }
+
+    #[test]
+    fn a_lane_stop_says_what_of_its_logs_it_could_not_keep() {
+        let body = r#"[{"name":"wt","branch":"fix","logs_note":"its logs on n1 were not all kept here"},{"name":"b"}]"#;
+        assert_eq!(
+            logs_note(body, "fix").as_deref(),
+            Some("its logs on n1 were not all kept here")
+        );
+        assert_eq!(logs_note(body, "b"), None);
+        assert_eq!(logs_note("not json", "wt"), None);
+    }
 
     #[test]
     fn a_refused_start_on_the_pool_names_the_ways_on() {

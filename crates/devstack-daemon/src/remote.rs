@@ -2209,6 +2209,46 @@ impl RemoteLane {
         }
     }
 
+    /// One read of the lane daemon's API (`path` is its `/v1/...`): the
+    /// body when it answered with success, at most [`READ_MAX`].
+    async fn read(&self, path: String) -> Result<Vec<u8>, String> {
+        use http_body_util::BodyExt;
+        let req = hyper::Request::get(path.as_str())
+            .body(axum::body::Body::empty())
+            .map_err(|e| e.to_string())?;
+        let res = self
+            .client
+            .forward(&self.lease, req)
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let body = http_body_util::Limited::new(res.into_body(), READ_MAX)
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(format!(
+                "the node answered {status}: {}",
+                String::from_utf8_lossy(&body).trim()
+            ));
+        }
+        Ok(body.to_vec())
+    }
+
+    /// Copy the lane's logs on the node into `into`, its state here
+    /// (ADR-0132), at most [`crate::keptlogs::COPY_WITHIN`].
+    pub async fn copy_logs(&self, into: &Path) -> crate::keptlogs::Copied {
+        crate::keptlogs::copy(
+            |path| self.read(path),
+            into,
+            &self.name,
+            &self.node.name,
+            crate::keptlogs::COPY_WITHIN,
+        )
+        .await
+    }
+
     /// No more syncs: the lane is being removed, and stops soon.
     pub fn hold_sync(&self) {
         self.sync_held
@@ -2271,6 +2311,10 @@ fn containers_need(
         _ => None,
     }
 }
+
+/// The most of one answer a copy of a lane's logs reads (a log of
+/// 20 000 long lines, a daemon's 5 000 lines).
+const READ_MAX: usize = 64 << 20;
 
 /// The release whose node builds a lane's built container again on its
 /// rebuild (#665); an older one refuses a container's rebuild.
