@@ -95,6 +95,10 @@ approved points:
 
 ## Consequences
 
+- Since [ADR-0131](0131-a-keychain-secret-is-bound-to-the-projects-that-may-use-it.md)
+  (#653), a keychain secret is bound to the projects that may use it; the
+  point above that values are per machine and user, with the path as the
+  only namespace, holds for `env` and `exec:` only.
 - A secret is set once per machine and never lands in the repository, in a
   lane's files or in what an agent can read.
 - A stack with secret references cannot run its lanes on a pool node until

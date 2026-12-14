@@ -987,8 +987,21 @@ enum MembersAction {
 #[derive(Subcommand)]
 enum SecretAction {
     /// Keep a secret in this machine's keychain; its value is read from
-    /// stdin (one line, or all of a pipe), never from the command line.
-    Set { path: String },
+    /// stdin (one line, or all of a pipe), never from the command line. It
+    /// is bound to the repository of the current directory (its origin;
+    /// every worktree of it), and to the projects `--for` names; setting
+    /// it again replaces the binding.
+    Set {
+        path: String,
+        /// Another project that may use it: an origin
+        /// (`https://github.com/owner/name`, `git@github.com:owner/name`)
+        /// or a repository's directory. Repeatable.
+        #[arg(long = "for", value_name = "ORIGIN|DIR")]
+        projects: Vec<String>,
+        /// Every project may use it.
+        #[arg(long, conflicts_with = "projects")]
+        any: bool,
+    },
     /// Forget a secret of this machine's keychain.
     Rm { path: String },
     /// The secret references of this stack: where each is, and whether it

@@ -48,8 +48,25 @@ and listed with their assets on the
   because it has a body), on a new one, or on a new one after a kept one
   failed. The daemon's log records each proxy 502 (`upstream_error`, with
   method and path), a static site's log each failed forward.
+- A secret in the keychain is bound to the projects that may use it (#653,
+  ADR-0131): `devstack secret set <path>` binds it to the repository of the
+  current directory (its `origin`, so every worktree and lane of it; without
+  an `origin` the main working tree's path), `--for <origin|dir>` adds more
+  projects (repeatable), `--any` lets every project use it. A start of
+  another repository's stack that names the secret fails with
+  `refused (keychain)` and a message naming the path and this project. The
+  binding changes only together with the value: set it again.
+  **Breaking:** a secret set before this release is bound to no project and
+  is refused until you set it again with `devstack secret set <path>` in
+  its repository; `devstack secret list` shows such a secret as "set, not
+  bound to a project". The `env` provider and `exec:` helpers are not
+  affected.
 
 ### Fixed
+
+- `devstack secret set` with a value piped from Windows PowerShell 5.1
+  kept the byte order mark PowerShell puts in front, as the first
+  character of the secret (#653).
 
 - A file the pool keeps and changes that cannot be read is no longer
   written over by the next change (#708). The coordinator's MCP upstreams
