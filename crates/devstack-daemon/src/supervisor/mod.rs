@@ -154,6 +154,11 @@ pub struct Supervisor {
     /// start resolved it (`resolved (keychain)`, or why not). Never a value
     /// (ADR-0121).
     secret_states: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    /// The repository's project for secrets, asked of git once per
+    /// supervisor and only when a start needs it: what a keychain secret is
+    /// bound to, what an `exec:` helper is told (review before 0.60.0).
+    secret_key: std::sync::OnceLock<String>,
+    secret_helper: std::sync::OnceLock<String>,
     /// Per job: one run before a take-over at a time, so two services after
     /// the same job do not run it twice for one change.
     reruns: BTreeMap<String, Mutex<()>>,
@@ -566,6 +571,8 @@ impl Supervisor {
             slots: Mutex::new(slots),
             op_locks,
             secret_states: Mutex::default(),
+            secret_key: Default::default(),
+            secret_helper: Default::default(),
             reruns,
             snapshot: Mutex::new(snapshot),
             infra: Mutex::new(InfraCache::default()),

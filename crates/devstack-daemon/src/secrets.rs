@@ -62,6 +62,31 @@ pub struct Project {
     pub helper: String,
 }
 
+impl Project {
+    /// The project for `wanted`: `key` and `helper` asked only of the
+    /// providers that use them (the keychain the key, an `exec:` helper its
+    /// project), empty otherwise: each is a git call.
+    pub fn for_wanted(
+        wanted: &[Wanted],
+        key: impl FnOnce() -> String,
+        helper: impl FnOnce() -> String,
+    ) -> Self {
+        let uses = |f: &dyn Fn(&str) -> bool| wanted.iter().any(|w| f(&w.provider));
+        Project {
+            key: if uses(&|p| p == "keychain") {
+                key()
+            } else {
+                String::new()
+            },
+            helper: if uses(&|p| p.starts_with("exec:")) {
+                helper()
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
 /// Why a reference did not resolve: its message names the variable, the
 /// path and the provider, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,12 +242,27 @@ pub fn in_repository(dir: &Path) -> bool {
 /// A project named on the command line (`devstack secret set --for`): a
 /// directory is the project of its repository, anything else an origin
 /// (`https://host/owner/name`, `git@host:owner/name.git`, `host/owner/name`).
-pub fn project_arg(arg: &str) -> Option<String> {
+/// `owner/name` without its host is refused with what was likely meant: it
+/// would bind to a project no repository is.
+pub fn project_arg(arg: &str) -> Result<String, String> {
     let p = Path::new(arg);
     if p.is_dir() {
-        return Some(project_of(p));
+        return Ok(project_of(p));
     }
-    origin_key(arg)
+    origin_key(arg).ok_or_else(|| {
+        let hint = match arg.trim().trim_matches('/').split_once('/') {
+            Some((first, rest)) if !first.is_empty() && !rest.is_empty() => {
+                format!(
+                    " (no host: did you mean `github.com/{}`?)",
+                    arg.trim().trim_matches('/')
+                )
+            }
+            _ => String::new(),
+        };
+        format!(
+            "`--for {arg}`: neither a directory nor an origin like `https://github.com/owner/name`{hint}"
+        )
+    })
 }
 
 /// An origin as projects compare it: `host/owner/name` in lower case, without
@@ -239,10 +279,18 @@ pub fn origin_key(url: &str) -> Option<String> {
             if drive || url.starts_with(['/', '\\', '.', '~']) {
                 return None;
             }
-            // `git@host:owner/name.git`, or `host/owner/name` as typed.
+            // `git@host:owner/name.git`, or `host/owner/name` as typed. Typed,
+            // the host has a dot (or is `localhost`): `owner/name` alone is
+            // no origin (git never gives this form; an SSH alias has `:`).
             match url.split_once(':') {
                 Some((h, p)) => (h.rsplit_once('@').map_or(h, |(_, h)| h), p),
-                None => url.split_once('/')?,
+                None => {
+                    let (h, p) = url.split_once('/')?;
+                    if !h.contains('.') && !h.eq_ignore_ascii_case("localhost") {
+                        return None;
+                    }
+                    (h, p)
+                }
             }
         }
     };
@@ -800,6 +848,50 @@ mod tests {
             "file:///srv/git/name.git",
         ] {
             assert_eq!(origin_key(local), None, "{local}");
+        }
+    }
+
+    #[test]
+    fn a_start_asks_for_the_project_only_when_a_provider_needs_it() {
+        // Review before 0.60.0: every start with any reference ran git for
+        // the project, also for `env` alone.
+        let asked = |wanted: &[Wanted]| {
+            let (k, h) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let p = Project::for_wanted(
+                wanted,
+                || {
+                    k.set(k.get() + 1);
+                    "github.com/o/r".into()
+                },
+                || {
+                    h.set(h.get() + 1);
+                    "https://github.com/o/r".into()
+                },
+            );
+            (k.get(), h.get(), p)
+        };
+        let (k, h, _) = asked(&[w("A", "a", "env")]);
+        assert_eq!((k, h), (0, 0), "env needs no project");
+        let (k, h, p) = asked(&[w("A", "a", "keychain"), w("B", "b", "env")]);
+        assert_eq!((k, h, p.key.as_str()), (1, 0, "github.com/o/r"));
+        let (k, h, p) = asked(&[w("A", "a", "exec:vault")]);
+        assert_eq!((k, h, p.helper.as_str()), (0, 1, "https://github.com/o/r"));
+    }
+
+    #[test]
+    fn a_project_on_the_command_line_has_a_host() {
+        // Review before 0.60.0: `--for owner/name` bound to a project
+        // `owner/name` that no repository ever is.
+        let e = project_arg("owner/name").unwrap_err();
+        assert!(e.contains("did you mean `github.com/owner/name`"), "{e}");
+        assert!(project_arg("group/sub/name").is_err());
+        for (arg, key) in [
+            ("github.com/owner/name", "github.com/owner/name"),
+            ("localhost/o/r", "localhost/o/r"),
+            ("git.example:o/r", "git.example/o/r"),
+            ("work-alias:o/r", "work-alias/o/r"),
+        ] {
+            assert_eq!(project_arg(arg).as_deref(), Ok(key), "{arg}");
         }
     }
 

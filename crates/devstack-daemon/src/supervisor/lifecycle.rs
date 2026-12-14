@@ -1460,28 +1460,43 @@ impl Supervisor {
         name: &str,
         wanted: &[crate::secrets::Wanted],
     ) -> Result<BTreeMap<String, String>, String> {
-        // What a helper is told the project is: the repository's origin
-        // without credentials, else the stack's name.
-        let helper = {
-            let mut c = std::process::Command::new("git");
-            c.arg("-C")
-                .arg(&self.repo)
-                .args(["remote", "get-url", "origin"]);
-            devstack_compose::no_window(&mut c);
-            devstack_compose::output_within(c, Duration::from_secs(3))
-                .ok()
-                .flatten()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    crate::secrets::without_credentials(String::from_utf8_lossy(&o.stdout).trim())
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.stack().stack.name.clone())
-        };
-        // What a keychain secret must be bound to (#653): the repository's
-        // origin, a lane's the same as its main tree's.
-        let key = crate::secrets::project_of(&self.repo);
-        let r = crate::secrets::resolve(wanted, &crate::secrets::Project { key, helper });
+        // Each a git call: only for a provider that uses it, once per
+        // supervisor (review before 0.60.0).
+        let project = crate::secrets::Project::for_wanted(
+            wanted,
+            // What a keychain secret must be bound to (#653): the
+            // repository's origin, a lane's the same as its main tree's.
+            || {
+                self.secret_key
+                    .get_or_init(|| crate::secrets::project_of(&self.repo))
+                    .clone()
+            },
+            // What a helper is told the project is: the repository's origin
+            // without credentials, else the stack's name.
+            || {
+                self.secret_helper
+                    .get_or_init(|| {
+                        let mut c = std::process::Command::new("git");
+                        c.arg("-C")
+                            .arg(&self.repo)
+                            .args(["remote", "get-url", "origin"]);
+                        devstack_compose::no_window(&mut c);
+                        devstack_compose::output_within(c, Duration::from_secs(3))
+                            .ok()
+                            .flatten()
+                            .filter(|o| o.status.success())
+                            .map(|o| {
+                                crate::secrets::without_credentials(
+                                    String::from_utf8_lossy(&o.stdout).trim(),
+                                )
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| self.stack().stack.name.clone())
+                    })
+                    .clone()
+            },
+        );
+        let r = crate::secrets::resolve(wanted, &project);
         let states = wanted
             .iter()
             .map(|w| {

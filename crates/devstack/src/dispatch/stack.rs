@@ -163,11 +163,7 @@ fn secret(file: &Path, action: crate::SecretAction) -> Result<()> {
                     keys.push(secrets::project_of(&cwd));
                 }
                 for p in &projects {
-                    let key = secrets::project_arg(p).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "`--for {p}`: neither a directory nor an origin like `https://github.com/owner/name`"
-                        )
-                    })?;
+                    let key = secrets::project_arg(p).map_err(anyhow::Error::msg)?;
                     if !keys.contains(&key) {
                         keys.push(key);
                     }
