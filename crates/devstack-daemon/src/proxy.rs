@@ -471,7 +471,16 @@ async fn handle(
     let track = sh.track(up.port);
     track.active.fetch_add(1, Ordering::SeqCst);
     let guard = Active(track.clone());
+    let (method, path) = (req.method().to_string(), req.uri().path().to_string());
     let fail = |e: String| {
+        // Each one in the daemon's log, with the way the request went
+        // (`connpool::error_chain`): one under load leaves nothing else to
+        // tell its cause by (#722).
+        crate::diag::warn(
+            "upstream_error",
+            serde_json::json!({ "service": sh.name, "port": up.port,
+                                "method": method, "path": path, "error": e }),
+        );
         *sh.last_error.lock().unwrap() = Some(e.clone());
         Ok(text(
             StatusCode::BAD_GATEWAY,

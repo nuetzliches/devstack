@@ -41,6 +41,13 @@ and listed with their assets on the
   process instead of every two; in between devstack takes the resident set
   less the part the process shared at the last exact reading. A new process
   is read exactly first (ADR-0119, addendum 2026-12-14).
+- A 502 of a service's proxy, of a static site's `forward` and of a shared
+  lane's link says which way the request went and why (#722): the error with
+  its causes and the I/O error's kind (`ConnectionReset`, `BrokenPipe`, ...),
+  and whether it failed on a kept connection (idle how long; not sent again
+  because it has a body), on a new one, or on a new one after a kept one
+  failed. The daemon's log records each proxy 502 (`upstream_error`, with
+  method and path), a static site's log each failed forward.
 
 ### Fixed
 
