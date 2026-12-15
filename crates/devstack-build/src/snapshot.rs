@@ -42,6 +42,11 @@ pub struct Snapshot {
     pub dir: PathBuf,
     manifest_path: PathBuf,
     pub manifest: Manifest,
+    /// Directories, relative to the copy, that `prepare` makes (the stack's
+    /// `prepare.outputs` and `prepare.link`): what a build wrote is removed
+    /// from the copy ([`Self::discard_written`]), never what they hold, even
+    /// when a `prepare` wrote them while a build ran.
+    pub prepared: Vec<String>,
 }
 
 /// Directories that are never part of a snapshot, even if the downstream
@@ -54,6 +59,18 @@ const EXCLUDED_PREFIXES: [&str; 1] = [".devstack/"];
 const NEW_DIR_SETTLE: Duration = Duration::from_millis(50);
 
 impl Snapshot {
+    /// Sets [`Self::prepared`] from the `prepare` of `services`.
+    pub fn keep_prepared<'a>(
+        &mut self,
+        services: impl IntoIterator<Item = &'a devstack_config::model::Service>,
+    ) {
+        self.prepared = services
+            .into_iter()
+            .filter_map(|s| s.prepare.as_ref())
+            .flat_map(|p| p.outputs.iter().chain(&p.link).cloned())
+            .collect();
+    }
+
     pub fn open(source: &Path, lane_dir: &Path) -> Result<Self> {
         let manifest_path = lane_dir.join("manifest.json");
         let manifest = match fs::read(&manifest_path) {
@@ -65,6 +82,7 @@ impl Snapshot {
             dir: lane_dir.join("src"),
             manifest_path,
             manifest,
+            prepared: Vec::new(),
         })
     }
 
@@ -72,7 +90,9 @@ impl Snapshot {
     /// outputs, intermediates, caches) and that were last written between
     /// `from` and `to`, a killed build's time (#523): what it left half
     /// written is written again by the next build, which an incremental
-    /// tool would otherwise keep. Links are not followed. How many went.
+    /// tool would otherwise keep; also a discarded build's time and, for a
+    /// forced build, every earlier build's (#736). Links are not followed,
+    /// and [`Self::prepared`] directories are left alone. How many went.
     ///
     /// Another service's build that wrote under `under` at the same time
     /// loses those files too; its next build writes them again.
@@ -99,6 +119,12 @@ impl Snapshot {
                     .iter()
                     .any(|x| format!("{rel}/").starts_with(x))
                 {
+                    continue;
+                }
+                if self.prepared.iter().any(|p| {
+                    let p = p.trim_matches('/');
+                    rel == p || rel.starts_with(&format!("{p}/"))
+                }) {
                     continue;
                 }
                 if ty.is_dir() {

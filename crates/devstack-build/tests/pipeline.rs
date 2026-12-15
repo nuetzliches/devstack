@@ -367,6 +367,141 @@ fn a_killed_builds_half_written_files_are_written_again() {
     );
 }
 
+/// An incremental build as a compiler is one: `out/a.txt` is built from
+/// `src/a.txt` only when it is not newer than the source. It reads the source
+/// first (into `in.tmp`), works a while, then writes the output: a source
+/// synced meanwhile is older than the output it did not go into.
+#[cfg(windows)]
+// `xcopy /d /l` lists the source only when it is newer than `out\a.txt` (or
+// that is missing); it exits 0 either way, so the listing decides.
+const MTIME_INCREMENTAL: &str = r"mkdir out 2> nul & (xcopy /d /l /y src\a.txt out\ | findstr /c:a.txt > nul && type src\a.txt > in.tmp && ping -n 4 127.0.0.1 > nul && type in.tmp > out\a.txt) & (call )";
+#[cfg(not(windows))]
+const MTIME_INCREMENTAL: &str = "mkdir -p out && ( [ out/a.txt -nt src/a.txt ] || ( cp src/a.txt in.tmp && sleep 3 && cp in.tmp out/a.txt ) )";
+
+fn incremental_service() -> Service {
+    service(&format!(
+        "build = '{MTIME_INCREMENTAL}'\noutput = \"out\"\nrun = \"x\"\nwatch = [\"src/**\"]\n"
+    ))
+}
+
+/// Starts a build of `svc` as service `s`; while it runs (after it read its
+/// source), `src/a.txt` becomes `v2` and is synced: the build is discarded.
+fn discarded_build(builder: &Builder, snap: &mut Snapshot, r: &Path, svc: &Service) {
+    let id0 = build_id(&snap.manifest, svc).unwrap();
+    let mut run = builder.start("main", snap, "s", svc).unwrap();
+    let read = snap.dir.join("in.tmp");
+    let t = std::time::Instant::now();
+    while !read.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the build never began"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::write(r.join("src/a.txt"), "v2").unwrap();
+    assert_eq!(snap.sync().unwrap().copied, 1);
+    let now = build_id(&snap.manifest, svc).unwrap();
+    assert_ne!(now, id0);
+    let out = loop {
+        if let Some(o) = builder.poll_checked(&mut run, &|| now == id0).unwrap() {
+            break o;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(matches!(out, Outcome::Stale { .. }), "{out:?}");
+    assert!(builder.artifact("s", &id0).is_none());
+}
+
+/// #736: a source synced while a build runs makes it stale; the stale build
+/// still writes its outputs, newer than the source it did not see. The build
+/// after it must not take them as up to date: its artifact holds the change.
+#[test]
+fn a_discarded_builds_outputs_are_written_again() {
+    let r = repo();
+    fs::write(r.path().join("src/a.txt"), "v1").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let layout = Layout::new(state.path());
+    let mut snap = Snapshot::open(r.path(), &layout.lane("main")).unwrap();
+    snap.sync().unwrap();
+    let builder = Builder::new(layout.clone(), &Default::default()).unwrap();
+    let svc = incremental_service();
+    discarded_build(&builder, &mut snap, r.path(), &svc);
+
+    assert_eq!(snap.sync().unwrap().copied, 0, "nothing new to copy");
+    let id1 = build_id(&snap.manifest, &svc).unwrap();
+    let mut run = builder.start("main", &snap, "s", &svc).unwrap();
+    let out = builder.wait(&mut run).unwrap();
+    let Outcome::Published { id, dir, .. } = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!(id, id1);
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap().trim(),
+        "v2",
+        "the artifact of the retry holds the source its id says"
+    );
+    assert!(run.swept > 0, "the discarded build's outputs went");
+    assert!(
+        snap.dir.join("src/a.txt").is_file(),
+        "the repository's files stay"
+    );
+}
+
+/// #736: a forced build (`--rebuild`) starts from what no earlier build of
+/// the service wrote, so it mends a copy whose outputs went stale some other
+/// way (here: before discarded builds were marked); what `prepare` made stays.
+#[test]
+fn a_forced_build_writes_every_earlier_builds_outputs_again() {
+    let r = repo();
+    fs::write(r.path().join("src/a.txt"), "v1").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let layout = Layout::new(state.path());
+    let mut snap = Snapshot::open(r.path(), &layout.lane("main")).unwrap();
+    snap.prepared = vec!["web/node_modules".into()];
+    snap.sync().unwrap();
+    let builder = Builder::new(layout.clone(), &Default::default()).unwrap();
+    let svc = incremental_service();
+    discarded_build(&builder, &mut snap, r.path(), &svc);
+    // Written while the builds ran: by a `prepare`, and by the build.
+    let module = snap.dir.join("web/node_modules/m.js");
+    fs::create_dir_all(module.parent().unwrap()).unwrap();
+    fs::write(&module, "module").unwrap();
+    let cache = snap.dir.join("cache/c.bin");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, "cache").unwrap();
+    // A copy from before discarded builds were marked.
+    fs::remove_file(layout.lane("main").join("killed/s.json")).unwrap();
+
+    let id1 = build_id(&snap.manifest, &svc).unwrap();
+    let mut run = builder.start("main", &snap, "s", &svc).unwrap();
+    let Outcome::Published { dir, .. } = builder.wait(&mut run).unwrap() else {
+        panic!("not published")
+    };
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap().trim(),
+        "v1",
+        "the incremental build kept the stale output"
+    );
+
+    let forced = format!("{id1}-2");
+    let mut run = builder
+        .start_forced("main", &snap, "s", &svc, forced.clone())
+        .unwrap();
+    let out = builder.wait(&mut run).unwrap();
+    let Outcome::Published { id, dir, .. } = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!(id, forced);
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap().trim(),
+        "v2",
+        "the forced build built the source again"
+    );
+    assert!(!cache.exists(), "what a build wrote went");
+    assert!(module.is_file(), "what `prepare` made stays");
+    assert!(snap.dir.join("src/a.txt").is_file());
+}
+
 #[test]
 fn a_half_published_artifact_is_removed_on_start() {
     let state = tempfile::tempdir().unwrap();

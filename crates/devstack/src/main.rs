@@ -144,7 +144,8 @@ enum Cmd {
         service: String,
         /// Build again even if an artifact for the same inputs exists (an
         /// input devstack does not see changed: the SDK, a file outside the
-        /// repository). The build gets the id `<inputs>-<n>`. A Compose
+        /// repository). The build gets the id `<inputs>-<n>` and starts from
+        /// clean outputs: what earlier builds wrote goes first. A Compose
         /// container's image is built without Docker's build cache.
         #[arg(long)]
         rebuild: bool,

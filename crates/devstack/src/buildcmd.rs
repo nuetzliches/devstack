@@ -22,6 +22,7 @@ pub fn run(stack: &Stack, repo: &Path, name: &str) -> Result<()> {
     devstack_daemon::ensure_state_dir(&repo.join(".devstack"))?;
     let layout = Layout::new(repo.join(".devstack"));
     let mut snap = Snapshot::open(repo, &layout.lane(lane))?;
+    snap.keep_prepared(stack.services.values());
     let s = snap.sync()?;
     eprintln!(
         "snapshot {lane}: {} file(s), {} copied, {} removed, {} ms",
