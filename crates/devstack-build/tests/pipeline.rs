@@ -385,8 +385,15 @@ fn incremental_service() -> Service {
 }
 
 /// Starts a build of `svc` as service `s`; while it runs (after it read its
-/// source), `src/a.txt` becomes `v2` and is synced: the build is discarded.
-fn discarded_build(builder: &Builder, snap: &mut Snapshot, r: &Path, svc: &Service) {
+/// source), `during` runs and `src/a.txt` becomes `v2` and is synced: the
+/// build is discarded.
+fn discarded_build(
+    builder: &Builder,
+    snap: &mut Snapshot,
+    r: &Path,
+    svc: &Service,
+    during: impl FnOnce(&Snapshot),
+) {
     let id0 = build_id(&snap.manifest, svc).unwrap();
     let mut run = builder.start("main", snap, "s", svc).unwrap();
     let read = snap.dir.join("in.tmp");
@@ -398,6 +405,7 @@ fn discarded_build(builder: &Builder, snap: &mut Snapshot, r: &Path, svc: &Servi
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    during(snap);
     fs::write(r.join("src/a.txt"), "v2").unwrap();
     assert_eq!(snap.sync().unwrap().copied, 1);
     let now = build_id(&snap.manifest, svc).unwrap();
@@ -425,7 +433,7 @@ fn a_discarded_builds_outputs_are_written_again() {
     snap.sync().unwrap();
     let builder = Builder::new(layout.clone(), &Default::default()).unwrap();
     let svc = incremental_service();
-    discarded_build(&builder, &mut snap, r.path(), &svc);
+    discarded_build(&builder, &mut snap, r.path(), &svc, |_| {});
 
     assert_eq!(snap.sync().unwrap().copied, 0, "nothing new to copy");
     let id1 = build_id(&snap.manifest, &svc).unwrap();
@@ -440,37 +448,97 @@ fn a_discarded_builds_outputs_are_written_again() {
         "v2",
         "the artifact of the retry holds the source its id says"
     );
-    assert!(run.swept > 0, "the discarded build's outputs went");
+    assert_eq!(
+        run.restamped, 1,
+        "the one source that changed while the discarded build ran"
+    );
+    assert_eq!(run.swept, 0, "nothing is removed");
     assert!(
         snap.dir.join("src/a.txt").is_file(),
         "the repository's files stay"
     );
 }
 
-/// #736: a forced build (`--rebuild`) starts from what no earlier build of
-/// the service wrote, so it mends a copy whose outputs went stale some other
-/// way (here: before discarded builds were marked); what `prepare` made stays.
+/// Another service in the same snapshot: writes `bout/b.txt` where every
+/// service builds (the copy's root).
+#[cfg(windows)]
+const OTHER_BUILD: &str = r"if not exist bout mkdir bout & echo b> bout\b.txt";
+#[cfg(not(windows))]
+const OTHER_BUILD: &str = "mkdir -p bout && echo b > bout/b.txt";
+
+/// Review of #738: the retry after a discarded build must not take away what
+/// another service's build wrote in the same copy while the discarded one
+/// ran (the snapshot is not locked while a build runs): that build's
+/// artifact, or its next incremental one, would miss it.
 #[test]
-fn a_forced_build_writes_every_earlier_builds_outputs_again() {
+fn a_retry_after_a_discarded_build_leaves_another_services_outputs_alone() {
     let r = repo();
     fs::write(r.path().join("src/a.txt"), "v1").unwrap();
     let state = tempfile::tempdir().unwrap();
     let layout = Layout::new(state.path());
     let mut snap = Snapshot::open(r.path(), &layout.lane("main")).unwrap();
-    snap.prepared = vec!["web/node_modules".into()];
     snap.sync().unwrap();
     let builder = Builder::new(layout.clone(), &Default::default()).unwrap();
     let svc = incremental_service();
-    discarded_build(&builder, &mut snap, r.path(), &svc);
-    // Written while the builds ran: by a `prepare`, and by the build.
+    let other = service(&format!(
+        "build = '{OTHER_BUILD}'\noutput = \"bout\"\nrun = \"x\"\nwatch = [\"docs.md\"]\n"
+    ));
+    discarded_build(&builder, &mut snap, r.path(), &svc, |snap| {
+        let mut run = builder.start("main", snap, "b", &other).unwrap();
+        let out = builder.wait(&mut run).unwrap();
+        assert!(matches!(out, Outcome::Published { .. }), "{out:?}");
+    });
+    let written = snap.dir.join("bout/b.txt");
+    assert!(written.is_file());
+
+    let mut run = builder.start("main", &snap, "s", &svc).unwrap();
+    let out = builder.wait(&mut run).unwrap();
+    let Outcome::Published { dir, .. } = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap().trim(), "v2");
+    assert!(
+        written.is_file(),
+        "another service's build output stays in the copy"
+    );
+}
+
+/// #736: a forced build (`--rebuild`) builds every input of the service
+/// again, so it mends a copy whose outputs went stale some other way (here:
+/// a source older than the output it did not go into, as an earlier release
+/// left one). It removes nothing: what another service's build or a
+/// `prepare` (without `outputs` or `link`) wrote while the service's builds
+/// ran stays.
+#[test]
+fn a_forced_build_builds_every_input_again_and_removes_nothing() {
+    let r = repo();
+    fs::write(r.path().join("src/a.txt"), "v1").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let layout = Layout::new(state.path());
+    let mut snap = Snapshot::open(r.path(), &layout.lane("main")).unwrap();
+    snap.sync().unwrap();
+    let builder = Builder::new(layout.clone(), &Default::default()).unwrap();
+    let svc = incremental_service();
+    let mut run = builder.start("main", &snap, "s", &svc).unwrap();
+    // Written while the build ran: by a `prepare`, and by another build.
     let module = snap.dir.join("web/node_modules/m.js");
     fs::create_dir_all(module.parent().unwrap()).unwrap();
     fs::write(&module, "module").unwrap();
     let cache = snap.dir.join("cache/c.bin");
     fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(&cache, "cache").unwrap();
-    // A copy from before discarded builds were marked.
-    fs::remove_file(layout.lane("main").join("killed/s.json")).unwrap();
+    let Outcome::Published { .. } = builder.wait(&mut run).unwrap() else {
+        panic!("not published")
+    };
+    // The source changes, but its copy is older than the output.
+    fs::write(r.path().join("src/a.txt"), "v2").unwrap();
+    snap.sync().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(snap.dir.join("src/a.txt"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
 
     let id1 = build_id(&snap.manifest, &svc).unwrap();
     let mut run = builder.start("main", &snap, "s", &svc).unwrap();
@@ -497,7 +565,11 @@ fn a_forced_build_writes_every_earlier_builds_outputs_again() {
         "v2",
         "the forced build built the source again"
     );
-    assert!(!cache.exists(), "what a build wrote went");
+    assert_eq!(
+        run.restamped, 2,
+        "every input: src/a.txt, src/feature/b.txt"
+    );
+    assert!(cache.is_file(), "another build's output stays");
     assert!(module.is_file(), "what `prepare` made stays");
     assert!(snap.dir.join("src/a.txt").is_file());
 }
