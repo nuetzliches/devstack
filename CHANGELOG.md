@@ -9,6 +9,17 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-15
+
+A lane on a node keeps its data when it stops, even when it alone is larger
+than what the node keeps of a member's stopped lanes, as long as it stays
+within the disk need it was admitted with; a start whose kept data the node
+removed says so, placement names a kept lane's size and until when it is
+kept, and `up --on` says how long a lane outlives this machine's daemon.
+Fixed: a build after one discarded for a changed source no longer publishes
+the old code under the new build id (an incremental build tool compiled
+nothing), and `devstack restart --rebuild` builds every input again.
+
 ### Fixed
 
 - A lane on a node no longer loses its kept data minutes after it stops
@@ -4662,7 +4673,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.60.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.61.0...HEAD
+[0.61.0]: https://github.com/nuetzliches/devstack/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/nuetzliches/devstack/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/nuetzliches/devstack/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/nuetzliches/devstack/compare/v0.57.0...v0.58.0
