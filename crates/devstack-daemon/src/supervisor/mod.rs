@@ -451,12 +451,7 @@ impl Supervisor {
             Some(job) => Builder::with_job(layout.clone(), job),
             None => Builder::new(layout.clone(), &proc_opts).map_err(|e| e.to_string())?,
         };
-        let mut snapshot =
-            Snapshot::open(&repo, &layout.lane("main")).map_err(|e| e.to_string())?;
-        // What a build wrote is removed from the copy before the next one
-        // (#523, #736); what a `prepare` made there, also while a build ran,
-        // stays.
-        snapshot.keep_prepared(stack.services.values());
+        let snapshot = Snapshot::open(&repo, &layout.lane("main")).map_err(|e| e.to_string())?;
         let opened_manifest = Some(snapshot.manifest.clone());
         let groups_of = |name: &str| -> Vec<String> {
             stack

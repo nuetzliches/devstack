@@ -198,8 +198,8 @@ impl Supervisor {
         }
         if missing {
             let t0 = Instant::now();
-            // `--rebuild` starts from what no build of the service wrote: an
-            // incremental build tool keeps nothing an earlier one left (#736).
+            // `--rebuild` gives every input of the service a new time first:
+            // an incremental build tool builds all of it again (#736).
             let mut running = if forced {
                 self.builder
                     .start_forced("main", &snap, name, svc, id.clone())
@@ -216,10 +216,22 @@ impl Supervisor {
                         "service": name,
                         "build_id": id,
                         "files": running.swept,
+                        "why": "the build before it was killed: what it wrote is written again",
+                    }),
+                );
+            }
+            if running.restamped > 0 {
+                crate::diag::info(
+                    "build_restamped",
+                    serde_json::json!({
+                        "lane": self.lane,
+                        "service": name,
+                        "build_id": id,
+                        "files": running.restamped,
                         "why": if forced {
-                            "a forced build (--rebuild): what earlier builds of the service wrote is written again"
+                            "a forced build (--rebuild): every input is built again"
                         } else {
-                            "the build before it was killed or discarded: what it wrote is written again"
+                            "the build before it was discarded: the sources that changed while it ran are built again"
                         },
                     }),
                 );

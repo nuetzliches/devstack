@@ -2269,8 +2269,9 @@ pub fn lane_list(stack_file: &Path) -> Result<()> {
             l["path"].as_str().unwrap_or("")
         );
     }
+    // A lane on a node: its reasons are the node's words (S2).
     for t in troubles.into_iter().chain(left) {
-        println!("  ! {t}");
+        println!("  ! {}", printable(&t));
     }
     for h in hints {
         println!("  - {h}");
@@ -2688,7 +2689,10 @@ pub fn start_note_lines(lane: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|n| {
-            let text = n["text"].as_str()?;
+            // A node's words may be in it, and a daemon before 0.61.0 did
+            // not clean them (security review of #737, S2): one line, no
+            // escape sequence.
+            let text = printable(n["text"].as_str()?).replace(['\n', '\t'], " ");
             Some(if n["level"] == "warn" {
                 format!("warning: {text}")
             } else {
@@ -4086,6 +4090,21 @@ data: {\"type\":\"line\",\"text\":\"c\"}\n\n";
             ]
         );
         assert!(start_note_lines(&serde_json::json!({ "name": "fix" })).is_empty());
+    }
+
+    /// Security review of #737 (S2): a start note may carry a node's text
+    /// (from a daemon before the cleaning, too): no escape sequence reaches
+    /// the terminal or an agent's answer.
+    #[test]
+    fn a_start_note_prints_no_control_characters() {
+        let lane = serde_json::json!({ "name": "fix", "start_notes": [
+            { "level": "warn", "text": "went (\u{1b}]0;owned\u{7}\u{1b}[2J)" }
+        ] });
+        let lines = start_note_lines(&lane);
+        assert_eq!(lines.len(), 1);
+        for l in lines {
+            assert!(!l.chars().any(char::is_control), "{l:?}");
+        }
     }
 
     #[test]

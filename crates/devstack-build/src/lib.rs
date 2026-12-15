@@ -162,28 +162,7 @@ pub fn is_build_file(path: &str) -> bool {
 /// how a service is built also yields a new id. Ignored files are not in the
 /// snapshot and count for nothing.
 pub fn build_id(manifest: &Manifest, svc: &Service) -> Result<String> {
-    let set = watch_set(&svc.watch)?;
-    // Directories that hold a watched file: a build file applies to them if it
-    // sits in one of them or above.
-    let dirs: BTreeSet<&str> = match &set {
-        None => BTreeSet::new(),
-        Some(s) => manifest
-            .files
-            .keys()
-            .filter(|p| s.is_match(p.as_str()))
-            .map(|p| p.rsplit_once('/').map_or("", |(d, _)| d))
-            .collect(),
-    };
-    let applies = |path: &str| {
-        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
-        dir.is_empty()
-            || dirs
-                .iter()
-                .any(|d| *d == dir || d.strip_prefix(dir).is_some_and(|r| r.starts_with('/')))
-    };
     let prepare = svc.prepare.as_ref();
-    // What `prepare` installs from (a lockfile) shapes the build as well.
-    let prepared = watch_set(prepare.map_or(&[][..], |p| p.inputs.as_slice()))?;
     // `build` and `output` as the build runs them: a changed `${VAR}` is
     // another build. `{repo}` stays as written, so every lane's snapshot
     // gives the same id.
@@ -217,23 +196,58 @@ pub fn build_id(manifest: &Manifest, svc: &Service) -> Result<String> {
         };
         h.update(b"\0");
     }
-    for (path, e) in &manifest.files {
-        let counts = match &set {
-            None => true,
-            Some(s) => {
-                s.is_match(path)
-                    || (is_build_file(path) && applies(path))
-                    || prepared.as_ref().is_some_and(|p| p.is_match(path))
-            }
-        };
-        if counts {
-            h.update(path.as_bytes());
-            h.update(b"\0");
-            h.update(e.hash.as_bytes());
-            h.update(b"\0");
-        }
+    for (path, e) in input_files(manifest, svc)? {
+        h.update(path.as_bytes());
+        h.update(b"\0");
+        h.update(e.hash.as_bytes());
+        h.update(b"\0");
     }
     Ok(h.finalize().to_hex()[..16].to_string())
+}
+
+/// The files of `manifest` that go into the build id of `svc`
+/// ([`build_id`]), in the manifest's order.
+pub fn input_files<'m>(
+    manifest: &'m Manifest,
+    svc: &Service,
+) -> Result<Vec<(&'m String, &'m snapshot::Entry)>> {
+    let set = watch_set(&svc.watch)?;
+    // Directories that hold a watched file: a build file applies to them if it
+    // sits in one of them or above.
+    let dirs: BTreeSet<&str> = match &set {
+        None => BTreeSet::new(),
+        Some(s) => manifest
+            .files
+            .keys()
+            .filter(|p| s.is_match(p.as_str()))
+            .map(|p| p.rsplit_once('/').map_or("", |(d, _)| d))
+            .collect(),
+    };
+    let applies = |path: &str| {
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        dir.is_empty()
+            || dirs
+                .iter()
+                .any(|d| *d == dir || d.strip_prefix(dir).is_some_and(|r| r.starts_with('/')))
+    };
+    // What `prepare` installs from (a lockfile) shapes the build as well.
+    let prepared = watch_set(
+        svc.prepare
+            .as_ref()
+            .map_or(&[][..], |p| p.inputs.as_slice()),
+    )?;
+    Ok(manifest
+        .files
+        .iter()
+        .filter(|(path, _)| match &set {
+            None => true,
+            Some(s) => {
+                s.is_match(path.as_str())
+                    || (is_build_file(path) && applies(path))
+                    || prepared.as_ref().is_some_and(|p| p.is_match(path.as_str()))
+            }
+        })
+        .collect())
 }
 
 /// The `watch` patterns as a glob set (`None`: no patterns).
@@ -298,99 +312,30 @@ pub struct Running {
     build: Build,
     output: PathBuf,
     started: Instant,
-    /// When it began, and the marks it leaves for the next build of the
-    /// service in the snapshot: a killed or discarded build's time (#523,
-    /// #736), and the times of every build there since the last forced one.
+    /// When it began, and the mark a kill leaves for the next build of the
+    /// service in the snapshot (#523).
     began: SystemTime,
-    marks: Marks,
-    /// Files a killed or discarded build before it left in the snapshot (or,
-    /// for a forced build, every build before it), removed before this one
-    /// began ([`Snapshot::discard_written`]).
+    killed_mark: PathBuf,
+    /// Files a killed build before it left in the snapshot, removed before
+    /// this one began ([`Snapshot::discard_written`]).
     pub swept: usize,
+    /// The content hash of each input file when it began, and the mark a
+    /// discarded build leaves with them for the next build of the service
+    /// in the snapshot (#736).
+    inputs: BTreeMap<String, String>,
+    stale_mark: PathBuf,
+    /// Sources given a new time before this one began
+    /// ([`Snapshot::restamp`]): those a discarded build before it did not
+    /// see, or, for a forced build, every input (#736).
+    pub restamped: usize,
 }
 
-/// A build's time, from its start to its end.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Window {
+/// A killed build's time, kept beside the snapshot until the next build of
+/// its service there (#523).
+#[derive(Serialize, Deserialize)]
+struct Killed {
     from_ms: u64,
     to_ms: u64,
-}
-
-impl Window {
-    fn times(self) -> (SystemTime, SystemTime) {
-        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
-        (at(self.from_ms), at(self.to_ms))
-    }
-}
-
-/// How many build times of a service a snapshot keeps for the next forced
-/// build; the oldest go first.
-const BUILT_KEPT: usize = 64;
-
-/// Beside the snapshot, per service.
-#[derive(Clone)]
-struct Marks {
-    /// A killed or discarded build's time (#523, #736), merged with an
-    /// earlier one no build came after: what it wrote there is not what the
-    /// inputs say, and the next build writes it again. (Named for the first
-    /// case; a mark an older daemon left is read as it is.)
-    discarded: PathBuf,
-    /// The times of the service's builds since the last forced one: what a
-    /// forced build (`--rebuild`) removes before it begins.
-    built: PathBuf,
-}
-
-impl Marks {
-    fn of(snap: &Snapshot, service: &str) -> Self {
-        let lane = snap.dir.parent().unwrap_or(&snap.dir);
-        Self {
-            discarded: lane.join("killed").join(format!("{service}.json")),
-            built: lane.join("built").join(format!("{service}.json")),
-        }
-    }
-
-    fn discarded(&self) -> Option<Window> {
-        fs::read(&self.discarded)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-    }
-
-    fn built(&self) -> Vec<Window> {
-        fs::read(&self.built)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    /// A build that began at `began` and ended now wrote what its inputs do
-    /// not say: an earlier such build not built after yet keeps its start.
-    fn discard(&self, began: SystemTime) {
-        let began = unix_ms(began);
-        let w = Window {
-            from_ms: self.discarded().map_or(began, |k| k.from_ms.min(began)),
-            to_ms: unix_ms(SystemTime::now()),
-        };
-        write_mark(&self.discarded, &w);
-    }
-
-    /// A build that began at `began` ended now, however it ended.
-    fn record(&self, began: SystemTime) {
-        let mut all = self.built();
-        all.push(Window {
-            from_ms: unix_ms(began),
-            to_ms: unix_ms(SystemTime::now()),
-        });
-        let over = all.len().saturating_sub(BUILT_KEPT);
-        all.drain(..over);
-        write_mark(&self.built, &all);
-    }
-}
-
-fn write_mark<T: Serialize>(path: &Path, value: &T) {
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let _ = fs::write(path, serde_json::to_vec(value).expect("mark serialises"));
 }
 
 fn unix_ms(t: SystemTime) -> u64 {
@@ -473,11 +418,11 @@ impl Builder {
         self.begin(lane, snap, service, svc, id, false)
     }
 
-    /// [`Self::start_as`] for a forced build (`--rebuild`): what every
-    /// earlier build of the service in the snapshot wrote (as far as their
-    /// times are kept) is removed first, so an incremental build tool keeps
-    /// nothing of theirs (#736). The snapshot's own files, what was written
-    /// outside those times, and the [`Snapshot::prepared`] directories stay.
+    /// [`Self::start_as`] for a forced build (`--rebuild`): every input file
+    /// of the service gets a new time in the snapshot first
+    /// ([`Snapshot::restamp`]), newer than anything an earlier build wrote,
+    /// so an incremental build tool builds all of it again (#736). Nothing
+    /// is removed.
     pub fn start_forced(
         &self,
         lane: &str,
@@ -511,25 +456,49 @@ impl Builder {
         let repo = snap.dir.to_string_lossy();
         let command = expand(command, &repo)?;
         let output = inside_snapshot(&snap.dir, &expand(output, &repo)?, "output")?;
-        // The last build of this service here was killed, or its result
-        // discarded: what it wrote is written again (#523, #736). A forced
-        // build removes what every kept build wrote.
-        let marks = Marks::of(snap, service);
-        let mut windows: Vec<Window> = marks.discarded().into_iter().collect();
-        if forced {
-            windows.extend(marks.built());
-        }
-        let swept = windows
+        let marks = snap.dir.parent().unwrap_or(&snap.dir);
+        // The last build of this service here was killed: what it wrote is
+        // written again (#523).
+        let killed_mark = marks.join("killed").join(format!("{service}.json"));
+        let swept = match fs::read(&killed_mark)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Killed>(&b).ok())
+        {
+            Some(k) => {
+                let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+                snap.discard_written(&cwd, at(k.from_ms), at(k.to_ms))
+            }
+            None => 0,
+        };
+        let _ = fs::remove_file(&killed_mark);
+        // The last build of this service here was discarded: the sources
+        // that changed while it ran are older than what it wrote from their
+        // earlier content, and an incremental tool would keep that. They get
+        // a time newer than all of it; nothing is removed, so what another
+        // service's build or a `prepare` wrote meanwhile stays (#736). A
+        // forced build does so with every input.
+        let inputs: BTreeMap<String, String> = input_files(&snap.manifest, svc)?
             .into_iter()
-            .map(|w| {
-                let (from, to) = w.times();
-                snap.discard_written(&cwd, from, to)
-            })
-            .sum();
-        let _ = fs::remove_file(&marks.discarded);
-        if forced {
-            let _ = fs::remove_file(&marks.built);
-        }
+            .map(|(p, e)| (p.clone(), e.hash.clone()))
+            .collect();
+        let stale_mark = marks.join("stale").join(format!("{service}.json"));
+        let unseen: Vec<&str> = if forced {
+            inputs.keys().map(String::as_str).collect()
+        } else {
+            match fs::read(&stale_mark)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
+            {
+                Some(then) => inputs
+                    .iter()
+                    .filter(|(p, h)| then.get(*p) != Some(*h))
+                    .map(|(p, _)| p.as_str())
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        let restamped = snap.restamp(&unseen);
+        let _ = fs::remove_file(&stale_mark);
         let log = self.layout.build_log(service, &id);
         fs::create_dir_all(log.parent().expect("log has a parent"))
             .map_err(|e| BuildError::io("create log dir", e))?;
@@ -552,8 +521,11 @@ impl Builder {
             output,
             started: Instant::now(),
             began,
-            marks,
+            killed_mark,
             swept,
+            inputs,
+            stale_mark,
+            restamped,
         })
     }
 
@@ -588,13 +560,26 @@ impl Builder {
     /// build of the service there writes it again ([`Self::start_as`], #523).
     pub fn cancel(&self, r: &mut Running) -> Outcome {
         r.build.cancel();
-        r.marks.record(r.began);
-        r.marks.discard(r.began);
+        // An earlier kill not built after yet: its time and this one's.
+        let from = fs::read(&r.killed_mark)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Killed>(&b).ok())
+            .map_or(unix_ms(r.began), |k| k.from_ms.min(unix_ms(r.began)));
+        let k = Killed {
+            from_ms: from,
+            to_ms: unix_ms(SystemTime::now()),
+        };
+        if let Some(dir) = r.killed_mark.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(
+            &r.killed_mark,
+            serde_json::to_vec(&k).expect("killed serialises"),
+        );
         Outcome::Cancelled { id: r.id.clone() }
     }
 
     fn finish(&self, r: &Running, code: i32, fresh: &dyn Fn() -> bool) -> Result<Outcome> {
-        r.marks.record(r.began);
         if code != 0 {
             return Ok(Outcome::Failed {
                 id: r.id.clone(),
@@ -605,9 +590,16 @@ impl Builder {
         let Some(dir) = self.publish(r, fresh)? else {
             // Built from inputs that are no longer the snapshot's: what it
             // wrote there is newer than sources it did not see, and an
-            // incremental build after it would keep it (#736). Written
-            // again, as a killed build's is.
-            r.marks.discard(r.began);
+            // incremental build after it would keep it (#736). What it
+            // began from is kept, so the next build knows which sources
+            // changed since ([`Self::start_as`]).
+            if let Some(dir) = r.stale_mark.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = fs::write(
+                &r.stale_mark,
+                serde_json::to_vec(&r.inputs).expect("inputs serialise"),
+            );
             return Ok(Outcome::Stale { id: r.id.clone() });
         };
         Ok(Outcome::Published {

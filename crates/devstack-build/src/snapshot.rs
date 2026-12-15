@@ -42,11 +42,6 @@ pub struct Snapshot {
     pub dir: PathBuf,
     manifest_path: PathBuf,
     pub manifest: Manifest,
-    /// Directories, relative to the copy, that `prepare` makes (the stack's
-    /// `prepare.outputs` and `prepare.link`): what a build wrote is removed
-    /// from the copy ([`Self::discard_written`]), never what they hold, even
-    /// when a `prepare` wrote them while a build ran.
-    pub prepared: Vec<String>,
 }
 
 /// Directories that are never part of a snapshot, even if the downstream
@@ -59,18 +54,6 @@ const EXCLUDED_PREFIXES: [&str; 1] = [".devstack/"];
 const NEW_DIR_SETTLE: Duration = Duration::from_millis(50);
 
 impl Snapshot {
-    /// Sets [`Self::prepared`] from the `prepare` of `services`.
-    pub fn keep_prepared<'a>(
-        &mut self,
-        services: impl IntoIterator<Item = &'a devstack_config::model::Service>,
-    ) {
-        self.prepared = services
-            .into_iter()
-            .filter_map(|s| s.prepare.as_ref())
-            .flat_map(|p| p.outputs.iter().chain(&p.link).cloned())
-            .collect();
-    }
-
     pub fn open(source: &Path, lane_dir: &Path) -> Result<Self> {
         let manifest_path = lane_dir.join("manifest.json");
         let manifest = match fs::read(&manifest_path) {
@@ -82,7 +65,6 @@ impl Snapshot {
             dir: lane_dir.join("src"),
             manifest_path,
             manifest,
-            prepared: Vec::new(),
         })
     }
 
@@ -90,9 +72,7 @@ impl Snapshot {
     /// outputs, intermediates, caches) and that were last written between
     /// `from` and `to`, a killed build's time (#523): what it left half
     /// written is written again by the next build, which an incremental
-    /// tool would otherwise keep; also a discarded build's time and, for a
-    /// forced build, every earlier build's (#736). Links are not followed,
-    /// and [`Self::prepared`] directories are left alone. How many went.
+    /// tool would otherwise keep. Links are not followed. How many went.
     ///
     /// Another service's build that wrote under `under` at the same time
     /// loses those files too; its next build writes them again.
@@ -121,12 +101,6 @@ impl Snapshot {
                 {
                     continue;
                 }
-                if self.prepared.iter().any(|p| {
-                    let p = p.trim_matches('/');
-                    rel == p || rel.starts_with(&format!("{p}/"))
-                }) {
-                    continue;
-                }
                 if ty.is_dir() {
                     dirs.push(path);
                 } else if ty.is_file()
@@ -141,6 +115,39 @@ impl Snapshot {
             }
         }
         removed
+    }
+
+    /// Give the copies of `files` (repository-relative, `/`) a last-write
+    /// time newer than that of anything written in the copy before the
+    /// call, so an incremental build tool that compares times builds them
+    /// again (#736). How many got it.
+    ///
+    /// The time is the next whole second, and the call waits until the
+    /// clock is past it (at most a second, only when there is a file): a
+    /// file written before the call has a time no later than the call's
+    /// start (a file system takes it from the same clock, or a coarser one
+    /// behind it), and a file system that keeps whole seconds (HFS+) cuts
+    /// both down to a second that still differs.
+    pub fn restamp(&self, files: &[&str]) -> usize {
+        if files.is_empty() {
+            return 0;
+        }
+        let now = SystemTime::now();
+        let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) + 1;
+        let stamp = UNIX_EPOCH + Duration::from_secs(secs);
+        if let Ok(wait) = stamp.duration_since(now) {
+            std::thread::sleep(wait);
+        }
+        files
+            .iter()
+            .filter(|rel| {
+                fs::File::options()
+                    .write(true)
+                    .open(self.dir.join(rel))
+                    .and_then(|f| f.set_modified(stamp))
+                    .is_ok()
+            })
+            .count()
     }
 
     /// Tracked and untracked, non-ignored files of the source, with those of
@@ -453,6 +460,32 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let snap = super::Snapshot::open(d.path(), state.path()).unwrap();
         assert_eq!(snap.list().unwrap(), vec!["devstack.toml", "src/a/x.cs"]);
+    }
+
+    /// #736: a restamped source is newer than an output written right
+    /// before, also where a file system keeps whole seconds only.
+    #[test]
+    fn a_restamped_file_is_newer_than_anything_written_before() {
+        use std::time::UNIX_EPOCH;
+        let state = tempfile::tempdir().unwrap();
+        let snap = super::Snapshot::open(state.path(), state.path()).unwrap();
+        std::fs::create_dir_all(snap.dir.join("src")).unwrap();
+        std::fs::write(snap.dir.join("src/a.cs"), "a").unwrap();
+        let out = snap.dir.join("out.dll");
+        std::fs::write(&out, "o").unwrap();
+        let mtime = |p: &std::path::Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        let written = mtime(&out);
+        assert_eq!(snap.restamp(&["src/a.cs", "src/gone.cs"]), 1);
+        let stamped = mtime(&snap.dir.join("src/a.cs"));
+        assert!(stamped > written);
+        let secs = |t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert!(secs(stamped) > secs(written), "a later whole second");
+        assert!(stamped <= std::time::SystemTime::now(), "not in the future");
+        assert_eq!(
+            std::fs::read_to_string(snap.dir.join("src/a.cs")).unwrap(),
+            "a"
+        );
+        assert_eq!(snap.restamp(&[]), 0);
     }
 
     /// #628: a directory renamed or removed in the worktree goes from the

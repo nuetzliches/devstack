@@ -643,20 +643,25 @@ pub struct StartNote {
 }
 
 impl StartNote {
+    /// A note's text names the node and may carry its words: one line
+    /// without escape sequences, of a length a line holds (S2).
     fn warn(text: String) -> Self {
         Self {
             level: "warn",
-            text,
+            text: crate::keptlogs::clean(&text, START_NOTE_MAX),
         }
     }
 
     fn info(text: String) -> Self {
         Self {
             level: "info",
-            text,
+            text: crate::keptlogs::clean(&text, START_NOTE_MAX),
         }
     }
 }
+
+/// How many characters a start note shows at most.
+const START_NOTE_MAX: usize = 600;
 
 impl Leased {
     /// The node's name.
@@ -680,12 +685,19 @@ impl Leased {
     }
 }
 
+/// How many characters of a node's reason a lane's start shows.
+const NODE_REASON_MAX: usize = 200;
+
 /// A lane's fresh start on `node`, whose kept data the node removed (#735).
+/// The reason is the node's text: one line without escape sequences, capped
+/// (it goes to the terminal, the dashboard and an agent's answer; security
+/// review of #737, S2).
 fn kept_gone_text(node: &str, g: &devstack_node::node::KeptGone) -> String {
     format!(
-        "starts from nothing: its kept data on {node} went at {} ({})",
+        "starts from nothing: its kept data on {} went at {} ({})",
+        crate::keptlogs::clean(node, NODE_REASON_MAX),
         devstack_node::coordinator::utc(g.at),
-        g.why
+        crate::keptlogs::clean(&g.why, NODE_REASON_MAX)
     )
 }
 
@@ -1053,7 +1065,7 @@ impl RemoteLane {
                 crate::diag::warn(
                     "remote_lane_kept_gone",
                     serde_json::json!({ "lane": spec.name, "node": offer.node.name,
-                        "at": g.at, "why": g.why }),
+                        "at": g.at, "why": crate::keptlogs::clean(&g.why, NODE_REASON_MAX) }),
                 );
                 kept_gone_text(&offer.node.name, g)
             });
@@ -2772,6 +2784,24 @@ mod tests {
             r#"{"id":"a","member":"m","repo":"r","lane":"fix","need":{"cpus":1.0,"memory":1},"expires":1,"admitted":0}"#,
         );
         assert_eq!((l.kept_gone, l.keeps), (None, None));
+    }
+
+    /// Security review of #737 (S2): the reason is a node's text; it goes
+    /// to the terminal, the dashboard and an agent's answer. Escape
+    /// sequences and control characters do not, and it is short.
+    #[test]
+    fn a_nodes_reason_for_kept_data_gone_is_cleaned_and_capped() {
+        let g = devstack_node::node::KeptGone {
+            at: 1_797_446_400,
+            why: format!(
+                "\u{1b}]0;owned\u{7}\u{1b}[31mred\u{1b}[0m\nnext{}",
+                "x".repeat(5000)
+            ),
+        };
+        let t = super::kept_gone_text("n1", &g);
+        assert!(!t.chars().any(char::is_control), "{t:?}");
+        assert!(t.contains("(red next"), "{t:?}");
+        assert!(t.chars().count() < 400, "{} characters", t.chars().count());
     }
 
     /// #615: a port the lane forwards but this machine cannot listen on

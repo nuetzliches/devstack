@@ -1802,8 +1802,22 @@ async fn nodes(
     Extension(peer): Extension<Peer>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<Response> {
-    member(&s, &peer)?;
-    Ok(etagged(&headers, &node_views(&s)?))
+    let me = member(&s, &peer)?;
+    let mut views = node_views(&s)?;
+    // What a kept lane takes and until when it is kept (#735) are its
+    // member's: another member sees whose lane a slot is, not these
+    // (security review of #737, S1). Placement reads the reports as the
+    // nodes sent them.
+    for slot in views
+        .iter_mut()
+        .filter_map(|v| v.report.as_mut())
+        .flat_map(|r| r.slots.iter_mut())
+        .filter(|slot| slot.member != me.id)
+    {
+        slot.bytes = None;
+        slot.until = None;
+    }
+    Ok(etagged(&headers, &views))
 }
 
 /// Every approved member as a node: its last report, whether it is online.
