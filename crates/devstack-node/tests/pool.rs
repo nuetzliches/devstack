@@ -25,6 +25,71 @@ fn start(dir: &Path) -> (String, String) {
     (url, fp)
 }
 
+/// Security review of #737 (S1): a node's report names each kept lane's size
+/// and until when it is kept. `GET /v1/nodes` gives a member these of its
+/// own lanes only; another member's slot shows whose and which lane, as
+/// before #737, without them.
+#[test]
+fn a_member_sees_the_size_and_deadline_of_its_own_kept_lanes_only() {
+    use devstack_node::coordinator::SlotRef;
+    let coord = tempfile::tempdir().unwrap();
+    let (url, fp) = start(coord.path());
+    let join = |name: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Local::new(dir.path());
+        let m = l.join(&url, &fp, name).unwrap();
+        Store::new(coord.path())
+            .approve(&m.id, &coordinator::ca(coord.path()).unwrap(), None, SHELL)
+            .unwrap();
+        l.refresh().unwrap();
+        (dir, l, m.id)
+    };
+    let (_nd, node, _) = join("node");
+    let (_ad, alice, alice_id) = join("alice-pc");
+    let (_bd, bob, bob_id) = join("bob-pc");
+    let slot = |member: &str, lane: &str| SlotRef {
+        member: member.into(),
+        repo: "shop".into(),
+        lane: lane.into(),
+        bytes: Some(14 << 30),
+        until: Some(1_797_446_400),
+    };
+    node.report(&Report {
+        sharing: true,
+        cpus: 4.0,
+        memory: 8 << 30,
+        slots: vec![slot(&alice_id, "fix-a"), slot(&bob_id, "fix-b")],
+        ..Report::default()
+    })
+    .unwrap();
+
+    let seen = |who: &Local| {
+        who.nodes()
+            .unwrap()
+            .into_iter()
+            .find_map(|n| n.report)
+            .expect("the node's report")
+            .slots
+    };
+    let a = seen(&alice);
+    assert_eq!(a.len(), 2, "every slot, whose and which lane: {a:?}");
+    let own = a.iter().find(|s| s.lane == "fix-a").unwrap();
+    assert_eq!(
+        (own.bytes, own.until),
+        (Some(14 << 30), Some(1_797_446_400))
+    );
+    let other = a.iter().find(|s| s.lane == "fix-b").unwrap();
+    assert_eq!(
+        (other.bytes, other.until),
+        (None, None),
+        "another member's kept lane: {other:?}"
+    );
+    let b = seen(&bob);
+    let other = b.iter().find(|s| s.lane == "fix-a").unwrap();
+    assert_eq!((other.bytes, other.until), (None, None), "{other:?}");
+    assert!(b.iter().any(|s| s.lane == "fix-b" && s.bytes.is_some()));
+}
+
 #[test]
 fn a_member_joins_is_approved_and_removed() {
     let coord = tempfile::tempdir().unwrap();
