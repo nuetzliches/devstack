@@ -31,7 +31,10 @@ and listed with their assets on the
   outlives this machine's daemon (its lease's grace): a long job on a node
   ends with a laptop that sleeps longer. New optional fields: a node's
   admitted lease carries `kept_gone` and `keeps`, its report `keeps` and
-  each slot's `bytes` and `until`; `GET /v1/lanes` has `start_notes`. The
+  each slot's `bytes` and `until` (in the coordinator's `GET /v1/nodes` a
+  member sees them of its own slots only); `GET /v1/lanes` has
+  `start_notes`. The node's reason is shown as one line without escape
+  sequences, at most 200 characters. The
   exemption needs the node on this release; what a start says needs the
   node and the requester on it, what placement says the node and the
   coordinator (an older one of either behaves as before).
