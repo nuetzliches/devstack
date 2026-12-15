@@ -199,6 +199,11 @@ pub struct Report {
     /// node, whose lanes starting are refused as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settling: Option<Settling>,
+    /// What it keeps of a member's stopped lanes in all, bytes (the smaller
+    /// `keep_lanes_gib` of its own policy and the admin's, #735). Absent
+    /// from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<u64>,
 }
 
 /// What a node's settling leases hold of its offer: what they need (the
@@ -220,11 +225,36 @@ impl Report {
 }
 
 /// A lane a node has a slot for: whose, of which repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotRef {
     pub member: String,
     pub repo: String,
     pub lane: String,
+    /// What it takes, bytes, as the node last counted (#735); absent from
+    /// an older node, and before a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Stopped: until when the node keeps it at most (Unix seconds, its
+    /// `keep_lanes_hours`; the cap or a lane's room may take it sooner).
+    /// Absent while a lane runs there, and from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+}
+
+/// Unix seconds as a time in UTC, to the minute (`2026-12-15 18:40 UTC`):
+/// the coordinator's, a node's and a member's clocks are in other zones.
+pub fn utc(at: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(at.min(i64::MAX as u64) as i64) {
+        Ok(t) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute()
+        ),
+        Err(_) => format!("{at} (Unix time)"),
+    }
 }
 
 /// Less free disk than this where a node keeps lanes: it takes none (a
@@ -326,10 +356,11 @@ pub fn rank_filling(
         .iter()
         .map(|(id, name, rep)| {
             let fill = filled.contains(*id);
-            let kept = rep
+            let slot = rep
                 .slots
                 .iter()
-                .any(|s| s.member == member && s.repo == repo && s.lane == lane);
+                .find(|s| s.member == member && s.repo == repo && s.lane == lane);
+            let kept = slot.is_some();
             let warm = rep.slots.iter().any(|s| s.repo == repo);
             let disk = need.disk_on(kept, warm);
             let room = rep.room();
@@ -394,9 +425,7 @@ pub fn rank_filling(
                 && room.is_none_or(|r| r as f64 >= disk as f64 * 1.5 + MIN_DISK_FREE as f64);
             let (tier, why) = match &refuse {
                 Some(r) => (9, r.clone()),
-                None if roomy && kept => {
-                    (0, "keeps this lane's data (mirror, builds, volumes)".into())
-                }
+                None if roomy && kept => (0, kept_why(slot)),
                 None if roomy && warm => (
                     1,
                     "the repository ran there (its images and builds are there)".into(),
@@ -410,6 +439,21 @@ pub fn rank_filling(
                 ),
                 None => (2, format!("free capacity: {:.1}× the lane's need", ratio)),
             };
+            let mut why = why;
+            if refuse.is_none() {
+                // Its data there, where it does not rank the node first.
+                if kept && tier != 0 {
+                    why = format!("{why}; {}", kept_why(slot));
+                }
+                // Stopped, more than the node keeps (#735).
+                if let Some(k) = rep.keeps.filter(|k| need.disk_lane > *k) {
+                    why = format!(
+                        "{why}; the lane's disk need ({}) is above what it keeps of a member's stopped lanes ({})",
+                        gib(need.disk_lane),
+                        gib(k)
+                    );
+                }
+            }
             (
                 tier,
                 fill,
@@ -441,6 +485,21 @@ pub fn rank_filling(
             .then(a.3.name.cmp(&b.3.name))
     });
     out.into_iter().map(|(_, _, _, p)| p).collect()
+}
+
+/// Why a node that keeps the lane's data ranks first: with its size and
+/// until when it is kept, as far as the node says (#735).
+fn kept_why(slot: Option<&SlotRef>) -> String {
+    let size = slot.and_then(|s| s.bytes).map(gib);
+    let until = slot
+        .and_then(|s| s.until)
+        .map(|u| format!("until {}", utc(u)));
+    let said: Vec<String> = size.into_iter().chain(until).collect();
+    if said.is_empty() {
+        "keeps this lane's data (mirror, builds, volumes)".into()
+    } else {
+        format!("keeps this lane's data ({})", said.join(", "))
+    }
 }
 
 /// An admin's order that a server update its devstack (ADR-0039).
@@ -4760,6 +4819,7 @@ mod placement_tests {
                     member: m.to_string(),
                     repo: r.to_string(),
                     lane: l.to_string(),
+                    ..SlotRef::default()
                 })
                 .collect(),
             disk_free: Some(100 * GIB),
@@ -4842,6 +4902,47 @@ mod placement_tests {
         let tight = node(1.2, 5, &[("me", "shop", "fix")]);
         let o = order(&[("a", "big", &big), ("c", "tight", &tight)], need);
         assert_eq!(o[0].0, "big", "{o:?}");
+    }
+
+    #[test]
+    fn a_kept_lane_is_named_with_its_size_and_deadline() {
+        // #735: how much, and until when, as the node says.
+        let need = Need {
+            cpus: 1.0,
+            memory: 4 * GIB,
+            disk_lane: 10 * GIB,
+            ..Need::default()
+        };
+        let mut kept = node(4.0, 8, &[("me", "shop", "fix")]);
+        kept.slots[0].bytes = Some(14 * GIB);
+        kept.slots[0].until = Some(1_797_446_400);
+        kept.keeps = Some(20 * GIB);
+        let o = order(&[("c", "kept", &kept)], need);
+        assert_eq!(
+            o[0].2,
+            "keeps this lane's data (14.0 GiB, until 2026-12-16 18:40 UTC)"
+        );
+        // An older node says neither: as before.
+        let older = node(4.0, 8, &[("me", "shop", "fix")]);
+        assert_eq!(
+            order(&[("c", "older", &older)], need)[0].2,
+            "keeps this lane's data (mirror, builds, volumes)"
+        );
+        // A lane that needs more disk than the node keeps of a member's
+        // stopped lanes is told so, wherever it would go.
+        let big = Need {
+            disk_lane: 30 * GIB,
+            ..need
+        };
+        let mut other = node(16.0, 64, &[]);
+        other.keeps = Some(20 * GIB);
+        let o = order(&[("c", "kept", &kept), ("o", "other", &other)], big);
+        assert!(
+            o.iter().all(|p| p.2.ends_with(
+                "the lane's disk need (30.0 GiB) is above what it keeps of a member's stopped lanes (20.0 GiB)"
+            )),
+            "{o:?}"
+        );
     }
 
     #[test]

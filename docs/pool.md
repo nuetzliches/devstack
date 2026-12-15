@@ -197,6 +197,13 @@ gets the grant.
   the pool area frees them at once. A lane whose start there was cut off
   (its daemon ended before the start was over) is not followed: the next
   daemon releases its lease (#563), and `devstack up` starts it again.
+  `devstack up --on` says the grace once at the start. **A long job on a
+  node** (a test suite of hours, a training run) runs only while its
+  requester renews the lease: a laptop that sleeps, shuts down or loses the
+  network for longer than the grace ends the lane, job and all, and its
+  data is kept only by the node's rules for a stopped lane. Keep the
+  requester awake and its daemon running for as long as the job runs, or
+  ask the node's owner for a longer `lease_grace_minutes`.
   Two leases do not wait for their
   grace (#565): one whose lane container no longer runs (stopped by hand,
   exited, removed) ends within half a minute, as an expired one does, so
@@ -521,7 +528,23 @@ The node keeps a stopped lane a week if it is dedicated, a day otherwise
 (`keep_lanes_hours` in its policy), and at most 20 GiB of one member's kept
 lanes, mirrors, builds and volumes together (`keep_lanes_gib`; the least
 recently used goes first); it removes them at once when the pool no longer
-lists the member. A stack with `[prepare] warm` (ADR-0065) asks the nodes
+lists the member. The member's most recently stopped lane there is kept over
+that cap as long as its slot is not larger than the disk need its lease was
+admitted with (the stack file's `[lanes.need] disk` at least; the node made
+that room at its start): the cap takes the member's older kept lanes first,
+and it only beyond its need. It still goes when its time is over or a lane
+starting there needs the disk
+([ADR-0133](adr/0133-a-lanes-last-kept-data-outlasts-the-cap-and-its-loss-is-said.md)).
+A slot an agent before this change kept has no need noted: no exemption. A
+kept lane the node removed by its own rule (its time, the cap, a lane's
+room, an admin's prune) is remembered with when and why, as long as the node
+keeps a stopped lane (at most 256, in `kept-gone.json`); the lane's next
+start there says "starts from nothing: its kept data on <node> went at
+<time> (<reason>)" instead of starting silently, and the lane shows the
+notice `kept_data_gone` while it runs. `devstack pool placement` names a
+kept lane's size and until when it is kept, and a node that keeps less of a
+member's stopped lanes than the lane's disk need; `devstack up --on` warns
+at the start when the lane's disk need is above what its node keeps. A stack with `[prepare] warm` (ADR-0065) asks the nodes
 its lanes ran on for a **warm lease** after the ref moved: placed and
 admitted like a lane, on the ref's checkout as its mirror (its slot is the
 ref's, `warm--<ref>`), its container runs only the `prepare` the member's
@@ -1483,7 +1506,7 @@ until it is approved.
 | Leases | live an hour without a renewal on a dedicated node, 15 minutes on another (`lease_grace_minutes`), a warm lease at most 3 minutes; the requester renews every 30 s; a started lease whose lane container no longer runs ends within 30 s |
 | Event stream | `GET /v1/events` (members): an event per change of a part (within 2 s), a comment every 15 s; silent for 45 s is lost |
 | Uploads to a node | at most 512 MiB per file, 8 GiB per member |
-| Kept lanes on a node | `GET /v1/slots` (the caller's own), `DELETE /v1/slots?repo=&lane=` (`lane reset`, `lane prune`, a removed worktree) |
+| Kept lanes on a node | `GET /v1/slots` (the caller's own), `DELETE /v1/slots?repo=&lane=` (`lane reset`, `lane prune`, a removed worktree); each slot notes its lane's disk need in `slot.json` (`need`), the ones the node removed by its own rule are in `kept-gone.json`; an admitted lease answers `kept_gone` (`{at, why}`) for a fresh start whose kept data went, and `keeps` (what the node keeps of a member's stopped lanes, bytes); the node's report names each slot's `bytes` and `until`, and its `keeps` ([ADR-0133](adr/0133-a-lanes-last-kept-data-outlasts-the-cap-and-its-loss-is-said.md)) |
 | HTTP API | the hub's `/hub/pool...` routes in [dashboard-api.md](dashboard-api.md) |
 
 What the node agent sets in a lane container, for the `devstack` daemon in it

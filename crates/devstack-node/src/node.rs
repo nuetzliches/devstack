@@ -147,6 +147,16 @@ pub struct NodeLease {
     /// (Unix seconds); `None`: a fresh start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<u64>,
+    /// Of a fresh start, the data an earlier lease kept here went by the
+    /// node's own rule (its time, the cap, a lane's room, an admin; #735):
+    /// when and why. Absent from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_gone: Option<KeptGone>,
+    /// What this node keeps of a member's stopped lanes in all, bytes (the
+    /// smaller `keep_lanes_gib` of its own policy and the admin's, #735).
+    /// Absent from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<u64>,
     /// A warm lease (ADR-0065 point 5): the lane's container runs only the
     /// `prepare` its member's store lacks, no infrastructure, then ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -192,7 +202,34 @@ pub struct SlotInfo {
     pub lane: String,
     /// When a lease last ended there, or began (Unix seconds).
     pub used: u64,
+    /// The disk its lane's lease was admitted with for it (`disk_lane`, the
+    /// stack file's declared need at least), bytes: within it the member's
+    /// most recently ended kept lane stays over the cap (#735). Absent from
+    /// an older agent's slot: no such exemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<u64>,
 }
+
+/// A kept lane this node removed by its own rule, remembered for the lane's
+/// next start (#735): when and why. Kept as long as the node keeps a
+/// stopped lane, at most [`GONE_MAX`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptGone {
+    /// Unix seconds.
+    pub at: u64,
+    pub why: String,
+}
+
+/// One entry of `kept-gone.json`: the slot whose data went.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GoneSlot {
+    slot: String,
+    #[serde(flatten)]
+    gone: KeptGone,
+}
+
+/// The most removed kept lanes a node remembers; the oldest are forgotten.
+const GONE_MAX: usize = 256;
 
 /// `GET /v1/slots`: one of the caller's kept lanes here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +363,9 @@ struct Inner {
     volume_use: Mutex<HashMap<String, u64>>,
     /// What each slot takes (its directory and volumes), as last counted.
     slot_use: Mutex<HashMap<String, u64>>,
+    /// The kept lanes the node removed by its own rule, by slot (#735):
+    /// `kept-gone.json`, told the lane's next lease.
+    gone: Mutex<Vec<GoneSlot>>,
     /// What each lease's lane took so far (ADR-0049 point 2). Locked after
     /// `leases` where both are.
     runs: Mutex<crate::runs::Runs>,
@@ -489,6 +529,8 @@ impl Inner {
             stack_file: None,
             slot: Some(slot.to_string()),
             kept: None,
+            kept_gone: None,
+            keeps: None,
             warm: false,
             gpus: Vec::new(),
         });
@@ -523,8 +565,41 @@ impl Inner {
         }
     }
 
+    /// Remember that the data kept in `slot` went, and why (#735).
+    fn note_gone(&self, slot: &str, why: &str) {
+        let keep_for = self.keep().0.as_secs();
+        let mut gone = self.gone.lock().unwrap();
+        remember_gone(
+            &mut gone,
+            slot,
+            KeptGone {
+                at: crate::store::now(),
+                why: why.to_string(),
+            },
+            keep_for,
+        );
+        self.save_gone(&gone);
+    }
+
+    /// Written next to it and renamed into place, as `slot.json`.
+    fn save_gone(&self, gone: &[GoneSlot]) {
+        let path = self.root.join(GONE_FILE);
+        let tmp = self.root.join(format!(
+            "{GONE_FILE}.{}.tmp",
+            crate::coordinator::random_hex(4)
+        ));
+        let written = std::fs::write(&tmp, serde_json::to_vec_pretty(gone).unwrap_or_default())
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
     /// Remove slot `slot` and what it holds, unless a lease uses it.
-    fn purge_slot(&self, slot: &str, info: &SlotInfo, why: &str) -> bool {
+    /// `remember`: the node removes it by its own rule, and tells the lane's
+    /// next lease so (#735); not what its owner asked for, nor a member's
+    /// the pool no longer lists.
+    fn purge_slot(&self, slot: &str, info: &SlotInfo, why: &str, remember: bool) -> bool {
         {
             // Under the leases' lock: a lease of the lane admitted meanwhile
             // would get a directory that is being removed (`admit` checks).
@@ -552,6 +627,9 @@ impl Inner {
         }
         remove_built_images(slot);
         self.volume_use.lock().unwrap().remove(slot);
+        if remember {
+            self.note_gone(slot, why);
+        }
         self.slot_purging.lock().unwrap().remove(slot);
         self.slot_done(slot);
         true
@@ -610,7 +688,12 @@ impl Inner {
             if devstack_proc::disk_free(&self.root).is_none_or(|f| f >= want) {
                 return;
             }
-            self.purge_slot(&slot, &info, "a lane starting here needs its room on disk");
+            self.purge_slot(
+                &slot,
+                &info,
+                "a lane starting here needs its room on disk",
+                true,
+            );
         }
     }
 
@@ -698,8 +781,6 @@ impl Inner {
             )
     }
 
-    /// Kept lanes past their time go, and the least recently used of a
-    /// member over its room (ADR-0038 point 3).
     /// What slot `slot` takes: its directory, and its volumes as the last
     /// sweep counted them.
     fn slot_bytes(&self, slot: &str) -> u64 {
@@ -713,6 +794,9 @@ impl Inner {
                 .unwrap_or(0)
     }
 
+    /// Kept lanes past their time go, and the least recently used of a
+    /// member over its room (ADR-0038 point 3), its last ended one within
+    /// its need not (#735, [`over_room`]).
     fn sweep_slots(&self) {
         let (keep_for, room) = self.keep();
         let now = crate::store::now();
@@ -769,7 +853,15 @@ impl Inner {
                 continue;
             }
             if now.saturating_sub(info.used) >= keep_for.as_secs() {
-                self.purge_slot(&slot, &info, "kept for as long as this node keeps lanes");
+                self.purge_slot(
+                    &slot,
+                    &info,
+                    &format!(
+                        "kept for as long as this node keeps a stopped lane ({} h)",
+                        keep_for.as_secs() / 3600
+                    ),
+                    true,
+                );
                 continue;
             }
             let bytes = self.slot_bytes(&slot);
@@ -789,7 +881,7 @@ impl Inner {
         for member in stored.keys() {
             by_member.entry(member.clone()).or_default();
         }
-        for (member, mut slots) in by_member {
+        for (member, slots) in by_member {
             let mut entries = stored.remove(&member).unwrap_or_default();
             let mut total: u64 =
                 slots.iter().map(|s| s.2).sum::<u64>() + entries.iter().map(|e| e.3).sum::<u64>();
@@ -810,20 +902,13 @@ impl Inner {
                     total = total.saturating_sub(bytes);
                 }
             }
-            // The least recently used first.
-            slots.sort_by_key(|s| s.1.used);
-            for (slot, info, bytes) in slots {
-                if total <= room {
-                    break;
-                }
-                if self.purge_slot(
-                    &slot,
-                    &info,
-                    "the member's kept lanes take more than this node keeps",
-                ) {
-                    total = total.saturating_sub(bytes);
-                }
-            }
+            let why = format!(
+                "the member's kept lanes take more than this node keeps ({})",
+                crate::coordinator::gib(room)
+            );
+            over_room(slots, total, room, |slot, info| {
+                self.purge_slot(slot, info, &why, true)
+            });
         }
     }
 
@@ -1165,7 +1250,7 @@ impl Inner {
             .collect();
         for (slot, info) in self.kept() {
             if !approved.contains(&info.member) {
-                self.purge_slot(&slot, &info, "the pool no longer lists its member");
+                self.purge_slot(&slot, &info, "the pool no longer lists its member", false);
             }
         }
         for (dir, member) in self.prepare_stores() {
@@ -1431,6 +1516,7 @@ impl Inner {
                                 repo: l.repo.clone(),
                                 lane: l.lane.clone(),
                                 used: crate::store::now(),
+                                need: Some(l.need.disk_lane).filter(|n| *n > 0),
                             },
                         );
                     } else {
@@ -1618,7 +1704,7 @@ async fn slots_purge(
             std::thread::sleep(Duration::from_millis(250));
         }
         if let Some((_, info)) = s2.kept().into_iter().find(|(name, _)| *name == slot) {
-            s2.purge_slot(&slot, &info, "its owner asked");
+            s2.purge_slot(&slot, &info, "its owner asked", false);
         }
     })
     .await
@@ -1811,6 +1897,8 @@ async fn admit(
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    // Read before the leases are locked: it locks the policies.
+    let (keep_for, keeps) = s.keep();
     let mut l = NodeLease {
         id: lease.id,
         member: who,
@@ -1825,6 +1913,8 @@ async fn admit(
         stack_file: None,
         slot: Some(slot.clone()),
         kept,
+        kept_gone: None,
+        keeps: Some(keeps),
         warm: lease.warm,
         gpus: Vec::new(),
     };
@@ -1913,8 +2003,19 @@ async fn admit(
             repo: l.repo.clone(),
             lane: l.lane.clone(),
             used: now,
+            need: Some(l.need.disk_lane).filter(|n| *n > 0),
         },
     );
+    // A fresh start whose kept data the node removed: told when and why,
+    // once (#735).
+    if l.kept.is_none() {
+        let mut gone = s.gone.lock().unwrap();
+        let before = gone.len();
+        l.kept_gone = forget_gone(&mut gone, &slot, now, keep_for.as_secs());
+        if gone.len() != before {
+            s.save_gone(&gone);
+        }
+    }
     leases.insert(l.id.clone(), l.clone());
     s.save(&leases);
     s.runs.lock().unwrap().begin(&l.id, &l.repo);
@@ -3726,6 +3827,63 @@ fn lease_grace(grace: Duration, warm: bool) -> Duration {
     if warm { grace.min(GRACE_WARM) } else { grace }
 }
 
+/// Where a node remembers the kept lanes it removed (#735).
+const GONE_FILE: &str = "kept-gone.json";
+
+/// Of a member's kept lanes (slot, what it says, bytes) over `room`, with
+/// `total` bytes in all (its store's included), the least recently used go
+/// first until it fits; never the most recently ended one while its slot
+/// is within the disk need it was admitted with (#735): the node made that
+/// room for it at its start. Beyond that need it goes as the others do.
+/// `purge` removes one, `false` when it could not (a lease took it).
+fn over_room(
+    mut slots: Vec<(String, SlotInfo, u64)>,
+    mut total: u64,
+    room: u64,
+    mut purge: impl FnMut(&str, &SlotInfo) -> bool,
+) {
+    let last = slots
+        .iter()
+        .max_by_key(|s| s.1.used)
+        .filter(|s| s.1.need.is_some_and(|need| s.2 <= need))
+        .map(|s| s.0.clone());
+    slots.sort_by_key(|s| s.1.used);
+    for (slot, info, bytes) in slots {
+        if total <= room {
+            break;
+        }
+        if last.as_deref() == Some(slot.as_str()) {
+            continue;
+        }
+        if purge(&slot, &info) {
+            total = total.saturating_sub(bytes);
+        }
+    }
+}
+
+/// `gone` with `slot`'s removal noted, those older than `keep_for`
+/// seconds forgotten, and at most [`GONE_MAX`] of them, the newest.
+fn remember_gone(gone: &mut Vec<GoneSlot>, slot: &str, g: KeptGone, keep_for: u64) {
+    let now = g.at;
+    gone.retain(|x| x.slot != slot && now.saturating_sub(x.gone.at) < keep_for);
+    gone.push(GoneSlot {
+        slot: slot.to_string(),
+        gone: g,
+    });
+    if gone.len() > GONE_MAX {
+        gone.sort_by_key(|x| std::cmp::Reverse(x.gone.at));
+        gone.truncate(GONE_MAX);
+    }
+}
+
+/// What `gone` says of `slot` at `now`, taken out of it; those older than
+/// `keep_for` seconds are forgotten.
+fn forget_gone(gone: &mut Vec<GoneSlot>, slot: &str, now: u64, keep_for: u64) -> Option<KeptGone> {
+    gone.retain(|x| now.saturating_sub(x.gone.at) < keep_for);
+    let i = gone.iter().position(|x| x.slot == slot)?;
+    Some(gone.remove(i).gone)
+}
+
 /// The leases whose lane container runs, by its label; `None` when Docker
 /// does not answer.
 fn running_lanes() -> Option<HashSet<String>> {
@@ -4099,6 +4257,20 @@ async fn background(s: Shared) {
         // its end, and `leases` is locked there (`runs` after `leases`).
         let runs = s.runs.lock().unwrap().report();
         let disk_room = s.disk_room();
+        // Each slot with its size, and a stopped one with until when it is
+        // kept (#735): what placement says of it.
+        let (keep_for, keeps) = s.keep();
+        let slots: Vec<crate::coordinator::SlotRef> = s
+            .kept()
+            .into_iter()
+            .map(|(slot, i)| crate::coordinator::SlotRef {
+                bytes: s.slot_use.lock().unwrap().get(&slot).copied(),
+                until: (!s.in_use(&slot)).then(|| i.used.saturating_add(keep_for.as_secs())),
+                member: i.member,
+                repo: i.repo,
+                lane: i.lane,
+            })
+            .collect();
         let report = Report {
             total: Some(total),
             used: Some(used),
@@ -4112,15 +4284,8 @@ async fn background(s: Shared) {
             kept: *s.kept_use.lock().unwrap(),
             update: s.update.lock().unwrap().clone(),
             no_update: s.no_update(),
-            slots: s
-                .kept()
-                .into_iter()
-                .map(|(_, i)| crate::coordinator::SlotRef {
-                    member: i.member,
-                    repo: i.repo,
-                    lane: i.lane,
-                })
-                .collect(),
+            slots,
+            keeps: Some(keeps),
             disk_free: devstack_proc::disk_free(&s.root),
             disk_room,
             runs,
@@ -4209,7 +4374,7 @@ async fn background(s: Shared) {
             let s2 = s.clone();
             std::thread::spawn(move || {
                 for (slot, info) in s2.kept() {
-                    s2.purge_slot(&slot, &info, "an admin of the pool asked");
+                    s2.purge_slot(&slot, &info, "an admin of the pool asked", true);
                 }
             });
         }
@@ -4328,6 +4493,11 @@ pub async fn serve(
     // go with the first sweep (`sweep_orphans`).
     let local_policy = local_policy(&root)?;
     let secret = node_secret(&root)?;
+    // A file it cannot read is only what it told nobody yet (#735).
+    let gone = crate::kept::read::<Vec<GoneSlot>>(&root.join(GONE_FILE)).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        Vec::new()
+    });
     let s = Arc::new(Inner {
         local,
         me: m.id,
@@ -4354,6 +4524,7 @@ pub async fn serve(
         kept_use: Mutex::new(None),
         volume_use: Mutex::new(HashMap::new()),
         slot_use: Mutex::new(HashMap::new()),
+        gone: Mutex::new(gone),
         runs: Mutex::new(crate::runs::Runs::default()),
         views_ok: Mutex::new(HashMap::new()),
         refused: Mutex::new(None),
@@ -4623,9 +4794,131 @@ mod tests {
             stack_file: started.then(|| "devstack.toml".to_string()),
             slot: Some(id.to_string()),
             kept: None,
+            kept_gone: None,
+            keeps: None,
             warm: false,
             gpus: Vec::new(),
         }
+    }
+
+    /// What the cap removes of a member's kept lanes (#735): `(slot, used,
+    /// need in GiB, GiB)`, with a store of `store` GiB, under `room` GiB.
+    fn evicted(slots: &[(&str, u64, Option<u64>, u64)], store: u64, room: u64) -> Vec<String> {
+        const GIB: u64 = 1 << 30;
+        let slots: Vec<(String, SlotInfo, u64)> = slots
+            .iter()
+            .map(|(slot, used, need, gib)| {
+                (
+                    slot.to_string(),
+                    SlotInfo {
+                        member: "m".into(),
+                        repo: "r".into(),
+                        lane: slot.to_string(),
+                        used: *used,
+                        need: need.map(|n| n * GIB),
+                    },
+                    gib * GIB,
+                )
+            })
+            .collect();
+        let total = slots.iter().map(|s| s.2).sum::<u64>() + store * GIB;
+        let mut gone = Vec::new();
+        over_room(slots, total, room * GIB, |slot, _| {
+            gone.push(slot.to_string());
+            true
+        });
+        gone
+    }
+
+    #[test]
+    fn the_last_ended_lane_within_its_need_outlasts_the_cap() {
+        // #735: one lane, over the 20 GiB cap alone, within the 30 GiB its
+        // lease was admitted with: kept.
+        assert!(evicted(&[("job", 100, Some(30), 25)], 0, 20).is_empty());
+        // Beyond its need: the cap holds for it as for any.
+        assert_eq!(evicted(&[("job", 100, Some(30), 31)], 0, 20), ["job"]);
+        // Without a need (an older agent's slot): no exemption.
+        assert_eq!(evicted(&[("job", 100, None, 25)], 0, 20), ["job"]);
+        // An older kept lane goes before it, the oldest first, and only as
+        // many as the room asks.
+        assert_eq!(
+            evicted(
+                &[
+                    ("job", 100, Some(30), 19),
+                    ("b", 50, None, 2),
+                    ("a", 10, None, 3)
+                ],
+                0,
+                20
+            ),
+            ["a", "b"]
+        );
+        assert_eq!(
+            evicted(
+                &[
+                    ("job", 100, Some(30), 15),
+                    ("b", 50, None, 2),
+                    ("a", 10, None, 4)
+                ],
+                0,
+                20
+            ),
+            ["a"]
+        );
+        // Only the most recently ended one: an older lane within its need
+        // goes as before.
+        assert_eq!(
+            evicted(
+                &[("job", 100, Some(30), 12), ("old", 10, Some(30), 12)],
+                0,
+                20
+            ),
+            ["old"]
+        );
+    }
+
+    #[test]
+    fn a_removed_kept_lane_is_told_once_and_forgotten_in_time() {
+        let at = |at: u64, why: &str| KeptGone {
+            at,
+            why: why.into(),
+        };
+        let mut gone = Vec::new();
+        remember_gone(&mut gone, "s1", at(100, "the cap"), 3600);
+        remember_gone(&mut gone, "s2", at(200, "its time"), 3600);
+        // The same slot again: the newer removal counts.
+        remember_gone(&mut gone, "s1", at(300, "a lane's room"), 3600);
+        assert_eq!(gone.len(), 2);
+        assert_eq!(
+            forget_gone(&mut gone, "s1", 400, 3600),
+            Some(at(300, "a lane's room"))
+        );
+        // Told once.
+        assert_eq!(forget_gone(&mut gone, "s1", 400, 3600), None);
+        // Past the time a stopped lane is kept: forgotten.
+        assert_eq!(forget_gone(&mut gone, "s2", 200 + 3600, 3600), None);
+        assert!(gone.is_empty());
+        // Bounded: the newest stay.
+        for i in 0..GONE_MAX as u64 + 10 {
+            remember_gone(&mut gone, &format!("s{i}"), at(1000 + i, "the cap"), 3600);
+        }
+        assert_eq!(gone.len(), GONE_MAX);
+        assert_eq!(forget_gone(&mut gone, "s0", 2000, 3600), None);
+        assert!(forget_gone(&mut gone, &format!("s{}", GONE_MAX + 9), 2000, 3600).is_some());
+        // As kept on disk: the slot beside when and why.
+        let v = serde_json::to_value(GoneSlot {
+            slot: "s".into(),
+            gone: at(5, "w"),
+        })
+        .unwrap();
+        assert_eq!(v, serde_json::json!({"slot": "s", "at": 5, "why": "w"}));
+    }
+
+    #[test]
+    fn a_slot_of_an_older_agent_has_no_need() {
+        let i: SlotInfo =
+            serde_json::from_str(r#"{"member":"m","repo":"r","lane":"l","used":1}"#).unwrap();
+        assert_eq!(i.need, None);
     }
 
     #[test]

@@ -492,7 +492,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "up",
-            "Start the stack: the daemon if needed, the infrastructure, then every autostart service, building what is not built yet. Waits until all are ready or one fails. Acts on the tree this MCP server was started in, not on one the client moved to later: started in a worktree, its lane (with `on`, on a node of the pool, ADR-0025); started in the main working tree, the main stack, even after the client entered a worktree: start that worktree's lane with `lane_start <lane>`. POST /v1/up.",
+            "Start the stack: the daemon if needed, the infrastructure, then every autostart service, building what is not built yet. Waits until all are ready or one fails. Acts on the tree this MCP server was started in, not on one the client moved to later: started in a worktree, its lane (with `on`, on a node of the pool, ADR-0025); started in the main working tree, the main stack, even after the client entered a worktree: start that worktree's lane with `lane_start <lane>`. On a node the answer says once how long the lane outlives this machine's daemon (its lease's grace: a long job ends with a laptop that sleeps longer), that it starts from nothing when the node removed its kept data (when and why), and when its disk need is above what the node keeps of it stopped. POST /v1/up.",
             json!({
                 "timeout_s": { "type": "integer", "minimum": 1, "description": "Give up waiting after this many seconds in all (default 600): starting Docker (up to 180 s) and the daemon (up to 120 s) count too, and are waited for to the end; the stack keeps starting" },
                 "on": { "type": "string", "description": "In a worktree only. Where it runs (ADR-0025): a node of the pool (its name or member id), `pool` for the coordinator to choose (warm first), `<pool>:<node>` in another pool, `local` for this machine. Without it: where this machine starts lanes by default (`devstack pool default-on`; `local` unless the user set it). The worktree's files go to that machine: unless the default says so, ask the user before starting elsewhere; `placement` shows where it could go" },
@@ -602,7 +602,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "placement",
-            "Where a lane could start before starting it (ADR-0025, ADR-0026 point 3): this machine's free CPU and memory, and for each joined pool every node with its free and used CPU and memory, free disk, lanes running, devstack version, and the coordinator's rank and reason (`keeps this lane's data`, `the repository ran there`, `free capacity`, or why it cannot take it); and where lanes start without `on` (`default_on`). Read only. Choose `on` from it, or `pool` to let the coordinator decide. The coordinator's GET /v1/placement and /v1/nodes, with this member's certificate.",
+            "Where a lane could start before starting it (ADR-0025, ADR-0026 point 3): this machine's free CPU and memory, and for each joined pool every node with its free and used CPU and memory, free disk, lanes running, devstack version, and the coordinator's rank and reason (`keeps this lane's data` with its size and until when, `the repository ran there`, `free capacity`, or why it cannot take it; and when the lane's disk need is above what the node keeps of a stopped lane); and where lanes start without `on` (`default_on`). Read only. Choose `on` from it, or `pool` to let the coordinator decide. The coordinator's GET /v1/placement and /v1/nodes, with this member's certificate.",
             json!({
                 "lane": { "type": "string", "description": "The lane's name (see `lanes`)" },
                 "profile": { "type": "string", "description": "As it would start with this profile of the stack file (its `need`, GPUs included); without it, the profile the lane runs with" },
@@ -958,17 +958,17 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
                 // A start on a node is followed within the same timeout.
                 let name =
                     c.join_lane(wt, false, false, on, profile, gpus, Some(left()), |_| {})?;
-                // Its node runs another devstack (ADR-0031 point 8): said
-                // with the outcome.
+                // Its node runs another devstack (ADR-0031 point 8), and
+                // what its start there says once (#735): with the outcome.
                 if on.is_some()
-                    && let Some(w) = c
-                        .call_raw("GET", "/v1/lanes", None)
-                        .ok()
-                        .and_then(|(_, body)| serde_json::from_str::<Vec<Value>>(&body).ok())
-                        .and_then(|ls| ls.into_iter().find(|l| l["name"] == name.as_str()))
-                        .and_then(|l| l["node_warning"].as_str().map(str::to_string))
+                    && let Some(l) = client::lane_view(&c, &name)
                 {
-                    notes.push_str(&format!("warning: {w}\n"));
+                    if let Some(w) = l["node_warning"].as_str() {
+                        notes.push_str(&format!("warning: {w}\n"));
+                    }
+                    for n in client::start_note_lines(&l) {
+                        notes.push_str(&format!("{n}\n"));
+                    }
                 }
             }
             match client::start_and_wait(
@@ -1093,6 +1093,9 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
             let mut notes = format!("lane `{}` started\n", started.name);
             if let Some(w) = &started.warning {
                 notes.push_str(&format!("warning: {w}\n"));
+            }
+            for n in &started.notes {
+                notes.push_str(&format!("{n}\n"));
             }
             match client::start_and_wait(
                 &started.client,

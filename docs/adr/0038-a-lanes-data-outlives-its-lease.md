@@ -1,6 +1,6 @@
 # ADR-0038: A lane's mirror and data outlive its lease on a node, for a while, and can be pruned
 
-- **Status:** Accepted (2026-10-19); noted 2026-10-26 (a member's store of [ADR-0062](0062-what-prepare-makes-is-kept-in-a-store-per-machine-and-repository-keyed-by-its-inputs.md) counts towards point 3's cap); point 5 amended 2026-12-10 (local prune by a ledger of the lanes' Compose projects, also without a daemon)
+- **Status:** Accepted (2026-10-19); noted 2026-10-26 (a member's store of [ADR-0062](0062-what-prepare-makes-is-kept-in-a-store-per-machine-and-repository-keyed-by-its-inputs.md) counts towards point 3's cap); point 5 amended 2026-12-10 (local prune by a ledger of the lanes' Compose projects, also without a daemon); point 3 amended 2026-12-15 by [ADR-0133](0133-a-lanes-last-kept-data-outlasts-the-cap-and-its-loss-is-said.md) (the member's most recently stopped lane within its disk need outlasts the cap; a slot the node removes by itself is said at the lane's next start)
 - **Date:** 2026-10-19
 - **Deciders:** project owner
 - **Related:** [#99](https://github.com/nuetzliches/devstack/issues/99), [ADR-0025](0025-a-lane-can-run-on-another-node.md) (points 5 and 7 amended here), [ADR-0026](0026-placement-by-the-requester-admission-by-the-node.md), [ADR-0029](0029-source-sync-and-port-forwarding-for-remote-lanes.md) (point 2 and its Consequences), [ADR-0030](0030-each-lane-has-its-own-infrastructure.md), [ADR-0032](0032-the-pool-is-administered-in-the-dashboard.md), [ADR-0033](0033-a-node-decides-what-runs-on-it.md), [ADR-0034](0034-a-machine-can-belong-to-several-pools.md)
@@ -66,7 +66,10 @@ new one just sent.
    its policy: a retention time (default 7 days on a dedicated node, 24 hours
    on one that is not) and a disk cap per member over blobs, mirrors and
    volumes. Over the cap, the least recently used slot of that member goes
-   first. A node purges at once:
+   first. (*Amended 2026-12-15 by
+   [ADR-0133](0133-a-lanes-last-kept-data-outlasts-the-cap-and-its-loss-is-said.md):*
+   the member's most recently stopped slot stays over the cap while it is
+   within the disk need its lease was admitted with.) A node purges at once:
    - every slot of a member the coordinator no longer lists (the promise
      ADR-0029 made: never kept after the key is removed);
    - everything an owner reclaims (ADR-0026);
