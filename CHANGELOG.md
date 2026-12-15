@@ -35,6 +35,20 @@ and listed with their assets on the
   exemption needs the node on this release; what a start says needs the
   node and the requester on it, what placement says the node and the
   coordinator (an older one of either behaves as before).
+- **A build after a discarded one no longer publishes the old code under
+  the new build id (#736).** When a source changed while a native service
+  built, the build was discarded (`build_discarded`) and run again, but its
+  outputs stayed in the build's copy of the tree, newer than the changed
+  source; an incremental build tool (MSBuild) then compiled nothing, and the
+  old code ran (and went into the node's artifact store) under the id of
+  the new sources. The next build after a discarded one now removes what it
+  wrote first, as after a killed one (#523). `devstack restart --rebuild`
+  now also starts from clean outputs: it removes what the service's earlier
+  builds in that copy wrote (the times of its last 64 builds), never the
+  repository's files nor the directories a `prepare` names in `outputs` or
+  `link`. In a copy built wrong by an earlier release, whose builds' times
+  are not known, `--rebuild` may not reach those outputs: a change to the
+  affected sources, or `devstack lane move --to local`, mends it.
 
 ## [0.60.0] - 2026-12-14
 

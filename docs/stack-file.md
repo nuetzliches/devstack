@@ -441,7 +441,11 @@ What goes into the build id:
 Not in it: ignored files (they are not in the snapshot either), the SDK and
 anything outside the repository. When one of those changed, `devstack restart
 <service> --rebuild` builds again anyway; the build gets the id
-`<inputs>-<n>`. The daemon log says when a build was reused
+`<inputs>-<n>`, and starts from clean outputs: what the service's earlier
+builds wrote in the build's copy of the tree goes first (the repository's
+files and the directories a `prepare` names in `outputs` or `link` stay).
+After a build that was killed or discarded (a source changed while it ran),
+the next build removes what that one wrote in the same way. The daemon log says when a build was reused
 (`build_reused`) or a change was not an input (`candidate_unchanged`).
 
 ### How a change arrives ([ADR-0003](adr/0003-changes-flow-through-candidates.md), [ADR-0010](adr/0010-promotion-mechanism.md))

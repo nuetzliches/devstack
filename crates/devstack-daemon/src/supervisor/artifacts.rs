@@ -198,10 +198,15 @@ impl Supervisor {
         }
         if missing {
             let t0 = Instant::now();
-            let mut running = self
-                .builder
-                .start_as("main", &snap, name, svc, id.clone())
-                .map_err(|e| e.to_string())?;
+            // `--rebuild` starts from what no build of the service wrote: an
+            // incremental build tool keeps nothing an earlier one left (#736).
+            let mut running = if forced {
+                self.builder
+                    .start_forced("main", &snap, name, svc, id.clone())
+            } else {
+                self.builder.start_as("main", &snap, name, svc, id.clone())
+            }
+            .map_err(|e| e.to_string())?;
             drop(snap); // other services may sync while this one builds
             if running.swept > 0 {
                 crate::diag::info(
@@ -211,7 +216,11 @@ impl Supervisor {
                         "service": name,
                         "build_id": id,
                         "files": running.swept,
-                        "why": "the build before it was killed: what it wrote is written again",
+                        "why": if forced {
+                            "a forced build (--rebuild): what earlier builds of the service wrote is written again"
+                        } else {
+                            "the build before it was killed or discarded: what it wrote is written again"
+                        },
                     }),
                 );
             }
