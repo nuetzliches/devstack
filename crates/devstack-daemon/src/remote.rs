@@ -625,6 +625,37 @@ pub struct Leased {
     /// The node or the coordinator runs another devstack than this
     /// machine, or does not say which (ADR-0031 point 8).
     warning: Option<String>,
+    /// The lane starts from nothing: the node removed what it kept of it,
+    /// at that time and for that reason (#735).
+    kept_gone: Option<String>,
+    /// What the start says once (#735): when the lane ends without this
+    /// machine, and that the node keeps less of it stopped than it needs.
+    notes: Vec<StartNote>,
+}
+
+/// A line a lane's start on a node says once (#735): `warn` (its kept
+/// data went, the node keeps less of it than it needs) or `info` (when it
+/// ends without this machine).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StartNote {
+    pub level: &'static str,
+    pub text: String,
+}
+
+impl StartNote {
+    fn warn(text: String) -> Self {
+        Self {
+            level: "warn",
+            text,
+        }
+    }
+
+    fn info(text: String) -> Self {
+        Self {
+            level: "info",
+            text,
+        }
+    }
 }
 
 impl Leased {
@@ -636,6 +667,63 @@ impl Leased {
     /// Whether the node or the coordinator runs another devstack.
     pub fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
+    }
+
+    /// Its data kept on the node went before this start (#735).
+    pub fn kept_gone(&self) -> Option<&str> {
+        self.kept_gone.as_deref()
+    }
+
+    /// What its start says once (#735).
+    pub fn notes(&self) -> &[StartNote] {
+        &self.notes
+    }
+}
+
+/// A lane's fresh start on `node`, whose kept data the node removed (#735).
+fn kept_gone_text(node: &str, g: &devstack_node::node::KeptGone) -> String {
+    format!(
+        "starts from nothing: its kept data on {node} went at {} ({})",
+        devstack_node::coordinator::utc(g.at),
+        g.why
+    )
+}
+
+/// What a start on `node` says once, from the lease it admitted (#735):
+/// how long the lane outlives this machine's daemon (the lease's grace),
+/// and a disk need above what the node keeps of a member's stopped lanes.
+fn start_notes(node: &str, l: &devstack_node::node::NodeLease) -> Vec<StartNote> {
+    let gib = devstack_node::coordinator::gib;
+    let mut notes = Vec::new();
+    let grace = l.expires.saturating_sub(l.admitted);
+    notes.push(StartNote::info(if grace > 0 && !l.warm {
+        format!(
+            "the lane ends on {node} when this machine's devstack daemon is gone for longer than {} (its lease's grace): for a long job, keep this machine awake and its daemon running",
+            minutes(grace)
+        )
+    } else {
+        format!(
+            "the lane ends on {node} when this machine's devstack daemon is gone for longer than its lease's grace: for a long job, keep this machine awake and its daemon running"
+        )
+    }));
+    if let Some(k) = l.keeps.filter(|k| l.need.disk_lane > *k) {
+        notes.push(StartNote::warn(format!(
+            "the lane's disk need ({}) is above what {node} keeps of your stopped lanes ({}): stopped, the node keeps at most {} of it, more only while it is the last lane you stopped there (up to its need)",
+            gib(l.need.disk_lane),
+            gib(k),
+            gib(k)
+        )));
+    }
+    notes
+}
+
+/// Seconds as minutes, or hours from two on (`15 min`, `2 h`).
+fn minutes(secs: u64) -> String {
+    let m = secs.div_ceil(60);
+    if m >= 120 && m.is_multiple_of(60) {
+        format!("{} h", m / 60)
+    } else {
+        format!("{m} min")
     }
 }
 
@@ -955,6 +1043,24 @@ impl RemoteLane {
                 serde_json::json!({ "lane": spec.name, "node": offer.node.name, "used": used }),
             );
         }
+        // Its data kept there went by the node's rule (#735): said, not a
+        // silent fresh start.
+        let kept_gone = admitted
+            .kept_gone
+            .as_ref()
+            .filter(|_| admitted.kept.is_none())
+            .map(|g| {
+                crate::diag::warn(
+                    "remote_lane_kept_gone",
+                    serde_json::json!({ "lane": spec.name, "node": offer.node.name,
+                        "at": g.at, "why": g.why }),
+                );
+                kept_gone_text(&offer.node.name, g)
+            });
+        if let Some(t) = &kept_gone {
+            (spec.step)(1, &format!("lease on {}: {t}", offer.node.name));
+        }
+        let notes = start_notes(&offer.node.name, &admitted);
         // It keeps data there from now on (ADR-0038).
         if let Some(state) = spec.scratch.parent() {
             note_ran_on(state, &pool, &offer.node);
@@ -973,6 +1079,8 @@ impl RemoteLane {
             elsewhere,
             t0,
             warning,
+            kept_gone,
+            notes,
         })
     }
 
@@ -1101,6 +1209,7 @@ impl RemoteLane {
             elsewhere,
             t0,
             warning,
+            ..
         } = leased;
         let mut hashes = HashCache::default();
         let unwritten: Mutex<Option<String>> = Mutex::new(None);
@@ -2596,6 +2705,74 @@ pub fn readiness(view: &serde_json::Value, expected: &[String]) -> Option<Result
 #[cfg(test)]
 mod tests {
     use super::{NodeRef, Release, RemoteState, release_warning, tunnel_error, version};
+
+    /// A lease a node admitted, as its answer says (#735).
+    fn admitted(json: &str) -> devstack_node::node::NodeLease {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_start_says_its_grace_and_a_need_above_what_the_node_keeps() {
+        let gib = 1u64 << 30;
+        let l = admitted(&format!(
+            r#"{{"id":"a","member":"m","repo":"r","lane":"fix","need":{{"cpus":1.0,"memory":1,"disk_lane":{}}},
+                "expires":5900,"admitted":2300,"keeps":{}}}"#,
+            30 * gib,
+            20 * gib
+        ));
+        let n = super::start_notes("n1", &l);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert_eq!(n[0].level, "info");
+        assert!(
+            n[0].text.starts_with(
+                "the lane ends on n1 when this machine's devstack daemon is gone for longer than 60 min"
+            ),
+            "{n:?}"
+        );
+        assert_eq!(n[1].level, "warn");
+        assert!(
+            n[1].text.starts_with(
+                "the lane's disk need (30.0 GiB) is above what n1 keeps of your stopped lanes (20.0 GiB): stopped, the node keeps at most 20.0 GiB of it"
+            ),
+            "{n:?}"
+        );
+        // Within what the node keeps, or a node that does not say: no
+        // warning, the grace all the same.
+        let within = admitted(&format!(
+            r#"{{"id":"a","member":"m","repo":"r","lane":"fix","need":{{"cpus":1.0,"memory":1,"disk_lane":{}}},
+                "expires":2000,"admitted":1100,"keeps":{}}}"#,
+            10 * gib,
+            20 * gib
+        ));
+        let n = super::start_notes("n1", &within);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].text.contains("longer than 15 min"), "{n:?}");
+        let older = admitted(&format!(
+            r#"{{"id":"a","member":"m","repo":"r","lane":"fix","need":{{"cpus":1.0,"memory":1,"disk_lane":{}}},
+                "expires":7200,"admitted":0}}"#,
+            30 * gib
+        ));
+        let n = super::start_notes("n1", &older);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].text.contains("longer than 2 h"), "{n:?}");
+    }
+
+    #[test]
+    fn a_fresh_start_says_when_and_why_its_kept_data_went() {
+        let g = devstack_node::node::KeptGone {
+            at: 1_797_446_400,
+            why: "the member's kept lanes take more than this node keeps (20.0 GiB)".into(),
+        };
+        assert_eq!(
+            super::kept_gone_text("n1", &g),
+            "starts from nothing: its kept data on n1 went at 2026-12-16 18:40 UTC (the member's kept lanes take more than this node keeps (20.0 GiB))"
+        );
+        // An older node does not say: the lease reads without it.
+        let l = admitted(
+            r#"{"id":"a","member":"m","repo":"r","lane":"fix","need":{"cpus":1.0,"memory":1},"expires":1,"admitted":0}"#,
+        );
+        assert_eq!((l.kept_gone, l.keeps), (None, None));
+    }
 
     /// #615: a port the lane forwards but this machine cannot listen on
     /// (something else holds it) marks the member it serves in the lane's

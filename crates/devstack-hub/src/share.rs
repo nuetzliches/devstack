@@ -260,6 +260,7 @@ fn round(
             disk_room: None,
             runs: Vec::new(),
             settling: None,
+            keeps: None,
             leases: Vec::new(),
             total: Some(total),
             used: None,

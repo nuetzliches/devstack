@@ -1275,12 +1275,7 @@ no node of the pool can run this lane: name the Linux image it runs in there in 
             })?;
         // `pool`: the coordinator chose; say which node, and whether it
         // runs another devstack (known once the start is followed).
-        let view = on.and_then(|_| {
-            c.call_raw("GET", "/v1/lanes", None)
-                .ok()
-                .and_then(|(_, body)| serde_json::from_str::<Vec<Value>>(&body).ok())
-                .and_then(|ls| ls.into_iter().find(|l| l["name"] == name.as_str()))
-        });
+        let view = on.and_then(|_| lane_view(&c, &name));
         let placed = on.map(|node| {
             view.as_ref()
                 .and_then(|l| l["node"].as_str().map(str::to_string))
@@ -1288,6 +1283,10 @@ no node of the pool can run this lane: name the Linux image it runs in there in 
         });
         if let Some(w) = view.as_ref().and_then(|l| l["node_warning"].as_str()) {
             eprintln!("warning: {w}");
+        }
+        // Said once at the start (#735).
+        for n in view.as_ref().map(start_note_lines).unwrap_or_default() {
+            eprintln!("{n}");
         }
         match placed.as_deref() {
             Some(node) => println!(
@@ -2229,6 +2228,14 @@ pub fn lane_list(stack_file: &Path) -> Result<()> {
         if let Some(w) = l["node_warning"].as_str() {
             troubles.push(format!("{name}: {w}"));
         }
+        // It started from nothing on its node: its kept data went (#735).
+        for n in l["notices"].as_array().into_iter().flatten() {
+            if n["id"] == "kept_data_gone"
+                && let Some(t) = n["text"].as_str()
+            {
+                troubles.push(format!("{name}: {t}"));
+            }
+        }
         if let Some(t) = not_forwarded_line(&l["not_forwarded"], l["not_forwarded_reason"].as_str())
         {
             troubles.push(format!("{name}: {t}"));
@@ -2587,6 +2594,8 @@ pub struct StartedLane {
     pub name: String,
     pub file: PathBuf,
     pub warning: Option<String>,
+    /// What its start on a node said once (#735), as lines to print.
+    pub notes: Vec<String>,
     /// What its `--profile` asks (its command), checked before it started.
     pub wanted: Option<ProfileStart>,
 }
@@ -2647,20 +2656,46 @@ pub fn start_lane(
         main_file: main_file.clone(),
     };
     let name = c.join_lane(&wt, false, false, on, profile, gpus, within, step)?;
-    let warning = on.and_then(|_| {
-        c.call_raw("GET", "/v1/lanes", None)
-            .ok()
-            .and_then(|(_, body)| serde_json::from_str::<Vec<Value>>(&body).ok())
-            .and_then(|ls| ls.into_iter().find(|l| l["name"] == name.as_str()))
-            .and_then(|l| l["node_warning"].as_str().map(str::to_string))
-    });
+    let view = on.and_then(|_| lane_view(&c, &name));
+    let warning = view
+        .as_ref()
+        .and_then(|l| l["node_warning"].as_str().map(str::to_string));
+    let notes = view.as_ref().map(start_note_lines).unwrap_or_default();
     Ok(StartedLane {
         client: c,
         name,
         file,
         warning,
+        notes,
         wanted,
     })
+}
+
+/// Lane `name` as the daemon lists it.
+pub fn lane_view(c: &Client, name: &str) -> Option<Value> {
+    c.call_raw("GET", "/v1/lanes", None)
+        .ok()
+        .and_then(|(_, body)| serde_json::from_str::<Vec<Value>>(&body).ok())
+        .and_then(|ls| ls.into_iter().find(|l| l["name"] == name))
+}
+
+/// What a lane's start on a node said once (#735), a line each: its kept
+/// data went, its disk need above what the node keeps (`warning:`), when
+/// it ends without this machine's daemon (`note:`).
+pub fn start_note_lines(lane: &Value) -> Vec<String> {
+    lane["start_notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| {
+            let text = n["text"].as_str()?;
+            Some(if n["level"] == "warn" {
+                format!("warning: {text}")
+            } else {
+                format!("note: {text}")
+            })
+        })
+        .collect()
 }
 
 /// `devstack lane start <lane> [--on <node>]`: as `devstack up` in that
@@ -2683,6 +2718,9 @@ pub fn lane_start(
     })?;
     if let Some(w) = &started.warning {
         eprintln!("warning: {w}");
+    }
+    for n in &started.notes {
+        eprintln!("{n}");
     }
     let wanted = started.wanted.as_ref();
     println!("lane `{}` started", started.name);
@@ -4030,6 +4068,24 @@ data: {\"type\":\"line\",\"text\":\"c\"}\n\n";
             { "id": "copy", "level": "warn", "text": "The lane's copy is behind.", "since": 1 }
         ] });
         assert!(status_text(&stack).starts_with("! The lane's copy is behind.\n"));
+    }
+
+    #[test]
+    fn a_start_on_a_node_prints_what_it_said_once() {
+        // #735: warnings as such, the grace as a note; a daemon that does
+        // not say prints nothing.
+        let lane = serde_json::json!({ "name": "fix", "start_notes": [
+            { "level": "warn", "text": "lane `fix` starts from nothing: its kept data on n1 went at 2026-12-16 18:40 UTC (its time)" },
+            { "level": "info", "text": "the lane ends on n1 when this machine's devstack daemon is gone for longer than 15 min" }
+        ] });
+        assert_eq!(
+            start_note_lines(&lane),
+            [
+                "warning: lane `fix` starts from nothing: its kept data on n1 went at 2026-12-16 18:40 UTC (its time)",
+                "note: the lane ends on n1 when this machine's devstack daemon is gone for longer than 15 min"
+            ]
+        );
+        assert!(start_note_lines(&serde_json::json!({ "name": "fix" })).is_empty());
     }
 
     #[test]

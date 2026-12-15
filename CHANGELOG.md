@@ -9,6 +9,33 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- A lane on a node no longer loses its kept data minutes after it stops
+  because it alone is larger than what the node keeps of a member's stopped
+  lanes (`keep_lanes_gib`, 20 GiB by default) (#735, ADR-0133). The
+  member's most recently stopped lane there stays over that cap while its
+  slot is within the disk need its lease was admitted with (the stack
+  file's `[lanes.need] disk` at least); the member's older kept lanes go
+  first, and it still goes when its time (`keep_lanes_hours`) is over or a
+  lane starting there needs the disk. A slot kept by an earlier agent has no
+  need noted and is capped as before. A start whose kept data the node
+  removed by itself says so instead of starting silently: `devstack up --on`
+  prints `warning: lane <name> starts from nothing: its kept data on <node>
+  went at <time> (<reason>)`, and the lane shows the notice
+  `kept_data_gone` in `lane list` and the dashboard. `devstack pool
+  placement` names a kept lane's size and until when it is kept
+  (`keeps this lane's data (14.0 GiB, until 2026-12-16 18:40 UTC)`), and a
+  node that keeps less of a stopped lane than its disk need; `up --on` warns
+  about that at the start. `up --on` also says once how long the lane
+  outlives this machine's daemon (its lease's grace): a long job on a node
+  ends with a laptop that sleeps longer. New optional fields: a node's
+  admitted lease carries `kept_gone` and `keeps`, its report `keeps` and
+  each slot's `bytes` and `until`; `GET /v1/lanes` has `start_notes`. The
+  exemption needs the node on this release; what a start says needs the
+  node and the requester on it, what placement says the node and the
+  coordinator (an older one of either behaves as before).
+
 ## [0.60.0] - 2026-12-14
 
 The pool speaks TLS with a post-quantum key exchange (aws-lc-rs,

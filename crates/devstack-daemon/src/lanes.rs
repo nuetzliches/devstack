@@ -129,6 +129,12 @@ pub struct LaneView {
     /// not be kept here at its stop (ADR-0132).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logs_note: Option<String>,
+    /// Of a lane on a node, while it starts or runs there, what its start
+    /// said once (#735): it started from nothing (its kept data went, when
+    /// and why), when it ends without this machine's daemon (the lease's
+    /// grace), and a disk need above what the node keeps of it stopped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub start_notes: Vec<crate::remote::StartNote>,
 }
 
 /// Of a lane, what the lists show that changes on its own: name, services
@@ -181,6 +187,25 @@ fn missing_notice(path: &Path, since: u128) -> Notice {
             path.display(),
             MISSING_GRACE.as_secs() / 60
         ),
+        since,
+    }
+}
+
+/// What a lane's start on a node said once (#735).
+#[derive(Debug, Clone, Default)]
+struct StartNotes {
+    /// Its lines, for `up --on` to print.
+    notes: Vec<crate::remote::StartNote>,
+    /// It started from nothing: its kept data on the node went.
+    kept_gone: Option<Notice>,
+}
+
+/// The notice of a lane that started from nothing on its node (#735).
+fn kept_gone_notice(text: &str, since: u128) -> Notice {
+    Notice {
+        id: "kept_data_gone".into(),
+        level: NoticeLevel::Warn,
+        text: format!("This lane {text}."),
         since,
     }
 }
@@ -516,6 +541,11 @@ pub struct Lanes {
     /// Of lanes stopped on a node, what of their logs could not be kept
     /// here at the stop (ADR-0132), until the lane starts again.
     logs_notes: Mutex<BTreeMap<String, String>>,
+    /// Of lanes started on a node, what their start said once (#735): the
+    /// lease's grace, a disk need above what the node keeps, and the notice
+    /// that the lane started from nothing (its kept data went), until the
+    /// lane starts again.
+    start_notes: Mutex<BTreeMap<String, StartNotes>>,
     /// Lanes on a node whose stop copies their logs now: still leased and
     /// in `remote` (their reads go to the node), but no start takes them.
     stopping: Mutex<BTreeSet<String>>,
@@ -1291,6 +1321,7 @@ impl Lanes {
             remote: Mutex::new(BTreeMap::new()),
             node_links: Mutex::new(BTreeMap::new()),
             logs_notes: Mutex::new(BTreeMap::new()),
+            start_notes: Mutex::new(BTreeMap::new()),
             stopping: Mutex::new(BTreeSet::new()),
             moves: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(BTreeSet::new()),
@@ -2699,6 +2730,18 @@ impl Lanes {
                     ),
                     (None, _) => (0, services, 0, 0),
                 };
+                // What its start on a node said (#735), while it starts or
+                // runs there.
+                let started = if on_node.is_some() || moves.contains_key(&k.entry.name) {
+                    self.start_notes
+                        .lock()
+                        .unwrap()
+                        .get(&k.entry.name)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    StartNotes::default()
+                };
                 LaneView {
                     name: k.entry.name.clone(),
                     path: k.entry.path.clone(),
@@ -2749,6 +2792,7 @@ impl Lanes {
                             let since = now.saturating_sub(t.elapsed().as_millis());
                             n.push(missing_notice(&k.entry.path, since));
                         }
+                        n.extend(started.kept_gone);
                         n
                     },
                     links: self
@@ -2763,6 +2807,7 @@ impl Lanes {
                     } else {
                         None
                     },
+                    start_notes: started.notes,
                 }
             })
             .collect()
@@ -4114,6 +4159,7 @@ impl Lanes {
             Some(g) => self.gpus.lock().unwrap().insert(name.clone(), g),
             None => self.gpus.lock().unwrap().remove(&name),
         };
+        self.start_notes.lock().unwrap().remove(&name);
         self.begin_move(&name, "start", on, 3);
         // Its ports here are forwarded by its number: not onto a range
         // another stack claims or another process holds (#539).
@@ -4146,6 +4192,25 @@ impl Lanes {
             }
             self.announce();
         }
+        // What the start says once (#735), with the lane until it starts
+        // again: `up --on` prints it, its kept data gone is a notice.
+        self.start_notes.lock().unwrap().insert(
+            name.clone(),
+            StartNotes {
+                notes: leased
+                    .kept_gone()
+                    .map(|t| crate::remote::StartNote {
+                        level: "warn",
+                        text: format!("lane `{name}` {t}"),
+                    })
+                    .into_iter()
+                    .chain(leased.notes().iter().cloned())
+                    .collect(),
+                kept_gone: leased
+                    .kept_gone()
+                    .map(|t| kept_gone_notice(t, crate::state::now_ms())),
+            },
+        );
         let lanes = self.clone();
         let (lane, to) = (name.clone(), on.to_string());
         let spawned = std::thread::Builder::new()
@@ -5444,6 +5509,64 @@ KEY = {{ secret = \"a/b\" }}
         // `lane reset` takes them.
         assert!(lanes.reset("wt").unwrap()[0].removed);
         assert!(!run.exists());
+        main.close();
+    }
+
+    /// #735: what a start on a node said once shows with the lane while it
+    /// starts or runs there, its kept data gone as a notice; not once the
+    /// lane runs nowhere.
+    #[test]
+    fn a_start_on_a_node_says_its_kept_data_went() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = repo_with_worktree(dir.path());
+        let text = "version = 1\n[stack]\nname = \"t\"\n";
+        std::fs::write(repo.join("devstack.toml"), text).unwrap();
+        std::fs::write(wt.join("devstack.toml"), text).unwrap();
+        let state = repo.join(".devstack");
+        let main = Supervisor::new(
+            devstack_config::from_str(text, Path::new("t")).unwrap(),
+            repo.join("devstack.toml"),
+            repo.clone(),
+            state.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let lanes = Lanes::load(
+            state,
+            main.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+            Arc::new("t".into()),
+            0,
+        );
+        let gone =
+            "starts from nothing: its kept data on n1 went at 2026-12-16 18:40 UTC (its time)";
+        lanes.start_notes.lock().unwrap().insert(
+            "wt".into(),
+            StartNotes {
+                notes: vec![crate::remote::StartNote {
+                    level: "warn",
+                    text: format!("lane `wt` {gone}"),
+                }],
+                kept_gone: Some(kept_gone_notice(gone, 1)),
+            },
+        );
+        let view = |lanes: &Lanes| lanes.views().into_iter().find(|v| v.name == "wt").unwrap();
+        // Not started anywhere: old news.
+        let v = view(&lanes);
+        assert!(v.start_notes.is_empty() && v.notices.is_empty(), "{v:?}");
+        // Starting on the node.
+        lanes.begin_move("wt", "start", "n1", 3);
+        let v = view(&lanes);
+        assert_eq!(v.start_notes.len(), 1, "{v:?}");
+        let n = v.notices.iter().find(|n| n.id == "kept_data_gone").unwrap();
+        assert_eq!(n.text, format!("This lane {gone}."));
         main.close();
     }
 
