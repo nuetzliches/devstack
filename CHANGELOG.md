@@ -9,6 +9,16 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- A stopped lane lets go of the HTTP connections its proxy had accepted.
+  They stayed open and answered `503` (``devstack: `web` is stopped``), so a
+  browser that kept its connection to the lane's port was still refused
+  after another lane took that port, while `devstack status` showed the
+  service healthy and a new connection (`curl`) got `200`. Closing a proxy
+  now closes its kept connections; a request in flight is answered first,
+  with `Connection: close`.
+
 ## [0.61.0] - 2026-12-15
 
 A lane on a node keeps its data when it stops, even when it alone is larger
