@@ -181,13 +181,25 @@ fn serve(
             let sh = sh.clone();
             // The upstream connection a login binds to this client's (#569).
             let client = Arc::new(Bound::default());
+            let mut closed = sh.closed.subscribe();
             tokio::spawn(async move {
                 let service =
                     hyper::service::service_fn(move |r| handle(sh.clone(), client.clone(), r));
-                let _ = hyper::server::conn::http1::Builder::new()
+                let conn = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
-                    .with_upgrades()
-                    .await;
+                    .with_upgrades();
+                tokio::pin!(conn);
+                // A closed proxy (a stopped lane) lets go of its kept
+                // connections too: a client would otherwise go on asking
+                // it, and be refused, after another lane took the port. A
+                // request in flight is answered first, with `Connection:
+                // close`; an upgraded connection is the upstream's and
+                // ends with it.
+                tokio::select! {
+                    _ = conn.as_mut() => return,
+                    _ = closed.wait_for(|c| *c) => conn.as_mut().graceful_shutdown(),
+                }
+                let _ = conn.await;
             });
         }
     });
@@ -266,7 +278,8 @@ impl Proxy {
     }
 
     /// Stop listening (the port is free once the listener tasks have ended,
-    /// a moment later); open connections end on their own.
+    /// a moment later), and close the connections it accepted once the
+    /// request on each, if any, is answered.
     pub fn close(&self) {
         self.shared.closed.send_replace(true);
     }
@@ -987,6 +1000,45 @@ mod tests {
         assert_eq!((s, body.as_str()), (200, "a"), "held, then served");
         assert!(t0.elapsed() >= Duration::from_millis(250));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_closed_proxy_lets_go_of_the_connections_it_accepted() {
+        // A browser kept its connection to a stopped lane's port and was
+        // answered 503 on it by that lane, while the next lane on the same
+        // port ran.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = upstream(&rt, "a");
+        let port = free_port();
+        let p = Proxy::bind("web", port, rt.handle()).unwrap();
+        p.set_upstream(Some(Upstream {
+            port: a,
+            build: None,
+        }));
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert_eq!(get(&mut c, "/").2, "a");
+
+        // As `lane stop` leaves it: refusing, then closed.
+        p.set_upstream(None);
+        p.set_waiting(Waiting::Refuse("`web` is stopped".into()));
+        p.close();
+        std::thread::sleep(Duration::from_millis(300));
+
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = write!(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        let mut got = Vec::new();
+        let ended = match c.read_to_end(&mut got) {
+            Ok(_) => true,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        };
+        assert!(
+            ended && !String::from_utf8_lossy(&got).contains("HTTP/1.1 503"),
+            "the connection is closed, not answered: {}",
+            String::from_utf8_lossy(&got)
+        );
     }
 
     #[test]
