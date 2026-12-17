@@ -18,6 +18,14 @@ and listed with their assets on the
   service healthy and a new connection (`curl`) got `200`. Closing a proxy
   now closes its kept connections; a request in flight is answered first,
   with `Connection: close`.
+- A changed build definition (`build`, `output`, `cwd`, `prepare`, `watch`)
+  is built after `down` and `up`. The first start after a daemon start runs
+  the build last promoted (ADR-0016) and makes a candidate only for files
+  that changed since the last daemon synced the tree; with the files as they
+  were, a static service kept serving the output of its old `build` command,
+  healthy, until a `restart`. The start now compares the restored build with
+  the build id the stack file gives, and a difference comes as a candidate
+  (`not yet active: building …` in `devstack status`, then switched in).
 
 ## [0.61.0] - 2026-12-15
 

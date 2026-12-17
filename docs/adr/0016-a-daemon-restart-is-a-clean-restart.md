@@ -117,3 +117,17 @@ Owner's approval 2026-11-18 (review card on the pull request). Built in
 `restorable` (`crates/devstack-daemon/src/supervisor/artifacts.rs`); test
 `without_watch_the_first_start_builds_from_the_tree` in
 `crates/devstack/tests/daemon_lifecycle.rs`.
+
+*Noted 2026-12-17: a changed build definition is a change too.* Point 4's
+candidate came only from files that differ from what the last daemon synced.
+A stack file that changed how a service is built (`build`, `output`, `cwd`,
+`prepare`, `watch`) while its files stayed as they were made none: after a
+merge that changed a static service's `build` and `watch`, `down` and `up`
+restored the build of the old command, and the service served its old
+output, healthy, until a `restart`. `follow_restore` now also compares the
+restored build's id with the build id of the tree under the current stack
+file (a `--rebuild`, `<id>-<n>`, counts as the same inputs); a difference
+comes as a candidate with the path `(build definition)`, which no
+`hold_if_changed` pattern matches. Test
+`a_changed_build_definition_follows_the_restore` in
+`crates/devstack/tests/daemon_lifecycle.rs`.

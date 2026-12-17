@@ -1463,6 +1463,11 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// rescan): what changed is not known.
 pub(crate) const RESCAN: &str = "(rescan)";
 
+/// The path a change carries when the stack file changed how a service is
+/// built (its build id differs) while its files did not: after a restore,
+/// the build last promoted was made by another definition.
+pub(crate) const DEFINITION: &str = "(build definition)";
+
 /// Logs kept per service: the newest starts (plan §11).
 pub const KEEP_RUN_LOGS: usize = 20;
 /// Logs kept per service: the newest builds, and the newest `prepare`s (plan §11).
