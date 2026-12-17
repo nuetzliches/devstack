@@ -1,6 +1,6 @@
 //! The candidate pipeline (ADR-0003) and the promotion gate (ADR-0013).
 
-use super::{DEBOUNCE, Held, RESCAN, STOPPED, SUPERSEDED, Supervisor, first_lines};
+use super::{DEBOUNCE, DEFINITION, Held, RESCAN, STOPPED, SUPERSEDED, Supervisor, first_lines};
 use crate::state::{Candidate, NoticeLevel, Status, now_ms};
 use devstack_config::model::Service;
 use std::collections::{BTreeMap, BTreeSet};
@@ -427,15 +427,24 @@ impl Supervisor {
 
     /// After a restore: what changed in the tree while no daemon watched it
     /// becomes a candidate, as if the watcher had seen it (a promotion gate
-    /// sees those paths too).
-    pub(super) fn follow_restore(self: &Arc<Self>, name: &str, svc: &Service) {
+    /// sees those paths too). So does a changed build definition (`build`,
+    /// `output`, `cwd`, `prepare`, `watch`): the files may be as the last
+    /// daemon left them while the restored build `restored` was made by a
+    /// definition the stack file no longer holds, and only the build id
+    /// tells.
+    pub(super) fn follow_restore(self: &Arc<Self>, name: &str, svc: &Service, restored: &str) {
         let Some(before) = self.opened_manifest.lock().unwrap().clone() else {
             return;
         };
         let Some(watch) = devstack_build::watch_set(&svc.watch).ok().flatten() else {
             return; // without `watch`, edits make no candidates
         };
-        let (me, name) = (Arc::clone(self), name.to_string());
+        let (me, name, svc, restored) = (
+            Arc::clone(self),
+            name.to_string(),
+            svc.clone(),
+            restored.to_string(),
+        );
         let _ = std::thread::Builder::new()
             .name(format!("restored-{name}"))
             .spawn(move || {
@@ -451,16 +460,31 @@ impl Supervisor {
                         .map(|(p, _)| p)
                         .collect();
                     paths.extend(before.files.keys().filter(|p| !now.contains_key(*p)));
-                    paths
+                    let changed: Vec<String> = paths
                         .into_iter()
                         .filter(|p| {
                             !crate::watch::ignored(p)
                                 && (watch.is_match(p.as_str()) || devstack_build::is_build_file(p))
                         })
                         .cloned()
-                        .collect()
+                        .collect();
+                    let tree = devstack_build::build_id(&snap.manifest, &svc).ok();
+                    if changed.is_empty()
+                        && tree
+                            .as_ref()
+                            .is_some_and(|t| !devstack_build::built_from(&restored, t))
+                    {
+                        crate::diag::info(
+                            "restored_definition_changed",
+                            serde_json::json!({ "lane": me.lane, "service": name,
+                                "restored": restored, "tree": tree }),
+                        );
+                        vec![DEFINITION.to_string()]
+                    } else {
+                        changed
+                    }
                 };
-                if !changed.is_empty() {
+                if !changed.is_empty() && changed[0] != DEFINITION {
                     crate::diag::info(
                         "restored_tree_changed",
                         serde_json::json!({ "lane": me.lane, "service": name, "paths": changed }),
@@ -488,9 +512,11 @@ fn hold_reason(svc: &Service, paths: &BTreeSet<String>) -> Option<String> {
             "the file watcher lost events, so whether schema inputs changed is not known".into(),
         );
     }
+    // The marker of a changed definition is no file: a broad glob (`**`)
+    // must not read it as a schema input.
     let hit: Vec<&str> = paths
         .iter()
-        .filter(|x| set.is_match(x.as_str()))
+        .filter(|x| x.as_str() != DEFINITION && set.is_match(x.as_str()))
         .map(String::as_str)
         .collect();
     (!hit.is_empty()).then(|| format!("changes schema inputs ({})", hit.join(", ")))

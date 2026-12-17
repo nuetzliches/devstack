@@ -205,6 +205,16 @@ pub fn build_id(manifest: &Manifest, svc: &Service) -> Result<String> {
     Ok(h.finalize().to_hex()[..16].to_string())
 }
 
+/// The artifact `id` was built from the inputs whose [`build_id`] is
+/// `inputs`: it is that id, or a `--rebuild` of it (`<inputs>-<n>`).
+pub fn built_from(id: &str, inputs: &str) -> bool {
+    id == inputs
+        || id
+            .strip_prefix(inputs)
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The files of `manifest` that go into the build id of `svc`
 /// ([`build_id`]), in the manifest's order.
 pub fn input_files<'m>(
@@ -831,6 +841,17 @@ fn copy_tree(from: &Path, to: &Path, above: &mut Vec<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rebuild_is_built_from_the_same_inputs() {
+        assert!(built_from("5b452acc0e1f2a3b", "5b452acc0e1f2a3b"));
+        assert!(built_from("5b452acc0e1f2a3b-2", "5b452acc0e1f2a3b"));
+        assert!(built_from("5b452acc0e1f2a3b-12", "5b452acc0e1f2a3b"));
+        assert!(!built_from("d7c54bd20e1f2a3b", "5b452acc0e1f2a3b"));
+        assert!(!built_from("5b452acc0e1f2a3b-", "5b452acc0e1f2a3b"));
+        assert!(!built_from("5b452acc0e1f2a3b-x", "5b452acc0e1f2a3b"));
+        assert!(!built_from("5b452acc0e1f2a3bff", "5b452acc0e1f2a3b"));
+    }
 
     /// A link to a directory: a junction on Windows (no privilege needed),
     /// a symbolic link elsewhere.

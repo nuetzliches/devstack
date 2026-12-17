@@ -953,8 +953,8 @@ impl Supervisor {
         };
         self.set_status(name, ready);
         self.spawn_monitor(name.to_string(), svc.clone(), generation);
-        if restored {
-            self.follow_restore(name, svc);
+        if restored && let Some((id, _)) = &artifact {
+            self.follow_restore(name, svc, id);
         }
         Ok(())
     }

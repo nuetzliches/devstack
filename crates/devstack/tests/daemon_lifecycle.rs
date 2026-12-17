@@ -2447,6 +2447,83 @@ fn a_failed_first_start_restores_again() {
     s.ok(&["down"]);
 }
 
+/// A changed build definition comes as a candidate after a restore, like an
+/// edit of the tree: the first start after a daemon start ran the build last
+/// promoted, made with the old `build` and `watch`, and with no file changed
+/// since the last daemon synced the tree nothing followed it.
+#[test]
+fn a_changed_build_definition_follows_the_restore() {
+    if !enabled("DEVSTACK_INTEGRATION") {
+        eprintln!("skipped: set DEVSTACK_INTEGRATION=1");
+        return;
+    }
+    let s = Stack::new(false);
+    let file = |build: &str, watch: &str| {
+        format!(
+            "version = 1\n[stack]\nname = \"definition\"\n[services.app]\nbuild = \"{build}\"\noutput = \"src/Site\"\nwatch = [{watch}]\nrun = \"{}\"\nproxy = false\n",
+            runs_for(600)
+        )
+    };
+    std::fs::write(s.file(), file("git --version", "\"src/Site/**\"")).unwrap();
+    let running = |what: &str| {
+        assert!(
+            wait_for(
+                || s.state("app") == "running" && !s.build_of("app").is_empty(),
+                Duration::from_secs(60)
+            ),
+            "{what}\n{}",
+            s.diag()
+        );
+        s.build_of("app")
+    };
+    s.ok(&["up"]);
+    running("the first build runs");
+    // A `--rebuild` (`<id>-2`) has the inputs of the tree: not a change.
+    s.ok(&["restart", "app", "--rebuild"]);
+    assert!(
+        wait_for(
+            || s.build_of("app").ends_with("-2") && s.state("app") == "running",
+            Duration::from_secs(60)
+        ),
+        "{}",
+        s.diag()
+    );
+    let first = s.build_of("app");
+    s.ok(&["down"]);
+
+    s.ok(&["up"]);
+    assert_eq!(running("restored"), first, "{}", s.diag());
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        s.build_of("app"),
+        first,
+        "an unchanged definition makes no candidate\n{}",
+        s.diag()
+    );
+    assert!(
+        !s.daemon_log().contains("restored_definition_changed"),
+        "{}",
+        s.diag()
+    );
+    s.ok(&["down"]);
+
+    // The tree stays as it is; only how the service is built changes.
+    std::fs::write(s.file(), file("git version", "\"src/Site/**\", \"src/**\"")).unwrap();
+    s.ok(&["up"]);
+    assert!(
+        wait_for(
+            || {
+                let b = s.build_of("app");
+                !b.is_empty() && b != first && s.state("app") == "running"
+            },
+            Duration::from_secs(60)
+        ),
+        "the changed definition arrives as a candidate\n{}",
+        s.diag()
+    );
+    s.ok(&["down"]);
+}
+
 /// Without `watch` no change comes as a candidate, so the first start after a
 /// daemon start builds from the tree instead of restoring (#562): an edit made
 /// while down is in the build `up` starts, and an unchanged tree reuses the
