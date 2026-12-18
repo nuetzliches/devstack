@@ -163,6 +163,9 @@ pub struct Supervisor {
     /// the same job do not run it twice for one change.
     reruns: BTreeMap<String, Mutex<()>>,
     snapshot: Mutex<Snapshot>,
+    /// Starts from a lane's copy under way, from the sync before `prepare`
+    /// until the process is `starting` ([`Supervisor::copy_start`], #736).
+    copy_starts: std::sync::atomic::AtomicUsize,
     infra: Mutex<InfraCache>,
     /// In a lane on a node: each published container on its loopback port
     /// (the one it has on the developer's machine), by that port.
@@ -575,6 +578,7 @@ impl Supervisor {
             secret_helper: Default::default(),
             reruns,
             snapshot: Mutex::new(snapshot),
+            copy_starts: Default::default(),
             infra: Mutex::new(InfraCache::default()),
             loopback: Mutex::new(BTreeMap::new()),
             persisted: Mutex::new(Persisted {

@@ -876,6 +876,9 @@ impl Supervisor {
                 self.set_front(name, crate::tcpfwd::FrontState::Refuse);
             }
         };
+        // From the copy's sync before `prepare` until the process is
+        // `starting`, a change reaches the copy (#736).
+        let from_copy = (artifact.is_none() && self.runs_from_copy()).then(|| self.copy_start());
         let mut inst = match self.launch(name, svc, artifact.as_ref(), port, true, &cancel) {
             Ok(i) => i,
             Err(e) => {
@@ -893,6 +896,7 @@ impl Supervisor {
             v.instance_port = inst.port;
         }
         self.set_status(name, Status::Starting);
+        drop(from_copy);
         // A job runs from here until it ends (#544): `starting` for its
         // whole run read as stuck.
         if svc.kind == Kind::Job {

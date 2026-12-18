@@ -11,6 +11,13 @@ and listed with their assets on the
 
 ### Fixed
 
+- A save made while a lane's dev server prepares its start reaches it (#736).
+  A start from the lane's copy syncs the copy, runs `prepare` (`npm ci`, a
+  minute for a large tree) and only then starts the process; a change that
+  reached the worktree in that time was left out of the copy, and nothing
+  brought it there later: the dev server served the code of before until the
+  next save or a `restart`, on a node as well as here. A start under way now
+  takes changes into the copy from its sync on, as a running dev server does.
 - A stopped lane lets go of the HTTP connections its proxy had accepted.
   They stayed open and answered `503` (``devstack: `web` is stopped``), so a
   browser that kept its connection to the lane's port was still refused
