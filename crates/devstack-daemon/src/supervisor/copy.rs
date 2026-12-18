@@ -1078,10 +1078,24 @@ impl Supervisor {
         );
     }
 
-    /// Whether a process runs from the copy (not from an artifact): only
-    /// then does a change in the worktree go into it at once.
+    /// Whether a process runs from the copy (not from an artifact), or a
+    /// start from it is under way: only then does a change in the worktree
+    /// go into it at once.
     fn runs_something_from_copy(&self) -> bool {
-        self.slots.lock().unwrap().values().any(from_tree)
+        self.copy_starts.load(std::sync::atomic::Ordering::SeqCst) > 0
+            || self.slots.lock().unwrap().values().any(from_tree)
+    }
+
+    /// A start from the copy, under way until the guard goes (#736). It
+    /// syncs the copy, prepares it (`npm ci`, a minute for a large tree) and
+    /// only then is its process `starting`: a change in that time goes into
+    /// the copy as for what runs from it, or the start runs the code of
+    /// before until the next change. Its status says nothing of it
+    /// (`stopped` until `starting`), so the gate cannot read it from there.
+    pub(super) fn copy_start(&self) -> CopyStart<'_> {
+        self.copy_starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CopyStart(&self.copy_starts)
     }
 
     /// Something changed in a lane's worktree: bring the copy its dev servers
@@ -1116,6 +1130,15 @@ impl Supervisor {
                 }
             }
         });
+    }
+}
+
+/// A start from a lane's copy under way ([`Supervisor::copy_start`]).
+pub(super) struct CopyStart<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for CopyStart<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2026,6 +2049,14 @@ mod tests {
         let stack = "version = 1\n[stack]\nname = \"t\"\n[services.web]\nkind = \"devserver\"\nrun = \"x\"\nport = 4200\n[services.api]\nrun = \"x\"\nport = 5000\nbuild = \"x\"\noutput = \"out\"\nwatch = [\"src/**\"]\n";
         let sup = warm_repo(d.path(), stack, &[("app.js", "1")], &rt);
         assert!(!sup.runs_something_from_copy(), "nothing runs");
+        // #736: a start syncing and preparing the copy, still `stopped`.
+        let start = sup.copy_start();
+        assert!(
+            sup.runs_something_from_copy(),
+            "a save while a start prepared the copy did not reach it"
+        );
+        drop(start);
+        assert!(!sup.runs_something_from_copy(), "the start is over");
         // A built service runs from its artifact, not from the copy.
         sup.slots
             .lock()
@@ -2040,6 +2071,60 @@ mod tests {
         assert!(
             sup.runs_something_from_copy(),
             "a dev server in its first start did not take the worktree's changes"
+        );
+    }
+
+    // #736: a start from a lane's copy syncs it, then prepares it (`npm ci`,
+    // a minute for a large tree) and only then is `starting`. A save that
+    // reached the worktree meanwhile has to reach the copy too: nothing else
+    // brings it there, and the dev server builds the code of before until the
+    // next save or a restart. Windows only: a process started by a unit test.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_while_a_start_prepares_the_copy_reaches_it() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let stack = "version = 1\n[stack]\nname = \"t\"\n[services.web]\nrun = 'ping -n 30 127.0.0.1 > NUL'\nprepare = { run = 'echo x> started.txt & ping -n 4 127.0.0.1 > NUL', inputs = ['package-lock.json'] }\n";
+        warm_repo(
+            d.path(),
+            stack,
+            &[("package-lock.json", "{}"), ("app.js", "1")],
+            &rt,
+        );
+        let sup = Supervisor::new_lane(
+            devstack_config::from_str(stack, Path::new("t")).unwrap(),
+            d.path().join("devstack.toml"),
+            d.path().to_path_buf(),
+            d.path().join(".devstack").join("lane-l1"),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+            "l1".into(),
+            100,
+            Arc::new(std::sync::Mutex::new(None)),
+            None,
+        )
+        .unwrap();
+        let copy = sup.run_root();
+        let s = sup.clone();
+        let start = std::thread::spawn(move || s.start("web"));
+        let t0 = Instant::now();
+        while !copy.join("started.txt").is_file() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "prepare never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Saved while `prepare` runs (seconds to go), as the watcher reports it.
+        std::fs::write(d.path().join("app.js"), "2").unwrap();
+        sup.copy_changed();
+        let started = start.join().unwrap();
+        let app = std::fs::read_to_string(copy.join("app.js")).unwrap();
+        let _ = sup.stop("web");
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(
+            app, "2",
+            "a save made while the copy was prepared never reached it"
         );
     }
 
