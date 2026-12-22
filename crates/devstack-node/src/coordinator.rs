@@ -4137,7 +4137,12 @@ async fn admin_upstream_put(
     Json(u): Json<crate::upstreams::PoolUpstream>,
 ) -> ApiResult<Json<Vec<crate::upstreams::PoolUpstream>>> {
     let (me, by) = admin(&s, &peer)?;
-    let detail = format!("{} {}", u.name, u.url);
+    let detail = format!(
+        "{} {}{}",
+        u.name,
+        u.url,
+        if u.exclusive { " exclusive" } else { "" }
+    );
     {
         let _one = s.upstreams.lock().unwrap();
         crate::upstreams::put(&s.dir, u)

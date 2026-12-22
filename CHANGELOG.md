@@ -30,6 +30,16 @@ and listed with their assets on the
   `tokens-out@<model>:<n>`). devstack reads the transcript on this machine
   and sends only the counts, never the transcript or a path; a session that
   ends without its review still reports what it used.
+- A pool's admin can make an MCP upstream exclusive (`devstack pool
+  upstreams add … --exclusive`, or the checkbox on the pool's upstreams
+  page): the pool reaches that service only through devstack. For each such
+  upstream a member accepted, `devstack mcp` tells the agent in its
+  instructions to use its `<prefix>__` tools only, never the same service's
+  tools from another MCP server or a connector (not even as a fallback), to
+  tell the user once per session which one is duplicated, and to remove an
+  entry it can edit only after the user agrees. The *MCP upstreams* page and
+  `devstack doctor` say so under a local duplicate. Off by default; a change
+  of the entry without the switch turns it off (#741).
 
 ### Fixed
 

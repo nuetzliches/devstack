@@ -7,8 +7,14 @@ export function ownServerWhere(d: AgentOwnServer): string {
   return `Already set up directly in ${d.agent_name} (${scope}, as “${d.name}”).`;
 }
 
-/** What having it twice means, by what the user made of the pool's offer. */
-export function ownServerAdvice(status: string): string {
+/** What having it twice means, by what the user made of the pool's offer,
+ *  and whether the pool reaches the service only through devstack (#741). */
+export function ownServerAdvice(status: string, exclusive = false): string {
+  if (exclusive) {
+    return status === 'accepted'
+      ? 'Your pool reaches this service only through devstack: the agent is told not to use the own entry. Remove it:'
+      : 'Your pool reaches this service only through devstack: use it here, then remove the own entry:';
+  }
   return status === 'accepted'
     ? 'The agent now gets its tools twice. Remove the own entry:'
     : 'To have it once, through devstack: use it here, then remove the own entry:';

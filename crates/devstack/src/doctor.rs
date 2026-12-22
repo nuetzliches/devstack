@@ -884,9 +884,11 @@ fn upstreams_direct() -> Vec<Finding> {
         .filter_map(|v| v.pool.as_ref().map(|p| (v, p)))
         .flat_map(|(v, p)| {
             p.direct.iter().map(move |d| {
+                // A warning, and for one the pool makes exclusive the text
+                // says so (#741, ADR-0069 addendum 2026-12-22, point 4).
                 f(
                     Level::Warn,
-                    direct_text(&p.pool, &p.name, p.status, &v.upstream.url, d),
+                    direct_text(&p.pool, &p.name, p.status, p.exclusive, &v.upstream.url, d),
                 )
             })
         })
@@ -897,6 +899,7 @@ fn direct_text(
     pool: &str,
     name: &str,
     status: &str,
+    exclusive: bool,
     url: &str,
     d: &devstack_hub::agentmcp::Direct,
 ) -> String {
@@ -904,10 +907,17 @@ fn direct_text(
         Some(folder) => format!("{} scope, {folder}", d.scope.as_str()),
         None => format!("{} scope", d.scope.as_str()),
     };
-    let what = if status == "accepted" {
-        "the agent gets its tools twice"
-    } else {
-        "accept it in the dashboard (Upstreams) to have it once, through devstack"
+    let what = match (exclusive, status == "accepted") {
+        (true, true) => {
+            "the pool reaches this service only through devstack, and the agent is told not to use the own entry"
+        }
+        (true, false) => {
+            "the pool reaches this service only through devstack: accept it in the dashboard (Upstreams)"
+        }
+        (false, true) => "the agent gets its tools twice",
+        (false, false) => {
+            "accept it in the dashboard (Upstreams) to have it once, through devstack"
+        }
     };
     format!(
         "upstream `{name}` of pool `{pool}` ({url}) is also configured directly in {} ({scope}, entry `{}`): {what}; remove the own entry with `{}`",
@@ -1076,6 +1086,7 @@ mod tests {
             "default",
             "timetrack",
             "offered",
+            false,
             "https://timetrack.example/mcp",
             d,
         );
@@ -1089,10 +1100,27 @@ mod tests {
             "default",
             "timetrack",
             "accepted",
+            false,
             "https://timetrack.example/mcp",
             d,
         );
         assert!(t.contains("tools twice"), "{t}");
+        // One the pool makes exclusive (#741) says so.
+        for status in ["accepted", "offered"] {
+            let t = direct_text(
+                "default",
+                "timetrack",
+                status,
+                true,
+                "https://timetrack.example/mcp",
+                d,
+            );
+            assert!(
+                t.contains("only through devstack")
+                    && t.ends_with("`claude mcp remove --scope user tt`"),
+                "{t}"
+            );
+        }
     }
 
     #[test]

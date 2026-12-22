@@ -178,6 +178,14 @@ purpose; tell the user, do not read the content another way.
 devstack passes their instructions on in its own, within what the client keeps
 (4096 characters); one shortened or left out there says so, and the tool
 `instructions` with its `prefix` returns its full text.
+A pool can make one of its upstreams exclusive: devstack's instructions then
+name it (*Your pool reaches these services only through devstack*). Use only
+its `<prefix>__` tools for that service, never the same service from another
+MCP server or a connector, not even as a fallback; tell the user once per
+session which one is duplicated and recommend removing it. Remove an entry
+you can edit (`~/.claude.json`, a `.mcp.json`, Codex `config.toml`) only
+after the user agrees; a claude.ai or Claude Desktop connector you cannot
+reach: say where to disconnect it.
 Register it once (project `.mcp.json` or user configuration; the dashboard
 shows *no MCP* in the stack's head while neither has it, and on *MCP
 upstreams* the user can have the hub register it for every folder; `devstack

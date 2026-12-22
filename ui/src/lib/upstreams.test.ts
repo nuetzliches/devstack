@@ -24,4 +24,11 @@ describe('a pool upstream an agent has itself', () => {
     expect(ownServerAdvice('offered')).toMatch(/use it here/);
     expect(ownServerAdvice('offered')).not.toMatch(/ADR/);
   });
+
+  it('says the pool reaches an exclusive one only through devstack', () => {
+    expect(ownServerAdvice('accepted', true)).toMatch(/only through devstack/);
+    expect(ownServerAdvice('accepted', true)).toMatch(/Remove it/);
+    expect(ownServerAdvice('offered', true)).toMatch(/use it here/);
+    expect(ownServerAdvice('accepted', true)).not.toMatch(/ADR/);
+  });
 });

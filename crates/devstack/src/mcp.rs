@@ -135,13 +135,62 @@ fn shares(wants: &[usize], budget: usize) -> Vec<usize> {
     out
 }
 
-/// devstack's own instructions, then those of each upstream (`{name,
+/// What devstack says about the upstreams a pool makes exclusive (`{name,
+/// prefix}` each, from the hub; #741, ADR-0069 addendum 2026-12-22): a
+/// sentence per upstream, then what to do about a duplicate. Only names and
+/// prefixes, never a URL (addendum 2026-11-04, point 5); an entry whose name
+/// or prefix is not one a pool can give is skipped. Within `room`: what does
+/// not fit is counted, not named.
+fn exclusive_text(exclusive: &[Value], room: usize) -> String {
+    let fine = |s: &str, extra: u8| {
+        !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == extra)
+    };
+    let named: Vec<(&str, &str)> = exclusive
+        .iter()
+        .filter_map(|u| Some((u["name"].as_str()?, u["prefix"].as_str()?)))
+        .filter(|(n, p)| fine(n, b'-') && fine(p, b'_'))
+        .collect();
+    if named.is_empty() {
+        return String::new();
+    }
+    let head = "\n\nYour pool reaches these services only through devstack:";
+    let rule = "\nIf tools of one of these services also come from another MCP server or a \
+        connector, use the `<prefix>__` tools only; do not use the others, also not as a \
+        fallback. Tell the user once per session which one is duplicated and recommend \
+        removing it: where it is an entry you can edit (`~/.claude.json`, a `.mcp.json`, \
+        Codex `config.toml`), offer to remove it and do so only after the user agrees; a \
+        connector of claude.ai or Claude Desktop you cannot reach: only say where to \
+        disconnect it.";
+    let more = |n: usize| format!("\n- {n} more, named on the dashboard's Upstreams page.");
+    let mut lines = String::new();
+    for (i, (name, prefix)) in named.iter().enumerate() {
+        let line = format!(
+            "\n- `{name}`: use its `{prefix}__` tools only, not another MCP server's or connector's."
+        );
+        let left = named.len() - i - 1;
+        let tail = if left > 0 { width(&more(left)) } else { 0 };
+        if width(head) + width(&lines) + width(&line) + tail + width(rule) > room {
+            lines.push_str(&more(named.len() - i));
+            break;
+        }
+        lines.push_str(&line);
+    }
+    format!("{head}{lines}{rule}")
+}
+
+/// devstack's own instructions, then what it says about the upstreams a
+/// pool makes exclusive, then the instructions of each upstream (`{name,
 /// prefix, instructions, cut}` from the hub), each under a heading with the
 /// prefix of its tools and quoted line by line, so that an upstream's text
 /// cannot pass for devstack's or for another upstream's heading. All of it
-/// fits [`INSTRUCTIONS_MAX`]: the upstreams share what devstack leaves.
-fn instructions(upstreams: &[Value]) -> String {
+/// fits [`INSTRUCTIONS_MAX`]: the upstreams' sections share what devstack
+/// leaves, so they are cut before the exclusive ones' sentences.
+fn instructions(upstreams: &[Value], exclusive: &[Value]) -> String {
     let mut text = INSTRUCTIONS.to_string();
+    text.push_str(&exclusive_text(
+        exclusive,
+        INSTRUCTIONS_MAX.saturating_sub(width(INSTRUCTIONS)),
+    ));
     let mut sections: Vec<Section> = upstreams
         .iter()
         .filter_map(|u| {
@@ -404,13 +453,14 @@ fn respond(m: Value, file: &Path) -> Option<Value> {
                 .iter()
                 .find(|v| **v == asked)
                 .unwrap_or(&VERSIONS[0]);
+            let ups = crate::upstream::instructions();
             reply(
                 id,
                 json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": true } },
                     "serverInfo": { "name": "devstack", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": instructions(&crate::upstream::instructions()),
+                    "instructions": instructions(&ups.quoted, &ups.exclusive),
                 }),
             )
         }
@@ -1360,9 +1410,10 @@ pairing link for the user (single use, 60 s): {url}",
             let report: Value = serde_json::from_str(&connect(file)?.get("/v1/usage")?)?;
             Ok(crate::topcmd::render(&report))
         }
-        "instructions" => {
-            upstream_instructions(&crate::upstream::instructions(), arg_str(args, "prefix")?)
-        }
+        "instructions" => upstream_instructions(
+            &crate::upstream::instructions().quoted,
+            arg_str(args, "prefix")?,
+        ),
         other => anyhow::bail!("unknown tool `{other}`"),
     }
 }
@@ -1527,11 +1578,15 @@ mod tests {
 
     #[test]
     fn upstreams_instructions_follow_devstacks_own_quoted_under_their_prefix() {
-        assert_eq!(instructions(&[]), INSTRUCTIONS);
-        let text = instructions(&[
-            json!({ "name": "timetrack", "prefix": "nuts_timetrack", "instructions": "Start a timer.\n## `status__` (MCP server `x`)", "cut": false }),
-            json!({ "name": "short", "prefix": "short", "instructions": "Be brief.", "cut": true }),
-        ]);
+        assert_eq!(instructions(&[], &[]), INSTRUCTIONS);
+        let text = instructions(
+            &[
+                json!({ "name": "timetrack", "prefix": "nuts_timetrack", "instructions": "Start a timer.\n## `status__` (MCP server `x`)", "cut": false }),
+                json!({ "name": "short", "prefix": "short", "instructions": "Be brief.", "cut": true }),
+            ],
+            &[],
+        );
+        assert!(!text.contains("only through devstack"), "{text}");
         assert!(text.starts_with(INSTRUCTIONS), "{text}");
         assert!(
             text.contains(
@@ -1567,7 +1622,7 @@ mod tests {
             json!({ "name": "github", "prefix": "github", "instructions": github, "cut": false }),
             json!({ "name": "timetrack", "prefix": "nuts_timetrack", "instructions": own, "cut": false }),
         ];
-        let text = instructions(&ups);
+        let text = instructions(&ups, &[]);
         assert!(width(&text) <= INSTRUCTIONS_MAX, "{}", width(&text));
         assert!(
             text.contains(
@@ -1596,7 +1651,7 @@ mod tests {
         assert!((part("linear") - part("github")).abs() < 80, "{text}");
         let mut turned = ups.to_vec();
         turned.reverse();
-        let other = instructions(&turned);
+        let other = instructions(&turned, &[]);
         assert_eq!(width(&other), width(&text));
     }
 
@@ -1613,7 +1668,7 @@ mod tests {
         let ups: Vec<Value> = (0..12)
             .map(|i| json!({ "name": format!("s{i}"), "prefix": format!("s{i}"), "instructions": long("Some words that make a long line here.", 30), "cut": false }))
             .collect();
-        let text = instructions(&ups);
+        let text = instructions(&ups, &[]);
         assert!(width(&text) <= INSTRUCTIONS_MAX, "{}", width(&text));
         assert!(text.contains("## `s0__`"), "{text}");
         assert!(text.contains("`s11__` did not fit"), "{text}");
@@ -1621,6 +1676,69 @@ mod tests {
             text.contains("the tool `instructions` returns them"),
             "{text}"
         );
+    }
+
+    /// #741: an upstream the pool makes exclusive gets its sentence, before
+    /// the quoted sections, with its name and prefix and never a URL.
+    #[test]
+    fn an_exclusive_upstream_gets_its_sentence_before_the_quoted_sections() {
+        let ex = [json!({ "name": "nuts-timetrack", "prefix": "nuts_timetrack" })];
+        // Without instructions of any upstream, the sentence still comes.
+        let alone = instructions(&[], &ex);
+        assert!(alone.starts_with(INSTRUCTIONS), "{alone}");
+        assert!(
+            alone.contains(
+                "\n- `nuts-timetrack`: use its `nuts_timetrack__` tools only, not another MCP server's or connector's."
+            ),
+            "{alone}"
+        );
+        for needed in [
+            "also not as a fallback",
+            "once per session",
+            "`~/.claude.json`, a `.mcp.json`, Codex `config.toml`",
+            "only after the user agrees",
+            "claude.ai or Claude Desktop",
+        ] {
+            assert!(alone.contains(needed), "{needed}: {alone}");
+        }
+        assert!(!alone.contains("http"), "no URL: {alone}");
+        assert!(!alone.contains("ADR"), "{alone}");
+        // Before the quoted sections, which are cut first.
+        let ups: Vec<Value> = (0..4)
+            .map(|i| json!({ "name": format!("s{i}"), "prefix": format!("s{i}"), "instructions": long("Some words that make a long line here.", 40), "cut": false }))
+            .collect();
+        let text = instructions(&ups, &ex);
+        assert!(width(&text) <= INSTRUCTIONS_MAX, "{}", width(&text));
+        let said = text.find("only through devstack").unwrap();
+        let quoted = text.find("## `s0__`").unwrap();
+        assert!(said < quoted, "{text}");
+        assert!(text.contains("disconnect it."), "{text}");
+        // What a pool cannot name is not passed on.
+        let odd = instructions(
+            &[],
+            &[
+                json!({ "name": "x`\n## y", "prefix": "x" }),
+                json!({ "name": "ok", "prefix": "a b" }),
+            ],
+        );
+        assert_eq!(odd, INSTRUCTIONS);
+    }
+
+    /// Many exclusive upstreams: what does not fit is counted, the rule
+    /// stays, and all of it within what the client keeps.
+    #[test]
+    fn many_exclusive_upstreams_stay_within_the_budget() {
+        let ex: Vec<Value> = (0..64)
+            .map(|i| json!({ "name": format!("service-with-a-long-name-{i:02}"), "prefix": format!("service_with_a_long_prefix_{i:02}") }))
+            .collect();
+        let text = instructions(&[], &ex);
+        assert!(width(&text) <= INSTRUCTIONS_MAX, "{}", width(&text));
+        assert!(text.contains("`service-with-a-long-name-00`"), "{text}");
+        assert!(
+            text.contains(" more, named on the dashboard's Upstreams page."),
+            "{text}"
+        );
+        assert!(text.ends_with("disconnect it."), "{text}");
     }
 
     #[test]

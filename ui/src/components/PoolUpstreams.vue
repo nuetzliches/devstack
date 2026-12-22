@@ -46,8 +46,22 @@ type Form = {
   secret_set: boolean;
   drop_secret: boolean;
   scopes: string;
+  /** The pool reaches this service only through devstack (#741). */
+  exclusive: boolean;
 };
-const empty = (): Form => ({ name: '', url: '', prefix: '', allow: '', kind: 'oauth', client_id: '', client_secret: '', secret_set: false, drop_secret: false, scopes: '' });
+const empty = (): Form => ({
+  name: '',
+  url: '',
+  prefix: '',
+  allow: '',
+  kind: 'oauth',
+  client_id: '',
+  client_secret: '',
+  secret_set: false,
+  drop_secret: false,
+  scopes: '',
+  exclusive: false,
+});
 const form = ref<Form>(empty());
 const formOpen = ref(false);
 const busy = ref(false);
@@ -69,6 +83,7 @@ function startEdit(u: PoolUpstream) {
     secret_set: u.auth.kind === 'oauth' && !!u.auth.client_secret,
     drop_secret: false,
     scopes: u.auth.kind === 'oauth' ? (u.auth.scopes ?? []).join(' ') : '',
+    exclusive: !!u.exclusive,
   };
   formOpen.value = true;
 }
@@ -85,6 +100,7 @@ async function save() {
       .map((t) => t.trim())
       .filter(Boolean),
     auth,
+    ...(f.exclusive ? { exclusive: true } : {}),
   };
   busy.value = true;
   const r = await act<PoolUpstream[]>({ label: `Name ${body.name} for the pool`, path: at(paths.poolUpstreams), body, success: `The pool names ${body.name}` });
@@ -159,6 +175,10 @@ function how(u: PoolUpstream): string {
         /></label>
         <label v-if="form.kind === 'oauth' && form.secret_set" class="check"><input v-model="form.drop_secret" type="checkbox" /> Remove the client secret</label>
         <label v-if="form.kind === 'oauth'" class="wide">Scopes <input v-model="form.scopes" class="input" placeholder="the server's default; or: repo read:org" spellcheck="false" /></label>
+        <label class="check" data-testid="pool-upstream-exclusive"
+          ><input v-model="form.exclusive" type="checkbox" /> Only through devstack: agents use these tools and no other MCP server or connector for this service, and a
+          member's own entry for it is a warning</label
+        >
         <div class="row">
           <button type="submit" class="btn btn-primary btn-sm" :disabled="!form.name.trim() || !form.url.trim() || busy">Save</button>
           <button type="button" class="btn btn-sm" @click="formOpen = false">Cancel</button>
@@ -169,7 +189,9 @@ function how(u: PoolUpstream): string {
       <ul v-if="list?.length" class="list">
         <li v-for="u in list" :key="u.name" class="item" data-testid="pool-upstream" :data-name="u.name">
           <div class="main">
-            <strong>{{ u.name }}</strong>
+            <strong
+              >{{ u.name }} <span v-if="u.exclusive" class="pill sm outline" data-testid="pool-upstream-only" title="Agents use no other MCP server or connector for it">only through devstack</span></strong
+            >
             <span class="faint small">{{ u.url }}</span>
             <span class="small">
               <code>{{ u.prefix || u.name.replace(/-/g, '_') }}__…</code> · {{ how(u) }}<template v-if="u.allow?.length"> · {{ u.allow.length }} tool(s)</template>
