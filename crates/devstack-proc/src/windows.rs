@@ -325,6 +325,33 @@ impl Tree {
         self.job.terminate();
         let _ = self.child.wait();
     }
+
+    /// [`Self::kill`], then a check that nothing outlived the job (#751): a
+    /// descendant of the root found by parent id, or a process still in the
+    /// job once it had time to empty, is ended through the process tree and
+    /// named in the report.
+    pub(crate) fn kill_reporting(&mut self) -> crate::KillReport {
+        use std::time::{Duration, Instant};
+        let root = self.child.id();
+        // The child's handle keeps the root's id and times readable after
+        // it ended; read now all the same, the bound of the walk below.
+        let created = creation_time(root);
+        let before = self.job.query_pids().unwrap_or_default();
+        self.kill();
+        // TerminateJobObject does not wait for the processes to end.
+        let t0 = Instant::now();
+        let mut left = self.job.query_pids().unwrap_or_default();
+        while !left.is_empty() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+            left = self.job.query_pids().unwrap_or_default();
+        }
+        let escaped = kill_tree(root, created, &left);
+        let outside = escaped.iter().filter(|e| !before.contains(&e.pid)).count();
+        crate::KillReport {
+            ended: before.len() + outside,
+            escaped,
+        }
+    }
 }
 
 /// The part of a process's working set no other process shares (what Task
@@ -424,39 +451,47 @@ pub(crate) fn creation_time(pid: u32) -> Option<u64> {
     }
 }
 
-/// End `root` and every descendant (ADR-0020: cancelling one build in the
-/// shared build job). A child only counts if it was created after its parent,
-/// so a process that reuses a dead parent's id is never mistaken for a child.
-/// Where a parent has exited, the nearest ancestor still known stands in for
-/// it, down to `root_created` (when the root was started): a process
-/// older than that is never part of the tree.
-pub(crate) fn kill_tree(root: u32, root_created: Option<u64>) {
-    use std::collections::HashMap;
+/// Every process of the machine: `(pid, parent pid, executable name)`, or
+/// `None` when the snapshot cannot be taken.
+fn processes() -> Option<Vec<(u32, u32, String)>> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    // SAFETY: snapshot handle checked and closed.
+    let mut all = Vec::new();
+    // SAFETY: snapshot handle checked and closed; the entry is sized.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return;
+            return None;
         }
         let mut pe: PROCESSENTRY32W = mem::zeroed();
         pe.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
-                children
-                    .entry(pe.th32ParentProcessID)
-                    .or_default()
-                    .push(pe.th32ProcessID);
+                let n = pe.szExeFile.iter().position(|&c| c == 0);
+                let exe = String::from_utf16_lossy(&pe.szExeFile[..n.unwrap_or(0)]);
+                all.push((pe.th32ProcessID, pe.th32ParentProcessID, exe));
                 if Process32NextW(snap, &mut pe) == 0 {
                     break;
                 }
             }
         }
         CloseHandle(snap);
+    }
+    Some(all)
+}
+
+/// `root` and its descendants in `all` (from [`processes`]), root first. A
+/// child only counts if it was created after its parent, so a process that
+/// reuses a dead parent's id is never mistaken for a child. Where a parent
+/// has exited, the nearest ancestor still known stands in for it, down to
+/// `root_created` (when the root was started): a process older than that is
+/// never part of the tree.
+fn descendants(root: u32, root_created: Option<u64>, all: &[(u32, u32, String)]) -> Vec<u32> {
+    use std::collections::HashMap;
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, parent, _) in all {
+        children.entry(parent).or_default().push(pid);
     }
     // (pid, the creation time a child of it must not precede)
     let mut tree: Vec<(u32, Option<u64>)> = vec![(root, creation_time(root).or(root_created))];
@@ -472,15 +507,113 @@ pub(crate) fn kill_tree(root: u32, root_created: Option<u64>) {
         }
         i += 1;
     }
-    for (pid, _) in tree {
+    tree.into_iter().map(|(p, _)| p).collect()
+}
+
+/// End `root` and every descendant (ADR-0020: cancelling one build in the
+/// shared build job), found by parent id as [`descendants`] does, and the
+/// processes `also` names. Returns the processes it ended: those alive when
+/// it came to them, with their executable and command line read before.
+pub(crate) fn kill_tree(root: u32, root_created: Option<u64>, also: &[u32]) -> Vec<crate::Escaped> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let Some(all) = processes() else {
+        return Vec::new();
+    };
+    let mut pids = descendants(root, root_created, &all);
+    for &p in also {
+        if !pids.contains(&p) {
+            pids.push(p);
+        }
+    }
+    let mut ended = Vec::new();
+    for pid in pids {
+        if !pid_alive(pid) {
+            continue;
+        }
+        let name = all
+            .iter()
+            .find(|(p, _, _)| *p == pid)
+            .map(|(_, _, exe)| exe.clone())
+            .unwrap_or_default();
+        let command_line = command_line(pid);
         // SAFETY: handle checked and closed.
-        unsafe {
+        let done = unsafe {
             let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !h.is_null() {
-                TerminateProcess(h, 1);
+            if h.is_null() {
+                false
+            } else {
+                let ok = TerminateProcess(h, 1) != 0;
                 CloseHandle(h);
+                ok
+            }
+        };
+        if done {
+            ended.push(crate::Escaped {
+                pid,
+                name,
+                command_line,
+            });
+        }
+    }
+    ended
+}
+
+/// The command line of a process, `None` when it cannot be read (#751: for
+/// the diagnostic log only, it may hold secrets).
+fn command_line(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // ntdll's documented query; `ProcessCommandLineInformation` (Windows
+    // 8.1 and later) answers a `UNICODE_STRING` followed by its text.
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: HANDLE,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
+    // SAFETY: handle checked and closed; the buffer is as large as the call
+    // is told, aligned for the struct, and the text it points to lies within.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut need = 0u32;
+        NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            ptr::null_mut(),
+            0,
+            &mut need,
+        );
+        let mut line = None;
+        if (mem::size_of::<UnicodeString>()..1 << 20).contains(&(need as usize)) {
+            let mut buf = vec![0usize; (need as usize).div_ceil(mem::size_of::<usize>())];
+            let status = NtQueryInformationProcess(
+                h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * mem::size_of::<usize>()) as u32,
+                &mut need,
+            );
+            let s = &*(buf.as_ptr() as *const UnicodeString);
+            if status >= 0 && !s.buffer.is_null() {
+                let text = std::slice::from_raw_parts(s.buffer, s.length as usize / 2);
+                line = Some(String::from_utf16_lossy(text));
             }
         }
+        CloseHandle(h);
+        line
     }
 }
 
@@ -716,6 +849,82 @@ mod tests {
         job.terminate();
         let _ = child.wait();
         assert_eq!(job.query_pids(), Some(Vec::new()));
+    }
+
+    /// Wait until `f` gives at least `n` ids, up to 10 s.
+    fn at_least(n: usize, mut f: impl FnMut() -> Vec<u32>) -> Vec<u32> {
+        let t0 = std::time::Instant::now();
+        loop {
+            let v = f();
+            if v.len() >= n || t0.elapsed() > std::time::Duration::from_secs(10) {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Three processes at least: cmd, and two pings started from it.
+    const TWO_PINGS: &str = "start /b ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul";
+
+    /// #751: a tree ended this way leaves none of its processes, and nothing
+    /// escaped the job here.
+    #[test]
+    fn a_tree_killed_with_a_report_leaves_no_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = crate::Spec {
+            name: "tree".into(),
+            command: TWO_PINGS.into(),
+            cwd: dir.path().into(),
+            env: Default::default(),
+            log: std::fs::File::create(dir.path().join("log")).unwrap(),
+        };
+        let (mut owned, _) = crate::spawn(spec, &Default::default()).unwrap();
+        let root = owned.root_pid();
+        let members = at_least(3, || owned.pids());
+        assert!(members.len() >= 3, "{members:?}");
+        let all = super::processes().unwrap();
+        let tree = super::descendants(root, super::creation_time(root), &all);
+        assert!(tree.len() >= 3, "{tree:?}");
+        let report = owned.kill_reporting();
+        assert!(report.ended >= 3, "{report:?}");
+        assert_eq!(report.escaped, Vec::new());
+        for pid in members.iter().chain(&tree) {
+            assert!(!super::pid_alive(*pid), "{pid} still runs");
+        }
+    }
+
+    /// The walk by parent id ends what no job holds, and says what it ended:
+    /// the executable for a message, the command line for the diagnostic
+    /// log (#751).
+    #[test]
+    fn the_tree_walk_names_what_it_ended() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", TWO_PINGS])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let root = child.id();
+        let created = super::creation_time(root);
+        let tree = at_least(3, || {
+            super::descendants(root, created, &super::processes().unwrap())
+        });
+        assert!(tree.len() >= 3, "{tree:?}");
+        let ended = super::kill_tree(root, created, &[]);
+        let _ = child.wait();
+        let pings: Vec<_> = ended
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case("PING.EXE"))
+            .collect();
+        assert_eq!(pings.len(), 2, "{ended:?}");
+        for p in pings {
+            let line = p.command_line.as_deref().unwrap_or_default();
+            assert!(line.contains("127.0.0.1"), "{line}");
+        }
+        for pid in tree {
+            assert!(!super::pid_alive(pid), "{pid} still runs");
+        }
     }
 
     #[test]

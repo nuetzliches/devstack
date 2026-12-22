@@ -19,6 +19,17 @@ and listed with their assets on the
 
 ### Fixed
 
+- A command's `exec` step that is stopped (its `timeout`, or a cancel) now
+  checks that its whole process tree is gone (#751). On Windows, after the
+  step's job was ended, a process that outlived it (a descendant of the step
+  found by parent process, or one still in the job) is ended through the
+  process tree, and the message says so: "…, and was stopped with its 6
+  processes; 2 of them had outlived its job and were ended by the process
+  tree: node.exe (pid 4711), …". The command's log says the same for a
+  cancel; their command lines go to the daemon's diagnostic log only
+  (`command_step_stopped`). The case in #751, where a step's Playwright
+  workers kept running after its timeout, is not reproduced yet: in every
+  attempt the job ended the whole tree.
 - A save made while a lane's dev server prepares its start reaches it (#736).
   A start from the lane's copy syncs the copy, runs `prepare` (`npm ci`, a
   minute for a large tree) and only then starts the process; a change that

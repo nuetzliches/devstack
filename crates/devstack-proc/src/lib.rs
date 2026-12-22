@@ -288,6 +288,28 @@ pub struct StopOutcome {
     pub signal_error: Option<String>,
 }
 
+/// What [`Owned::kill_reporting`] ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KillReport {
+    /// Processes of the tree when it was ended (0 when that could not be
+    /// told).
+    pub ended: usize,
+    /// Processes that outlived the job's end and were then ended one by
+    /// one (Windows only).
+    pub escaped: Vec<Escaped>,
+}
+
+/// A process ended outside its tree's job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Escaped {
+    pub pid: u32,
+    /// Its executable (`node.exe`).
+    pub name: String,
+    /// Its command line, when it could be read. It may hold secrets: for a
+    /// diagnostic log on this machine, not for a message.
+    pub command_line: Option<String>,
+}
+
 /// Start a service as an owned tree.
 pub fn spawn(spec: Spec, opts: &Options) -> Result<(Owned, Record)> {
     let name = spec.name.clone();
@@ -330,6 +352,16 @@ impl Owned {
     /// End the tree now.
     pub fn kill(&mut self) {
         self.inner.kill();
+    }
+
+    /// End the tree now, and tell what that ended (#751). On Windows it
+    /// then checks that the whole tree is gone: what outlived the job (a
+    /// descendant of the root by parent id, or a process still in the job)
+    /// is ended through the process tree and listed in
+    /// [`KillReport::escaped`]. Elsewhere the process group (and cgroup)
+    /// kill stays as [`Self::kill`] does it, and that list is empty.
+    pub fn kill_reporting(&mut self) -> KillReport {
+        self.inner.kill_reporting()
     }
 
     /// Graceful signal, wait up to `timeout`, then kill (ADR-0009).

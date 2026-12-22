@@ -178,6 +178,18 @@ impl Tree {
         let _ = kill_group(self.pgid, libc::SIGKILL);
         let _ = self.child.wait();
     }
+
+    /// [`Self::kill`], with how many processes the group (or cgroup) held.
+    /// A process that left the group is not looked for here (#751 concerns
+    /// Windows' jobs): the report names none.
+    pub(crate) fn kill_reporting(&mut self) -> crate::KillReport {
+        let ended = self.members().map_or(0, |m| m.len());
+        self.kill();
+        crate::KillReport {
+            ended,
+            escaped: Vec::new(),
+        }
+    }
 }
 
 impl Drop for Tree {

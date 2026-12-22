@@ -287,6 +287,62 @@ fn exec_env(
     Ok(step_env)
 }
 
+/// End a running `exec` step with its whole process tree (#751), and write
+/// what that ended to the diagnostic log: the command lines of processes
+/// that outlived the tree's job go there only, as they may hold secrets.
+fn stop_step(tree: &mut devstack_proc::Owned, run: u64, step: usize) -> devstack_proc::KillReport {
+    let report = tree.kill_reporting();
+    let escaped: Vec<serde_json::Value> = report
+        .escaped
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "pid": e.pid,
+                "exe": e.name,
+                "command_line": e.command_line,
+            })
+        })
+        .collect();
+    let level = if escaped.is_empty() { "info" } else { "warn" };
+    crate::diag::log(
+        level,
+        "command_step_stopped",
+        serde_json::json!({
+            "run_id": run,
+            "step": step,
+            "ended": report.ended,
+            "escaped": escaped,
+        }),
+    );
+    report
+}
+
+/// What a stopped step's message adds: how many processes the stop ended,
+/// and which outlived the step's job and had to be ended one by one (pid
+/// and executable; a command line may hold secrets, it goes to the
+/// diagnostic log only).
+fn stopped(report: &devstack_proc::KillReport) -> String {
+    let mut s = match report.ended {
+        0 => String::new(),
+        1 => " with its 1 process".to_string(),
+        n => format!(" with its {n} processes"),
+    };
+    if !report.escaped.is_empty() {
+        let names: Vec<String> = report
+            .escaped
+            .iter()
+            .map(|e| format!("{} (pid {})", e.name, e.pid))
+            .collect();
+        let n = report.escaped.len();
+        s.push_str(&format!(
+            "; {n} of them had outlived its job and {} ended by the process tree: {}",
+            if n == 1 { "was" } else { "were" },
+            names.join(", ")
+        ));
+    }
+    s
+}
+
 fn execute(
     sup: &Arc<Supervisor>,
     runs: &Runs,
@@ -361,17 +417,22 @@ fn execute(
                         break Ok(c);
                     }
                     if runs.is_cancelled(id) {
-                        tree.kill();
+                        let report = stop_step(&mut tree, id, i + 1);
+                        // The run's error stays `cancelled`; its log says
+                        // what the stop ended.
+                        let _ = writeln!(out, "--- step {} was stopped{}", i + 1, stopped(&report));
                         break Err(CANCELLED.to_string());
                     }
                     if let Some(t) = step.timeout
                         && t0.elapsed() >= t
                     {
-                        tree.kill();
+                        let report = stop_step(&mut tree, id, i + 1);
+                        // Into the command's log as `--- failed: …` below.
                         break Err(format!(
-                            "step {} still ran after {} s (its `timeout`), and was stopped",
+                            "step {} still ran after {} s (its `timeout`), and was stopped{}",
                             i + 1,
-                            t.as_secs()
+                            t.as_secs(),
+                            stopped(&report)
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -454,6 +515,41 @@ run = "x"
 run = "x"
 singleton = true
 "#;
+
+    /// #751: a stopped step says what the stop ended, and names what
+    /// outlived its job by pid and executable, never by command line.
+    #[test]
+    fn a_stopped_step_says_what_it_ended() {
+        use devstack_proc::{Escaped, KillReport};
+        assert_eq!(stopped(&KillReport::default()), "");
+        let one = KillReport {
+            ended: 1,
+            escaped: Vec::new(),
+        };
+        assert_eq!(stopped(&one), " with its 1 process");
+        let escaped = KillReport {
+            ended: 6,
+            escaped: vec![
+                Escaped {
+                    pid: 4711,
+                    name: "node.exe".into(),
+                    command_line: Some("node worker.js --token=secret".into()),
+                },
+                Escaped {
+                    pid: 4712,
+                    name: "node.exe".into(),
+                    command_line: None,
+                },
+            ],
+        };
+        let s = stopped(&escaped);
+        assert_eq!(
+            s,
+            " with its 6 processes; 2 of them had outlived its job and were ended \
+             by the process tree: node.exe (pid 4711), node.exe (pid 4712)"
+        );
+        assert!(!s.contains("secret"));
+    }
 
     fn stack() -> devstack_config::Stack {
         devstack_config::from_str(STACK, std::path::Path::new("t")).unwrap()
