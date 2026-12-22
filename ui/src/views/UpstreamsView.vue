@@ -453,6 +453,9 @@ function how(u: McpUpstream): string {
   display: flex;
   gap: 8px;
 }
+.main strong .pill + .pill {
+  margin-left: 4px;
+}
 .list {
   list-style: none;
   padding: 0;

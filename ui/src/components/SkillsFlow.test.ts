@@ -47,6 +47,8 @@ describe('the flow tab', () => {
     // A sub-agent's end (#752), and the token counts it sends (#744).
     const sub = el.querySelector<HTMLElement>('[data-key="default/core/work-session#3"]')!;
     const subTip = sub.querySelector('[data-testid="skills-flow-tip"]')!.textContent!;
+    // Its calls are not recorded, so the page must not say it never ran.
+    for (const n of [answer, sub]) expect(n.querySelector('[data-testid="skills-flow-fired"]')!.textContent).toBe('called every time');
     expect(subTip).toContain('when a sub-agent ends');
     expect(subTip).toContain('at the end of every sub-agent');
     expect(subTip).toContain('the token counts, read from the transcript on this machine');
