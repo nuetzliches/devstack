@@ -126,7 +126,7 @@ mod imp {
 
     impl Root {
         pub(super) fn kill_tree(&mut self) {
-            crate::windows::kill_tree(self.child.id(), self.created);
+            crate::windows::kill_tree(self.child.id(), self.created, &[]);
         }
     }
 }
