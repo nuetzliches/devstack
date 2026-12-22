@@ -7,6 +7,7 @@ PackageLocale: en-US
 Publisher: nuetzliches
 PublisherUrl: https://github.com/nuetzliches
 PublisherSupportUrl: https://github.com/nuetzliches/devstack/issues
+PrivacyUrl: https://github.com/nuetzliches/devstack/blob/main/PRIVACY.md
 PackageName: devstack
 PackageUrl: https://github.com/nuetzliches/devstack
 License: MIT OR Apache-2.0

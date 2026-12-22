@@ -6,6 +6,11 @@ name: winget
 # (packaging/winget/submit.ps1). For the version then current once the
 # first pull request of the package is merged (the release workflow adds no
 # second one while it is open), or to submit again after a failure.
+#
+# With `pr`, it submits nothing new: the open pull request of that number
+# gets these manifests instead (packaging/winget/update-pr.ps1), to answer a
+# moderator or to move a waiting pull request to the current release, and
+# `comment` answers in it as its author.
 
 on:
   workflow_dispatch:
@@ -18,6 +23,16 @@ on:
         description: 'Submit even while the package is not in the catalog and a pull request for it is open'
         type: boolean
         default: false
+      pr:
+        description: 'Update this open pull request in microsoft/winget-pkgs instead of submitting a new one (its number)'
+        required: false
+        type: string
+        default: ''
+      comment:
+        description: 'With pr: a comment to post in it as its author'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,8 +60,19 @@ jobs:
           "MANIFESTS=winget/$version" >> $env:GITHUB_ENV
           "VERSION=$version" >> $env:GITHUB_ENV
       - name: submit
+        if: inputs.pr == ''
         shell: pwsh
         env:
           WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           FORCE: ${{ inputs.force }}
         run: ./packaging/winget/submit.ps1 -Manifests $env:MANIFESTS -Version $env:VERSION -Force:($env:FORCE -eq 'true')
+      - name: update pull request
+        if: inputs.pr != ''
+        shell: pwsh
+        env:
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          PR: ${{ inputs.pr }}
+          COMMENT: ${{ inputs.comment }}
+        run: |
+          if ($env:PR -notmatch '^\d+$') { throw "pr $($env:PR): expected a number" }
+          ./packaging/winget/update-pr.ps1 -Manifests $env:MANIFESTS -Version $env:VERSION -Pr ([int]$env:PR) -Comment $env:COMMENT
