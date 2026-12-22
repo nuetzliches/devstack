@@ -93,23 +93,28 @@ pub fn read_index(state: &Path) -> Index {
 }
 
 /// The events an agent's configuration can carry an entry for.
-const AGENT_EVENTS: [Event; 4] = [
+const AGENT_EVENTS: [Event; 6] = [
     Event::SessionStart,
     Event::PromptSubmit,
     Event::SessionEnd,
     Event::Stop,
+    Event::SubagentStart,
+    Event::SubagentStop,
 ];
 
 /// An event's name in an agent's configuration; `None`: the agent has no
 /// such event. `lane-stop` is no agent's: its texts follow `devstack lane
 /// stop`'s output. Codex documented no end of a session (#462). Both call
-/// `Stop` at the end of each answer (#672); Codex wants JSON or nothing on
+/// `Stop` at the end of each answer (#672), and `SubagentStart` and
+/// `SubagentStop` around a sub-agent (#752); Codex wants JSON or nothing on
 /// stdout there, and the dispatcher prints nothing.
 fn event_name(format: HookFormat, e: Event) -> Option<&'static str> {
     match (format, e) {
         (HookFormat::Claude | HookFormat::Codex, Event::SessionStart) => Some("SessionStart"),
         (HookFormat::Claude | HookFormat::Codex, Event::PromptSubmit) => Some("UserPromptSubmit"),
         (HookFormat::Claude | HookFormat::Codex, Event::Stop) => Some("Stop"),
+        (HookFormat::Claude | HookFormat::Codex, Event::SubagentStart) => Some("SubagentStart"),
+        (HookFormat::Claude | HookFormat::Codex, Event::SubagentStop) => Some("SubagentStop"),
         (HookFormat::Claude, Event::SessionEnd) => Some("SessionEnd"),
         (HookFormat::Codex, Event::SessionEnd) | (_, Event::LaneStop) => None,
     }
@@ -337,6 +342,15 @@ struct Input {
     model: Option<Value>,
     #[serde(default)]
     effort: Option<Value>,
+    /// The sub-agent (`subagent-start`, `subagent-stop`): its id, …
+    #[serde(default, alias = "agentId")]
+    agent_id: Option<String>,
+    /// … its type (`Explore`, or the name of an agent of one's own) …
+    #[serde(default, alias = "agentType")]
+    agent_type: Option<String>,
+    /// … and its transcript (`subagent-stop`), read here for its count.
+    #[serde(default, alias = "agentTranscriptPath")]
+    agent_transcript_path: Option<String>,
 }
 
 /// The end of a session, kept for the next start in its working tree.
@@ -392,7 +406,7 @@ pub fn run(event: Event, agent: &str, input: &str, at: &Lookup<'_>) -> String {
     let mut origin: Option<Option<String>> = None;
     // No text reaches the agent at these: the tools are told, and the end
     // is kept for the next start.
-    if matches!(event, Event::SessionEnd | Event::Stop) {
+    if event == Event::SessionEnd || event.tools_only() {
         if event == Event::SessionEnd
             && let Some(refs) = end(agent, &input, &index, cwd.as_deref(), at)
         {
@@ -421,6 +435,7 @@ pub fn run(event: Event, agent: &str, input: &str, at: &Lookup<'_>) -> String {
         .unwrap_or_default();
     if event == Event::SessionStart {
         prune(&at.state.join(SESSIONS));
+        prune(&at.state.join(crate::tokens::FOLDER));
         // The context was emptied: what it was given is gone with it.
         if matches!(input.source.as_deref(), Some("clear" | "compact")) {
             given.clear();
@@ -534,8 +549,11 @@ fn repo_applies(
 /// and goes to the diagnostic log.
 ///
 /// What the upstream is told is only this: the event, the session, the
-/// agent, the working tree's `origin`, the model and the effort. Never the
-/// prompt, the transcript or a local path (review card on #672, point 2).
+/// agent, the working tree's `origin`, the model and the effort; for a
+/// sub-agent its id and type; at the end of an answer, of a session or of a
+/// sub-agent the token count, read from the transcript here. Never the
+/// prompt, the transcript or a local path (review cards on #672, point 2,
+/// and on #752, points 2 and 3).
 fn call_tools<'i>(
     event: Event,
     agent: &str,
@@ -568,7 +586,11 @@ fn call_tools<'i>(
                 let repo = origin
                     .get_or_insert_with(|| cwd.and_then(|c| (at.origin)(c)))
                     .clone();
-                tool_args(event, agent, input, repo)
+                let mut a = tool_args(event, agent, input, repo);
+                if let Some(t) = tokens_of(event, agent, input, &a, at.state) {
+                    a["tokens"] = t.into();
+                }
+                a
             })
             .clone();
         let left = until.saturating_duration_since(std::time::Instant::now());
@@ -619,7 +641,55 @@ fn tool_args(event: Event, agent: &str, input: &Input, repo: Option<String>) -> 
     if let Some(e) = effort {
         a.insert("effort".into(), e.into());
     }
+    if matches!(event, Event::SubagentStart | Event::SubagentStop) {
+        let name = regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$").expect("valid");
+        for (key, v) in [
+            ("subagent", &input.agent_id),
+            ("subagent_type", &input.agent_type),
+        ] {
+            if let Some(v) = v.as_deref().filter(|v| name.is_match(v)) {
+                a.insert(key.into(), v.into());
+            }
+        }
+    }
     Value::Object(a)
+}
+
+/// How long the token count may take: the rest of the event's budget is
+/// the calls' (review card on #752, point 4).
+const TOKENS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The token count for the tool hooks of `event` (#744): the session's at
+/// the end of an answer or of the session, the sub-agent's at its end;
+/// `None` on other events, without a transcript, or out of time.
+fn tokens_of(
+    event: Event,
+    agent: &str,
+    input: &Input,
+    args: &Value,
+    state: &Path,
+) -> Option<Vec<String>> {
+    let kind = match devstack_skills::agents::get(agent)?.hooks.as_ref()?.format {
+        HookFormat::Claude => crate::tokens::Kind::Claude,
+        HookFormat::Codex => crate::tokens::Kind::Codex,
+    };
+    let session = input.session_id.as_deref().filter(|s| !s.is_empty());
+    let until = std::time::Instant::now() + TOKENS_WITHIN;
+    match event {
+        Event::Stop | Event::SessionEnd => {
+            let t = input.transcript_path.as_deref().filter(|s| !s.is_empty())?;
+            crate::tokens::session(state, kind, Path::new(t), session, until)
+        }
+        Event::SubagentStop => {
+            let t = input
+                .agent_transcript_path
+                .as_deref()
+                .filter(|s| !s.is_empty())?;
+            let model = args["model"].as_str();
+            crate::tokens::subagent(state, kind, Path::new(t), session, model, until)
+        }
+        _ => None,
+    }
 }
 
 /// How much of a transcript's end is read for its model.
@@ -1594,6 +1664,95 @@ mod tests {
         std::fs::remove_file(st.path().join("upstreams.toml")).unwrap();
         assert_eq!(run(Event::Stop, "claude-code", &input("x"), &at), "");
         assert!(calls.borrow().is_empty());
+    }
+
+    /// A sub-agent's start and end reach the upstream with its id and type;
+    /// the end of an answer and of a sub-agent carry the token count, read
+    /// here, never a path (#752, #744).
+    #[test]
+    fn subagent_events_and_token_counts_reach_the_tool() {
+        let st = tempfile::tempdir().unwrap();
+        accept_in(st.path(), "default", "timetrack");
+        let projects = st.path().join("projects");
+        std::fs::create_dir_all(projects.join("s1").join("subagents")).unwrap();
+        let main = projects.join("s1.jsonl");
+        let sub = projects.join("s1").join("subagents").join("agent-a1.jsonl");
+        let answer = |id: &str, model: &str, out: u64| {
+            format!(
+                r#"{{"type":"assistant","sessionId":"s1","message":{{"id":"{id}","model":"{model}","usage":{{"input_tokens":1,"output_tokens":{out},"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}"#
+            ) + "\n"
+        };
+        std::fs::write(&main, answer("m1", "claude-opus-5-5", 10)).unwrap();
+        std::fs::write(&sub, answer("m2", "claude-haiku-5-5", 4)).unwrap();
+        let index = Index {
+            hooks: vec![
+                entry("timer", tool_hook(Event::SubagentStart)),
+                entry("timer", tool_hook(Event::SubagentStop)),
+                entry("timer", tool_hook(Event::Stop)),
+            ],
+            agents: vec!["claude-code".into()],
+            without: Vec::new(),
+        };
+        std::fs::write(st.path().join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        let calls: std::cell::RefCell<Vec<Value>> = Default::default();
+        let at = Lookup {
+            state: st.path(),
+            origin: &|_| None,
+            accepted: &|_, _, _| true,
+            warn: &|_| {},
+            call: &|_, _, _, args, _| {
+                calls.borrow_mut().push(args);
+                Ok("ignored".into())
+            },
+        };
+        let input = serde_json::json!({
+            "session_id": "s1",
+            "cwd": "/src/shop",
+            "transcript_path": main,
+            "agent_id": "a1",
+            "agent_type": "Explore",
+            "agent_transcript_path": sub,
+        })
+        .to_string();
+        for e in [Event::SubagentStart, Event::SubagentStop, Event::Stop] {
+            assert_eq!(run(e, "claude-code", &input, &at), "");
+        }
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["event"], "subagent-start");
+        assert_eq!(calls[0]["subagent"], "a1");
+        assert_eq!(calls[0]["subagent_type"], "Explore");
+        assert_eq!(calls[0]["model"], "claude-opus-5-5");
+        assert!(calls[0].get("tokens").is_none());
+        // The sub-agent alone, its model named as not the session's.
+        assert_eq!(
+            calls[1]["tokens"],
+            serde_json::json!([
+                "tokens-in:1",
+                "tokens-out:4",
+                "tokens-cache-read:0",
+                "tokens-cache-write:0",
+                "tokens-cache-write-1h:0",
+                "tokens-in@claude-haiku-5-5:1",
+                "tokens-out@claude-haiku-5-5:4",
+            ])
+        );
+        // The session: its own answers and its sub-agent's; no sub-agent fields.
+        assert_eq!(calls[2]["tokens"][1], "tokens-out:14");
+        assert!(calls[2].get("subagent").is_none());
+        let sent = calls.iter().map(Value::to_string).collect::<String>();
+        assert!(
+            !sent.contains(".jsonl") && !sent.contains("/src/"),
+            "{sent}"
+        );
+        // The hub's entries carry both events.
+        let file = st.path().join("settings.json");
+        configure(&file, HookFormat::Claude, "claude-code", &AGENT_EVENTS).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            v["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+            "devstack hook subagent-stop --agent claude-code"
+        );
     }
 
     /// Slow upstreams do not take the dispatcher past the agent's limit:

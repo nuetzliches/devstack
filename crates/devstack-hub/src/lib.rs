@@ -63,6 +63,7 @@ mod share;
 mod shared;
 mod stdio;
 mod summary;
+mod tokens;
 mod transcript;
 pub mod tray;
 pub mod upstreams;

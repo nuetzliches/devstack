@@ -26,7 +26,7 @@ describe('the flow tab', () => {
   it('shows each hook in its phase, with a tooltip that says when, on what condition and how often', async () => {
     const { el, unmount } = await mount();
     const phases = [...el.querySelectorAll<HTMLElement>('[data-testid="skills-flow-phase"]')].map((p) => p.dataset.phase);
-    expect(phases).toEqual(['start', 'prompt', 'answer', 'lane-stop', 'end']);
+    expect(phases).toEqual(['start', 'prompt', 'answer', 'subagent-stop', 'lane-stop', 'end']);
     const start = el.querySelector<HTMLElement>('[data-key="default/core/work-session#0"]')!;
     const tip = start.querySelector('[data-testid="skills-flow-tip"]')!.textContent!;
     expect(tip).toContain('at the start of a session');
@@ -44,6 +44,12 @@ describe('the flow tab', () => {
     expect(tool).toContain('the repository (its origin, without credentials), the model and the effort');
     expect(tool).toContain('nothing reaches the agent');
     expect(tool).toContain('only those the allow list of timetrack lets through');
+    // A sub-agent's end (#752), and the token counts it sends (#744).
+    const sub = el.querySelector<HTMLElement>('[data-key="default/core/work-session#3"]')!;
+    const subTip = sub.querySelector('[data-testid="skills-flow-tip"]')!.textContent!;
+    expect(subTip).toContain('when a sub-agent ends');
+    expect(subTip).toContain('at the end of every sub-agent');
+    expect(subTip).toContain('the token counts, read from the transcript on this machine');
     unmount();
   });
 

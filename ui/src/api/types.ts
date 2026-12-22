@@ -187,7 +187,7 @@ export type SkillState = {
 };
 
 /** When a hook gives its text. */
-export type HookEvent = 'session-start' | 'prompt-submit' | 'lane-stop' | 'session-end' | 'stop';
+export type HookEvent = 'session-start' | 'prompt-submit' | 'lane-stop' | 'session-end' | 'stop' | 'subagent-start' | 'subagent-stop';
 
 /** A hook of a skill as the hub gives it (#482). */
 export type HookDetail = {

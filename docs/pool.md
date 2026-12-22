@@ -1255,7 +1255,8 @@ answer, such as a session's timer.
 
 ```toml
 [[hook]]
-event = "prompt-submit"          # also "session-start", "stop" (end of each answer), "session-end"
+event = "prompt-submit"          # also "session-start", "stop" (end of each answer), "session-end",
+                                 # "subagent-start", "subagent-stop" (a sub-agent starts, ends)
 upstream = "timetrack"           # required: the pool's upstream whose tool it calls
 tool = "session_event"           # called on every such event; no `context`, `match` or `once`
 ```
@@ -1285,6 +1286,33 @@ start. A hub before 0.57.0 skips a `stop` hook but leaves out all hooks of
 a skill with a `tool` on another event: give tool hooks a skill of their
 own while members run older releases. From 0.57.0 a hub leaves out only a
 hook with a key it does not know yet, and keeps the skill's others.
+
+`subagent-start` and `subagent-stop` (from 0.62.0; #752) are Claude Code's
+and Codex's `SubagentStart` and `SubagentStop`, and take tool hooks only:
+nothing reaches the agent or the sub-agent. A sub-agent that runs in the
+background ends after the answer that started it; its `subagent-stop` says
+when. Their tool gets two fields more: `subagent` (the sub-agent's id) and
+`subagent_type` (`Explore`, `Plan`, or the name of an agent of one's own);
+`session` stays the session that started it. Whether it ran in the
+background the agents do not say. A hub before 0.62.0 skips these hooks and
+keeps the skill's others.
+
+At the end of an answer (`stop`), of a session (`session-end`) and of a
+sub-agent (`subagent-stop`) the tool also gets `tokens` (#744): the token
+counts as tags, `tokens-in:<n>`, `tokens-out:<n>`, `tokens-cache-read:<n>`,
+`tokens-cache-write:<n>` (5 minutes and one hour together) and
+`tokens-cache-write-1h:<n>` (the hour's part, where the transcript says it),
+then `tokens-<kind>@<model>:<n>` for each model other than the session's
+(the sub-agents'), only kinds that are not 0, 25 tags at most. On `stop` and
+`session-end` it is the session's whole count from its start, its
+sub-agents' included, not this answer's: a lost report is made good by the
+next. On `subagent-stop` it is that sub-agent's alone. devstack reads the
+agent's transcript on this machine for it (Claude Code: the last `usage` of
+each answer; Codex: the rollout's last `token_count`, without the hour's part
+and the models) and sends only the counts and model names, never the
+transcript or its path. It reads a transcript from where the last count
+stopped; with no time left within the hook's limits, `tokens` is left out
+this time.
 
 A hook only gives text to the agent's context, or calls a tool of an
 upstream the member accepted; no command of a pool runs on a member's

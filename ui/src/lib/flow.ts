@@ -14,7 +14,7 @@ export type FlowNode = {
   color: number;
 };
 
-export type PhaseId = 'start' | 'prompt' | 'answer' | 'lane-stop' | 'end';
+export type PhaseId = 'start' | 'prompt' | 'answer' | 'subagent-start' | 'subagent-stop' | 'lane-stop' | 'end';
 
 /** A phase of a session and the hooks that give their text in it. */
 export type Phase = {
@@ -52,6 +52,9 @@ const PHASES: { id: PhaseId; event: HookEvent; title: string; trigger: string }[
   { id: 'start', event: 'session-start', title: 'A session starts', trigger: 'every new session, and again after its context was cleared' },
   { id: 'prompt', event: 'prompt-submit', title: 'A prompt matches', trigger: 'you send a prompt that matches the hook\'s pattern' },
   { id: 'answer', event: 'stop', title: 'An answer ends', trigger: 'the agent finished an answer: the hook calls its upstream\'s tool, nothing reaches the agent' },
+  // #752: a sub-agent's start and end, tool hooks only.
+  { id: 'subagent-start', event: 'subagent-start', title: 'A sub-agent starts', trigger: 'the agent started a sub-agent: the hook calls its upstream\'s tool, nothing reaches either' },
+  { id: 'subagent-stop', event: 'subagent-stop', title: 'A sub-agent ends', trigger: 'a sub-agent finished, also one that ran in the background after the answer: the hook calls its upstream\'s tool' },
   { id: 'lane-stop', event: 'lane-stop', title: 'A lane stops', trigger: 'devstack lane stop, or the agent\'s lane_stop: the text follows its output' },
   { id: 'end', event: 'session-end', title: 'A session ends', trigger: 'the agent ends the session: devstack notes it, the next session in the same working tree gets the text' },
 ];
@@ -76,17 +79,28 @@ export function phases(nodes: FlowNode[]): Phase[] {
 
 /** How often a hook gives its text, in words. */
 export function onceText(h: HookDetail): string {
-  if (h.tool) return h.event === 'stop' ? 'at the end of every answer' : h.event === 'session-end' ? 'at the end of the session' : h.event === 'prompt-submit' ? 'on every prompt' : 'at every start';
+  if (h.tool) {
+    const when: Partial<Record<HookEvent, string>> = {
+      stop: 'at the end of every answer',
+      'session-end': 'at the end of the session',
+      'prompt-submit': 'on every prompt',
+      'subagent-start': 'at the start of every sub-agent',
+      'subagent-stop': 'at the end of every sub-agent',
+    };
+    return when[h.event] ?? 'at every start';
+  }
   if (h.event === 'lane-stop') return 'on every stop';
   if (h.event === 'session-end') return 'once, at the next start';
   return h.once === 'match' ? 'once a session for each match' : 'once a session';
 }
 
 /**
- * What a tool hook sends to its upstream's tool, every call (#672, #682):
- * never the prompt, the transcript or a local path.
+ * What a tool hook sends to its upstream's tool, every call (#672, #682;
+ * the sub-agent and the token counts #752, #744): never the prompt, the
+ * transcript or a local path.
  */
-export const TOOL_HOOK_SENDS = 'the event, the session id, the agent, the repository (its origin, without credentials), the model and the effort';
+export const TOOL_HOOK_SENDS =
+  'the event, the session id, the agent, the repository (its origin, without credentials), the model and the effort; for a sub-agent its id and type; at the end of an answer, a session or a sub-agent the token counts, read from the transcript on this machine';
 
 /** Where a tool hook's answer goes, in words. */
 export function answerText(h: HookDetail): string {
@@ -156,6 +170,8 @@ export function recordText(r: ActivityRecord, skillOf: (key: string) => string |
     'lane-stop': 'lane stop',
     'session-end': 'session end',
     stop: 'end of an answer',
+    'subagent-start': 'start of a sub-agent',
+    'subagent-stop': 'end of a sub-agent',
   };
   const names = [...new Set(r.hooks.map((h) => skillOf(refKey(h)) ?? h.skill))];
   if (r.recorded) return { title: `End noted: ${names.join(', ')}`, detail: 'given at the next start in this working tree' };

@@ -19,7 +19,8 @@
 //!
 //! ```toml
 //! [[hook]]
-//! event = "stop"                   # or "session-start", "prompt-submit", "session-end"
+//! event = "stop"                   # or "session-start", "prompt-submit", "session-end",
+//!                                  # "subagent-start", "subagent-stop"
 //! upstream = "tracker"             # required with `tool`
 //! tool = "session_event"           # called on every such event, through the hub
 //! ```
@@ -58,6 +59,11 @@ pub enum Event {
     /// The agent finished an answer. No text reaches the model there: tool
     /// hooks only (#672).
     Stop,
+    /// The session started a sub-agent. Tool hooks only (#752).
+    SubagentStart,
+    /// A sub-agent of the session finished, perhaps long after the answer
+    /// that started it (one in the background). Tool hooks only (#752).
+    SubagentStop,
 }
 
 impl Event {
@@ -68,6 +74,8 @@ impl Event {
             Event::SessionEnd => "session-end",
             Event::LaneStop => "lane-stop",
             Event::Stop => "stop",
+            Event::SubagentStart => "subagent-start",
+            Event::SubagentStop => "subagent-stop",
         }
     }
 
@@ -78,8 +86,19 @@ impl Event {
             "session-end" => Some(Event::SessionEnd),
             "lane-stop" => Some(Event::LaneStop),
             "stop" => Some(Event::Stop),
+            "subagent-start" => Some(Event::SubagentStart),
+            "subagent-stop" => Some(Event::SubagentStop),
             _ => None,
         }
+    }
+
+    /// Whether no text reaches the model on this event: it takes tool hooks
+    /// only (`stop`, `subagent-start`, `subagent-stop`).
+    pub fn tools_only(self) -> bool {
+        matches!(
+            self,
+            Event::Stop | Event::SubagentStart | Event::SubagentStop
+        )
     }
 }
 
@@ -222,15 +241,19 @@ fn is_event_name(s: &str) -> bool {
 fn check(r: Raw, files: &BTreeMap<String, Vec<u8>>) -> Result<Hook, String> {
     let event = Event::parse(&r.event).ok_or_else(|| {
         format!(
-            "`{}`: the event is session-start, prompt-submit, session-end, stop or lane-stop",
+            "`{}`: the event is session-start, prompt-submit, session-end, stop, \
+             subagent-start, subagent-stop or lane-stop",
             r.event
         )
     })?;
     if let Some(t) = r.tool.clone() {
         return check_tool(event, &t, r);
     }
-    if event == Event::Stop {
-        return Err("a `stop` hook calls a `tool`: no text reaches the agent there".into());
+    if event.tools_only() {
+        return Err(format!(
+            "a `{}` hook calls a `tool`: no text reaches the agent there",
+            event.as_str()
+        ));
     }
     if let Some(p) = &r.pattern {
         if event != Event::PromptSubmit {
@@ -293,7 +316,11 @@ fn check_upstream(u: &str) -> Result<(), String> {
 /// no session.
 fn check_tool(event: Event, tool: &str, r: Raw) -> Result<Hook, String> {
     if event == Event::LaneStop {
-        return Err("a `tool` is for session-start, prompt-submit, stop or session-end".into());
+        return Err(
+            "a `tool` is for session-start, prompt-submit, stop, session-end, \
+             subagent-start or subagent-stop"
+                .into(),
+        );
     }
     // `__` divides an upstream's prefix from its tool: a name with it, or
     // one that starts or ends with `_`, could read as another upstream's
@@ -538,6 +565,21 @@ tool = "session_event"
         assert!(h.iter().all(|h| h.context.is_empty()));
         assert_eq!(h[1].event, Event::Stop);
         assert_eq!(Event::parse("stop"), Some(Event::Stop));
+        // A sub-agent's start and end take tool hooks only (#752).
+        for e in [Event::SubagentStart, Event::SubagentStop] {
+            assert_eq!(Event::parse(e.as_str()), Some(e));
+            let tool = format!(
+                "[[hook]]\nevent = \"{}\"\nupstream = \"t\"\ntool = \"session_event\"",
+                e.as_str()
+            );
+            assert_eq!(of_files(&files(&tool)).unwrap()[0].event, e);
+            let text = format!("[[hook]]\nevent = \"{}\"\ncontext = \"x\"", e.as_str());
+            assert!(
+                of_files(&files(&text))
+                    .unwrap_err()
+                    .contains("calls a `tool`")
+            );
+        }
 
         let wrong = |s: &str| of_files(&files(s)).unwrap_err();
         let base =

@@ -33,6 +33,7 @@ describe('the flow', () => {
       'default/core/work-session#0',
       'default/core/work-session#1',
       'default/core/work-session#2',
+      'default/core/work-session#3',
       'default/core/work-issue#0',
       'default/core/session-end#0',
       'default/core/session-end#1',
@@ -40,7 +41,7 @@ describe('the flow', () => {
     expect(new Set(nodes.filter((n) => n.skill === 'work-session').map((n) => n.color)).size).toBe(1);
     expect(nodes.find((n) => n.skill === 'work-issue')!.color).not.toBe(nodes[0].color);
     const p = phases(nodes);
-    expect(p.map((x) => x.id)).toEqual(['start', 'prompt', 'answer', 'lane-stop', 'end']);
+    expect(p.map((x) => x.id)).toEqual(['start', 'prompt', 'answer', 'subagent-stop', 'lane-stop', 'end']);
     // The prompt's hooks by pattern: closing words and ticket references apart.
     const prompt = p.find((x) => x.id === 'prompt')!;
     expect(prompt.groups.map((g) => g.nodes.map((n) => n.skill))).toEqual([['work-session'], ['work-issue']]);
@@ -51,6 +52,7 @@ describe('the flow', () => {
     const tool = mockHookDetails['work-session'].find((h) => h.tool)!;
     expect(onceText(tool)).toBe('at the end of every answer');
     expect(onceText({ ...tool, event: 'prompt-submit' })).toBe('on every prompt');
+    expect(onceText({ ...tool, event: 'subagent-start' })).toBe('at the start of every sub-agent');
     expect(conditionText(tool)).toBe('the upstream timetrack is accepted, and the hub runs');
     expect(onceText(mockHookDetails['work-session'][0])).toBe('once a session');
   });
