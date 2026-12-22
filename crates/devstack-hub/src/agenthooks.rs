@@ -626,6 +626,7 @@ fn tool_args(event: Event, agent: &str, input: &Input, repo: Option<String>) -> 
         .model
         .as_ref()
         .and_then(|m| m.as_str().or_else(|| m["id"].as_str()))
+        .filter(|m| crate::tokens::is_model_id(m))
         .map(str::to_string)
         .or_else(|| input.transcript_path.as_deref().and_then(transcript_model));
     if let Some(m) = model {
@@ -709,14 +710,13 @@ fn transcript_model(path: &str) -> Option<String> {
     let mut buf = Vec::new();
     f.take(TRANSCRIPT_TAIL).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let id = regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$").expect("valid");
     text.lines().rev().find_map(|line| {
         let v: Value = serde_json::from_str(line).ok()?;
         if v["type"] != "assistant" {
             return None;
         }
         let m = v["message"]["model"].as_str()?;
-        id.is_match(m).then(|| m.to_string())
+        crate::tokens::is_model_id(m).then(|| m.to_string())
     })
 }
 

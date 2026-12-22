@@ -935,6 +935,11 @@ impl Supervisor {
         if let Some((id, _)) = &artifact {
             let mut pers = self.persisted.lock().unwrap();
             pers.main.insert(name.into(), id.clone());
+            // A restored build keeps what it was chosen for: that is what
+            // `follow_restore` compares the tree with.
+            if !restored {
+                pers.settled.insert(name.into(), id.clone());
+            }
             pers.save(&self.state_dir);
         }
         // The tree as it is now is main: a held candidate is older than it.

@@ -371,6 +371,13 @@ Decided while building, not on the card:
   session transcript's last answer).
 - Codex gets `tokens` only where its hook input names the rollout
   (`transcript_path`); a sub-agent's, where it names `agent_transcript_path`.
+- Once the session itself changed its model, every model gets its tags, the
+  first too: a reader gives what no tag names to the session's model, and may
+  have kept the first or the last (code review before 0.62.0).
+- A model's name leaves the machine, in `model` and in the tags, only when it
+  looks like a model's id (`tokens::is_model_id`): a gateway for a local
+  model may name it by its path. Its tokens count in the sums (security
+  review before 0.62.0).
 - Measured on a session transcript of 3 MB: 120 ms for the first count,
   5 ms for the next; the tags equal those of the session review's script.
 

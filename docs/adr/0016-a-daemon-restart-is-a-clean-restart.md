@@ -131,3 +131,19 @@ comes as a candidate with the path `(build definition)`, which no
 `hold_if_changed` pattern matches. Test
 `a_changed_build_definition_follows_the_restore` in
 `crates/devstack/tests/daemon_lifecycle.rs`.
+
+*Noted 2026-12-22, before a release had the note above:* a restored build
+can differ from the tree for two more reasons, and comparing the two ids
+took both for a changed definition (code review before 0.62.0). After a
+`rollback` the user chose it: `down` and `up` took the choice back. And a
+change `down` caught before its build was done, a migration say, went live
+past `hold_if_changed`. `state.json` now keeps per service the build id of
+the tree its main was chosen for (`settled`): the promoted build's, or after
+a `rollback` that of the tree then. `follow_restore` compares the tree the
+last daemon left, and the tree now, with it, with the restored build and
+with a held one; another one comes with the path `(changed before this
+start)`, beside the files changed since, and a service with
+`hold_if_changed` holds it, since what it contains is not known. A state
+without `settled` (0.61.0 and earlier) takes the tree of its first start as
+settled. Tests `a_restore_keeps_a_rollback` and
+`a_restore_keeps_the_schema_gate`, same file.

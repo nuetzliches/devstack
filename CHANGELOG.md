@@ -24,12 +24,13 @@ and listed with their assets on the
   the sub-agent's id and type besides the usual fields; nothing reaches the
   agent. A hub before 0.62.0 skips these hooks and keeps the skill's others.
 - A tool hook at the end of an answer, of a session or of a sub-agent gets
-  the token count (#744): the session's from its start, its sub-agents'
-  included (at a sub-agent's end that sub-agent's alone), as the tags the
-  session review writes (`tokens-in:<n>`, `tokens-out:<n>`, …,
+  the token count (#744): the session's from its start, with Claude Code its
+  sub-agents' included (at a sub-agent's end that sub-agent's alone), as the
+  tags the session review writes (`tokens-in:<n>`, `tokens-out:<n>`, …,
   `tokens-out@<model>:<n>`). devstack reads the transcript on this machine
   and sends only the counts, never the transcript or a path; a session that
-  ends without its review still reports what it used.
+  ends without its review still reports what it used. PRIVACY.md says what
+  such a hook sends.
 - A pool's admin can make an MCP upstream exclusive (`devstack pool
   upstreams add … --exclusive`, or the checkbox on the pool's upstreams
   page): the pool reaches that service only through devstack. For each such
@@ -44,14 +45,15 @@ and listed with their assets on the
 ### Fixed
 
 - A command's `exec` step that is stopped (its `timeout`, or a cancel) now
-  checks that its whole process tree is gone (#751). On Windows, after the
-  step's job was ended, a process that outlived it (a descendant of the step
-  found by parent process, or one still in the job) is ended through the
-  process tree, and the message says so: "…, and was stopped with its 6
-  processes; 2 of them had outlived its job and were ended by the process
-  tree: node.exe (pid 4711), …". The command's log says the same for a
-  cancel; their command lines go to the daemon's diagnostic log only
-  (`command_step_stopped`). The case in #751, where a step's Playwright
+  checks that its whole process tree is gone (#751). On Windows, the step's
+  descendants are noted before its job is ended; one that outlived it, or
+  one still in the job, is ended by itself, and the message says so: "…, and
+  was stopped with its 6 processes; 2 of them had outlived its job and were
+  ended by the process tree: node.exe (pid 4711), …", or that one could not
+  be ended and still runs. The command's log says the same for a cancel;
+  their command lines go to the daemon's diagnostic log only
+  (`command_step_stopped`), and not to an agent that reads it
+  (`diagnostics`). The case in #751, where a step's Playwright
   workers kept running after its timeout, is not reproduced yet: in every
   attempt the job ended the whole tree.
 - The placement preview holds the floor the stack file declares (#731).
@@ -82,9 +84,18 @@ and listed with their assets on the
   the build last promoted (ADR-0016) and makes a candidate only for files
   that changed since the last daemon synced the tree; with the files as they
   were, a static service kept serving the output of its old `build` command,
-  healthy, until a `restart`. The start now compares the restored build with
-  the build id the stack file gives, and a difference comes as a candidate
-  (`not yet active: building …` in `devstack status`, then switched in).
+  healthy, until a `restart`. devstack now keeps which state of the tree the
+  running build was chosen for, and a start on another one builds it as a
+  candidate (`not yet active: building …` in `devstack status`, then switched
+  in). That holds too for a change that `down` caught before its build was
+  done, which was forgotten until the next save. A build you went back to
+  with `rollback` stays. With `hold_if_changed`, such a candidate waits for
+  `devstack promote`: whether a schema input is among the changes is not
+  known then.
+- A build that failed after one of its sources changed while it ran no longer
+  leaves an incremental build tool with outputs of the old source: the next
+  build could publish them under its new id, as one after a discarded build
+  could before 0.61.0.
 
 ## [0.61.0] - 2026-12-15
 

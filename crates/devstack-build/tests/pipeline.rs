@@ -459,6 +459,64 @@ fn a_discarded_builds_outputs_are_written_again() {
     );
 }
 
+/// Review before 0.62.0, finding 5: a build that fails after a source was
+/// synced while it ran wrote outputs from the old source all the same. The
+/// build after it must not take them as up to date either.
+#[test]
+fn a_failed_builds_outputs_of_old_sources_are_written_again() {
+    let r = repo();
+    fs::write(r.path().join("src/a.txt"), "v1").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let layout = Layout::new(state.path());
+    let mut snap = Snapshot::open(r.path(), &layout.lane("main")).unwrap();
+    snap.sync().unwrap();
+    let builder = Builder::new(layout.clone(), &Default::default()).unwrap();
+    // Fails at its end while `fail` is there (no input of the service).
+    let fails = if cfg!(windows) {
+        "& if exist fail exit 3"
+    } else {
+        "&& [ ! -e fail ]"
+    };
+    let svc = service(&format!(
+        "build = '{MTIME_INCREMENTAL} {fails}'\noutput = \"out\"\nrun = \"x\"\nwatch = [\"src/**\"]\n"
+    ));
+    let fail = snap.dir.join("fail");
+    fs::write(&fail, "").unwrap();
+
+    let id0 = build_id(&snap.manifest, &svc).unwrap();
+    let mut run = builder.start("main", &snap, "s", &svc).unwrap();
+    let t = std::time::Instant::now();
+    while !snap.dir.join("in.tmp").exists() {
+        assert!(t.elapsed() < Duration::from_secs(20), "it never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::write(r.path().join("src/a.txt"), "v2").unwrap();
+    assert_eq!(snap.sync().unwrap().copied, 1);
+    let now = build_id(&snap.manifest, &svc).unwrap();
+    let out = loop {
+        if let Some(o) = builder.poll_checked(&mut run, &|| now == id0).unwrap() {
+            break o;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        matches!(out, Outcome::Failed { exit_code, .. } if exit_code != 0),
+        "{out:?}"
+    );
+
+    fs::remove_file(&fail).unwrap();
+    let mut run = builder.start("main", &snap, "s", &svc).unwrap();
+    let out = builder.wait(&mut run).unwrap();
+    let Outcome::Published { dir, .. } = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap().trim(),
+        "v2",
+        "the artifact holds the source its id says"
+    );
+}
+
 /// Another service in the same snapshot: writes `bout/b.txt` where every
 /// service builds (the copy's root).
 #[cfg(windows)]

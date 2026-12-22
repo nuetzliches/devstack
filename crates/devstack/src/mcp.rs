@@ -1391,7 +1391,7 @@ fn call(name: &str, args: &Value, file: &Path) -> Result<String> {
             } else {
                 lines
                     .iter()
-                    .map(|l| devstack_daemon::diag::pretty(l))
+                    .map(|l| devstack_daemon::diag::pretty_for_agent(l))
                     .collect::<Vec<_>>()
                     .join("\n")
             })

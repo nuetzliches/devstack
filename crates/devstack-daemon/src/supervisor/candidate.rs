@@ -1,6 +1,6 @@
 //! The candidate pipeline (ADR-0003) and the promotion gate (ADR-0013).
 
-use super::{DEBOUNCE, DEFINITION, Held, RESCAN, STOPPED, SUPERSEDED, Supervisor, first_lines};
+use super::{DEBOUNCE, Held, RESCAN, STOPPED, SUPERSEDED, Supervisor, UNSETTLED, first_lines};
 use crate::state::{Candidate, NoticeLevel, Status, now_ms};
 use devstack_config::model::Service;
 use std::collections::{BTreeMap, BTreeSet};
@@ -255,7 +255,13 @@ impl Supervisor {
             .unwrap()
             .get(name)
             .map(|h| h.reason.clone());
-        if let Some(reason) = hold_reason(&svc, paths).or(waiting) {
+        // After a restore what the gate knew before says more.
+        let reason = if paths.contains(UNSETTLED) {
+            waiting.or_else(|| hold_reason(&svc, paths))
+        } else {
+            hold_reason(&svc, paths).or(waiting)
+        };
+        if let Some(reason) = reason {
             self.hold(name, Some(artifact.clone()), reason.clone());
             self.set_candidate(
                 name,
@@ -427,11 +433,13 @@ impl Supervisor {
 
     /// After a restore: what changed in the tree while no daemon watched it
     /// becomes a candidate, as if the watcher had seen it (a promotion gate
-    /// sees those paths too). So does a changed build definition (`build`,
-    /// `output`, `cwd`, `prepare`, `watch`): the files may be as the last
-    /// daemon left them while the restored build `restored` was made by a
-    /// definition the stack file no longer holds, and only the build id
-    /// tells.
+    /// sees those paths too). So does a tree that is not the one the restored
+    /// build `restored` was chosen for, though no file differs from what the
+    /// last daemon left: the stack file changed the build definition
+    /// (`build`, `output`, `cwd`, `prepare`, `watch`), or `down` came before
+    /// a change was built. Only the build id tells ([`UNSETTLED`]). A build
+    /// the user went back to (`rollback`) was chosen for the tree as it was
+    /// then, so it stays (review before 0.62.0, findings 1 and 2).
     pub(super) fn follow_restore(self: &Arc<Self>, name: &str, svc: &Service, restored: &str) {
         let Some(before) = self.opened_manifest.lock().unwrap().clone() else {
             return;
@@ -445,6 +453,19 @@ impl Supervisor {
             svc.clone(),
             restored.to_string(),
         );
+        let settled = self.persisted.lock().unwrap().settled.get(&name).cloned();
+        if settled.is_none() {
+            // A state of an earlier release does not say what the build was
+            // chosen for: it may be a rollback. From here on it is known.
+            self.settle(&name, &svc);
+        }
+        // What waits for `promote` already is no news.
+        let held = self
+            .held
+            .lock()
+            .unwrap()
+            .get(&name)
+            .and_then(|h| h.artifact.as_ref().map(|(id, _)| id.clone()));
         let _ = std::thread::Builder::new()
             .name(format!("restored-{name}"))
             .spawn(move || {
@@ -468,23 +489,36 @@ impl Supervisor {
                         })
                         .cloned()
                         .collect();
-                    let tree = devstack_build::build_id(&snap.manifest, &svc).ok();
-                    if changed.is_empty()
-                        && tree
+                    let id = |m| devstack_build::build_id(m, &svc).ok();
+                    // The tree as the last daemon left it, and as it is now:
+                    // files changed since are candidates by their paths, but
+                    // must not hide an earlier change that was never built.
+                    let (left, tree) = (id(&before), id(&snap.manifest));
+                    let known = |t: &String| {
+                        [settled.as_ref(), Some(&restored), held.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|id| devstack_build::built_from(id, t))
+                    };
+                    let unsettled = settled.is_some()
+                        && !tree
                             .as_ref()
-                            .is_some_and(|t| !devstack_build::built_from(&restored, t))
-                    {
+                            .is_some_and(|t| devstack_build::built_from(&restored, t))
+                        && (left.as_ref().is_some_and(|t| !known(t))
+                            || changed.is_empty() && tree.as_ref().is_some_and(|t| !known(t)));
+                    if unsettled {
                         crate::diag::info(
-                            "restored_definition_changed",
+                            "restored_unsettled",
                             serde_json::json!({ "lane": me.lane, "service": name,
-                                "restored": restored, "tree": tree }),
+                                "restored": restored, "settled": settled,
+                                "left": left, "tree": tree }),
                         );
-                        vec![DEFINITION.to_string()]
-                    } else {
-                        changed
                     }
+                    let mut paths = changed;
+                    paths.extend(unsettled.then(|| UNSETTLED.to_string()));
+                    paths
                 };
-                if !changed.is_empty() && changed[0] != DEFINITION {
+                if changed.iter().any(|p| p != UNSETTLED) {
                     crate::diag::info(
                         "restored_tree_changed",
                         serde_json::json!({ "lane": me.lane, "service": name, "paths": changed }),
@@ -512,11 +546,14 @@ fn hold_reason(svc: &Service, paths: &BTreeSet<String>) -> Option<String> {
             "the file watcher lost events, so whether schema inputs changed is not known".into(),
         );
     }
-    // The marker of a changed definition is no file: a broad glob (`**`)
-    // must not read it as a schema input.
+    if paths.contains(UNSETTLED) {
+        return Some(
+            "it changed before this start, so whether schema inputs changed is not known".into(),
+        );
+    }
     let hit: Vec<&str> = paths
         .iter()
-        .filter(|x| x.as_str() != DEFINITION && set.is_match(x.as_str()))
+        .filter(|x| set.is_match(x.as_str()))
         .map(String::as_str)
         .collect();
     (!hit.is_empty()).then(|| format!("changes schema inputs ({})", hit.join(", ")))

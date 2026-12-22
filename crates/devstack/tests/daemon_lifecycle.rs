@@ -2501,7 +2501,7 @@ fn a_changed_build_definition_follows_the_restore() {
         s.diag()
     );
     assert!(
-        !s.daemon_log().contains("restored_definition_changed"),
+        !s.daemon_log().contains("restored_unsettled"),
         "{}",
         s.diag()
     );
@@ -2521,6 +2521,114 @@ fn a_changed_build_definition_follows_the_restore() {
         "the changed definition arrives as a candidate\n{}",
         s.diag()
     );
+    s.ok(&["down"]);
+}
+
+/// A stack with one static service `site` whose build takes a while, so that
+/// `down` can come in the middle of one, and whose `schema/` is gated; up,
+/// with its first build's id.
+fn slow_gated_site() -> (Stack, String) {
+    let s = Stack::new(false);
+    let toml = format!(
+        "version = 1\n[stack]\nname = \"settled\"\n[services.site]\nkind = \"static\"\nbuild = \"{}\"\noutput = \"src/Site\"\nwatch = [\"src/Site/**\"]\nport = {}\npromote = {{ hold_if_changed = [\"src/Site/schema/**\"] }}\n",
+        runs_for(4),
+        s.site_port
+    );
+    std::fs::write(s.file(), toml).unwrap();
+    s.ok(&["up"]);
+    s.wait_site("the first build runs", &|| s.site_runs());
+    let first = s.build_of("site");
+    (s, first)
+}
+
+impl Stack {
+    /// `running` after a start, `healthy` after a swap (it has no check).
+    fn site_runs(&self) -> bool {
+        matches!(self.state("site").as_str(), "running" | "healthy")
+            && !self.build_of("site").is_empty()
+    }
+
+    fn site_candidate(&self) -> Value {
+        self.service_view("site")["candidate"].clone()
+    }
+
+    fn wait_site(&self, what: &str, cond: &dyn Fn() -> bool) {
+        assert!(
+            wait_for(cond, Duration::from_secs(60)),
+            "{what}\ncandidate: {}\n{}",
+            self.site_candidate(),
+            self.diag()
+        );
+    }
+}
+
+/// A rollback stays after `down` and `up` (review before 0.62.0, finding 1):
+/// the build that runs differs from the tree because the user chose so.
+#[test]
+fn a_restore_keeps_a_rollback() {
+    if !enabled("DEVSTACK_INTEGRATION") {
+        eprintln!("skipped: set DEVSTACK_INTEGRATION=1");
+        return;
+    }
+    let (s, first) = slow_gated_site();
+    s.edit_site("<p>second</p>");
+    s.wait_site("the edit goes live", &|| {
+        s.site_runs() && s.build_of("site") != first && s.site_candidate().is_null()
+    });
+    s.ok(&["rollback", "site"]);
+    assert_eq!(s.build_of("site"), first);
+
+    s.ok(&["down"]);
+    s.ok(&["up"]);
+    s.wait_site("restored", &|| s.site_runs());
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(
+        s.build_of("site"),
+        first,
+        "the build the user went back to stays\n{}",
+        s.diag()
+    );
+    assert!(s.site_candidate().is_null(), "{}", s.diag());
+    // An edit after it comes as one always does.
+    s.edit_site("<p>third</p>");
+    s.wait_site("the next edit goes live", &|| {
+        s.site_runs() && s.build_of("site") != first
+    });
+    s.ok(&["down"]);
+}
+
+/// A schema input saved, and `down` before its build is done: the next start
+/// builds the change and holds it for `promote` (review before 0.62.0,
+/// finding 2); it neither goes live on its own nor is forgotten.
+#[test]
+fn a_restore_keeps_the_schema_gate() {
+    if !enabled("DEVSTACK_INTEGRATION") {
+        eprintln!("skipped: set DEVSTACK_INTEGRATION=1");
+        return;
+    }
+    let (s, first) = slow_gated_site();
+    let schema = s.dir.path().join("src/Site/schema");
+    std::fs::create_dir_all(&schema).unwrap();
+    std::fs::write(schema.join("v2.sql"), "a new table").unwrap();
+    s.wait_site("its build starts", &|| {
+        s.site_candidate()["state"] == "building"
+    });
+    s.ok(&["down"]);
+    // An edit no gate minds, made while no daemon runs, does not hide it.
+    s.edit_site("<p>meanwhile</p>");
+    s.ok(&["up"]);
+    s.wait_site("held or live", &|| {
+        s.site_candidate()["state"] == "held" || (s.site_runs() && s.build_of("site") != first)
+    });
+    assert_eq!(
+        s.build_of("site"),
+        first,
+        "a schema change waits for `promote`\n{}",
+        s.diag()
+    );
+    assert_eq!(s.site_candidate()["state"], "held", "{}", s.diag());
+    s.ok(&["promote", "site"]);
+    assert_ne!(s.build_of("site"), first);
     s.ok(&["down"]);
 }
 

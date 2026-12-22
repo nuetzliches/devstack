@@ -591,6 +591,12 @@ impl Builder {
 
     fn finish(&self, r: &Running, code: i32, fresh: &dyn Fn() -> bool) -> Result<Outcome> {
         if code != 0 {
+            // What it wrote before it failed may be from sources synced away
+            // under it, as a discarded build's is (review before 0.62.0,
+            // finding 5).
+            if !fresh() {
+                Self::mark_stale(r);
+            }
             return Ok(Outcome::Failed {
                 id: r.id.clone(),
                 exit_code: code,
@@ -598,18 +604,7 @@ impl Builder {
             });
         }
         let Some(dir) = self.publish(r, fresh)? else {
-            // Built from inputs that are no longer the snapshot's: what it
-            // wrote there is newer than sources it did not see, and an
-            // incremental build after it would keep it (#736). What it
-            // began from is kept, so the next build knows which sources
-            // changed since ([`Self::start_as`]).
-            if let Some(dir) = r.stale_mark.parent() {
-                let _ = fs::create_dir_all(dir);
-            }
-            let _ = fs::write(
-                &r.stale_mark,
-                serde_json::to_vec(&r.inputs).expect("inputs serialise"),
-            );
+            Self::mark_stale(r);
             return Ok(Outcome::Stale { id: r.id.clone() });
         };
         Ok(Outcome::Published {
@@ -617,6 +612,21 @@ impl Builder {
             dir,
             elapsed: r.started.elapsed(),
         })
+    }
+
+    /// `r` was built from inputs that are no longer the snapshot's: what it
+    /// wrote there is newer than sources it did not see, and an incremental
+    /// build after it would keep it (#736). What it began from is kept, so
+    /// the next build knows which sources changed since
+    /// ([`Self::start_as`]).
+    fn mark_stale(r: &Running) {
+        if let Some(dir) = r.stale_mark.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(
+            &r.stale_mark,
+            serde_json::to_vec(&r.inputs).expect("inputs serialise"),
+        );
     }
 
     /// Copy the output into `.tmp-<id>`, write the metadata, rename into place.
