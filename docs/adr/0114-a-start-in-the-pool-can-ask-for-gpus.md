@@ -1,6 +1,6 @@
 # ADR-0114: A start in the pool can ask for GPUs, and the dashboard shows where they are
 
-- **Status:** Accepted (card in the pull request); built
+- **Status:** Accepted (card in the pull request); built; amended 2026-12-22 (the preview holds the declared floor, #731)
 - **Date:** 2026-11-18
 - **Deciders:** project owner
 - **Related:** [ADR-0036](0036-the-pool-shows-its-capacity-over-time.md) (GPUs reported), [ADR-0049](0049-a-lanes-need-is-measured-disk-included.md) (point 5: `[lanes.need]`, a floor), [ADR-0041](0041-a-profile-says-how-a-lane-runs-for-a-purpose.md) (a profile's `need`), [ADR-0112](0112-a-node-gives-a-lane-the-gpus-it-asked-for.md) (a node gives a lane its GPUs), [ADR-0026](0026-placement-by-the-requester-admission-by-the-node.md) (point 3: where the coordinator places)
@@ -75,3 +75,58 @@ Decided while building, not on the card:
   with a start in the pool) and in the mock dashboard (a node with one free
   GPU marked red for two); with a real GPU by the next run on the WSL node
   of #168.
+
+## Addendum 2026-12-22: the preview holds the declared floor (#731)
+
+Point 2 gave the preview the stack file's GPUs as the lease's floor, but
+not its CPUs, memory and disk: `GET /v1/placement` took those as the
+requester's estimate. Once the pool had measured a repository's runs, the
+preview ranked by the measured need alone, while the lease raised it to the
+floor `[lanes.need]` (or the profile's `need`) declares (ADR-0049 point 5),
+so a node could be shown as able to take a lane its lease refused. This
+addendum extends point 2 to every part of the floor. It belongs here rather
+than in ADR-0049: ADR-0049 already says the declared need is a floor; what
+changes is the preview's contract, which this ADR's point 2 set.
+
+The owner approved the review card in the conversation on **2026-12-22**,
+both points:
+
+| # | Category | Point | Beats | Reversing costs |
+|---|---|---|---|---|
+| 1 | contract | `GET /v1/placement` gets optional `floor_cpus`, `floor_memory`, `floor_disk` (as `gpus` after ADR-0114); the coordinator puts them into the floor as the lease does, so the preview and the lease use the same formula. An older coordinator ignores them (the preview stays as today); no protocol bump. | Reinterpreting `cpus`/`memory`/`disk`; a new POST route | Additive |
+| 2 | concept | The CLI and MCP send the floor from the stack file; the hub (`/hub/pool/placement`) reads the declared need (CPUs, memory, disk, GPUs) of the stack and sends it too, so the dashboard needs no change. | Recomputing the floor client-side only | Low |
+
+As built:
+
+1. **The coordinator** (`placement_request`): `floor_cpus`, `floor_memory`
+   (bytes) and `floor_disk` (bytes, the lane's own part, `disk_lane`) go
+   with `gpus`/`gpu_memory` into the request's `floor`, a `share::Need` as
+   the lease's `LeaseRequest::floor` is; the preview and the lease both
+   take the need from `need_with` (`need_of`): the measured footprint, else
+   the estimate, raised to the floor with `Need::at_least`, then
+   `floor_need`. Nothing given: no floor, as before.
+2. **The client** (`member::placement_path`): `Local::placement` takes the
+   floor beside the estimate and sends the `floor_*` parameters that are
+   not zero; it keeps sending `cpus`, `memory`, `disk` for an older
+   coordinator, and the GPUs from the floor (else from the estimate).
+3. **The CLI and the MCP** (`client::placement`) send the lane's declared
+   need (`lanes::lane_declared_need` with the profile) as both the estimate
+   and the floor.
+4. **The hub** (`/hub/pool/placement`) reads the declared need with the
+   profile asked from the stack's file (it read only the GPUs before),
+   raises its GPUs by those the dashboard asks for (`remote::with_gpus`)
+   and sends it as the floor; the estimate is the dashboard's `cpus` and
+   `memory`, at least the declared need. The dashboard is unchanged.
+
+Decided while building, not on the card:
+
+- `floor_disk` names the lane's own disk part (`disk_lane`), as `disk` does
+  and as `floor_of` puts a stack file's `disk` into the lease's floor.
+- A floor of all zeros is no floor (the reason says "measured" without
+  "raised to what its stack file declares"), and a `floor_cpus` that is not
+  a positive finite number is ignored.
+- `lanes::lane_declared_gpus` is gone: the hub reads the whole declared
+  need, its only caller.
+- The hub sends the declared need as the estimate too, so an older
+  coordinator previews by it while the pool has not measured the
+  repository (as the CLI has since #728).

@@ -54,6 +54,15 @@ and listed with their assets on the
   (`command_step_stopped`). The case in #751, where a step's Playwright
   workers kept running after its timeout, is not reproduced yet: in every
   attempt the job ended the whole tree.
+- The placement preview holds the floor the stack file declares (#731).
+  Once the pool had measured a repository's runs, `devstack pool placement`,
+  the MCP `placement` and the dashboard ranked by the measured need alone,
+  while the lease raised it to `[lanes.need]` or the profile's `need` (CPUs,
+  memory, disk): a node could be shown as able to take a lane its lease then
+  refused. The coordinator's `GET /v1/placement` takes `floor_cpus`,
+  `floor_memory` and `floor_disk` and applies them as the lease does; the
+  CLI, the MCP and the hub send the declared need. A coordinator before
+  0.62.0 ignores them and previews as before (GPUs were held already).
 - A save made while a lane's dev server prepares its start reaches it (#736).
   A start from the lane's copy syncs the copy, runs `prepare` (`npm ci`, a
   minute for a large tree) and only then starts the process; a change that
