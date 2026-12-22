@@ -279,7 +279,7 @@ fn tags(
         if m.is_empty() || first.as_deref() == Some(m.as_str()) || t.is_zero() {
             continue;
         }
-        let more = t.tags(Some(m), false);
+        let more = t.tags(Some(m), true);
         if out.len() + more.len() > MAX_TAGS {
             break;
         }
@@ -525,7 +525,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         append(
             &sub.join("agent-x.jsonl"),
-            &answer("s1", "c", "claude-haiku-5-5", 7, 20, Some(0)),
+            &answer("s1", "c", "claude-haiku-5-5", 7, 20, Some(5)),
         );
         append(
             &sub.join("journal.jsonl"),
@@ -540,11 +540,12 @@ mod tests {
                 "tokens-out:57",
                 "tokens-cache-read:300",
                 "tokens-cache-write:30",
-                "tokens-cache-write-1h:4",
+                "tokens-cache-write-1h:9",
                 "tokens-in@claude-haiku-5-5:3",
                 "tokens-out@claude-haiku-5-5:7",
                 "tokens-cache-read@claude-haiku-5-5:100",
                 "tokens-cache-write@claude-haiku-5-5:20",
+                "tokens-cache-write-1h@claude-haiku-5-5:5",
             ]
         );
 

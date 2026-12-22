@@ -27,6 +27,9 @@ const noDetails = computed(() =>
 );
 
 function last(n: FlowNode): string {
+  // A tool called where nothing reaches the agent is not in the activity
+  // (ADR-0094, addendum 2026-12-02).
+  if (n.hook.tool && n.hook.event !== 'session-start' && n.hook.event !== 'prompt-submit') return 'called every time';
   const f = firings(records.value, n.key)[0];
   return f ? `given ${ago(f.at, props.now)}` : 'not given yet';
 }

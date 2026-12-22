@@ -9,6 +9,17 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Fixed
+
+- The token count a tool hook gets names the hour's part of the cache writes
+  per model too (`tokens-cache-write-1h@<model>:<n>`), as the session review
+  does. 0.62.0 left it out, so a reader that prices tokens took those writes
+  of a sub-agent on another model, or of every model once the session had
+  changed its own, for the cheaper 5-minute ones. The sums were right.
+- The Skills page's flow no longer says "not given yet" of a hook that calls
+  a tool at the end of an answer, a session or a sub-agent: devstack does
+  not record these calls, and it now says "called every time".
+
 ## [0.62.0] - 2026-12-22
 
 A pool's admin can make an MCP upstream exclusive: `devstack mcp` then tells
