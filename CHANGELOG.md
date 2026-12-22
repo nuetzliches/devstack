@@ -9,6 +9,20 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-22
+
+A pool's admin can make an MCP upstream exclusive: `devstack mcp` then tells
+the agent to use only its tools for that service, not a duplicate from
+another server or connector. A skill's tool hooks learn when a sub-agent
+starts and ends, and get the session's token count, read on this machine.
+devstack has a privacy policy. Fixed: the placement preview holds the need
+the stack file declares, as the lease does; `down` and `up` build a changed
+build definition, and a change that was not built yet; a save while a lane's
+dev server prepares its start reaches it; a stopped lane closes its kept
+connections, so another lane on its port is reached; a stopped command step
+checks that its whole process tree is gone; a build after a failed one no
+longer publishes outputs of an old source.
+
 ### Added
 
 - A privacy policy, [PRIVACY.md](PRIVACY.md): what devstack keeps on the
@@ -4761,7 +4775,8 @@ before are refused now, and a pool needs its nodes granted.
   a paused log view keeps its line limit; the folder dialog no longer stays
   "open" after the page gave up waiting.
 
-[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.61.0...HEAD
+[Unreleased]: https://github.com/nuetzliches/devstack/compare/v0.62.0...HEAD
+[0.62.0]: https://github.com/nuetzliches/devstack/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/nuetzliches/devstack/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/nuetzliches/devstack/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/nuetzliches/devstack/compare/v0.58.0...v0.59.0
