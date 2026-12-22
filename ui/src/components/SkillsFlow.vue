@@ -36,6 +36,8 @@ const eventWords: Record<FlowNode['hook']['event'], string> = {
   'lane-stop': 'when a lane stops (in the output of the stop)',
   'session-end': 'at the end of a session, given at the next start',
   stop: 'at the end of each answer',
+  'subagent-start': 'when a sub-agent starts',
+  'subagent-stop': 'when a sub-agent ends',
 };
 /** When a tool hook calls (#672): every event, not on a match. */
 function when(n: FlowNode): string {

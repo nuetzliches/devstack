@@ -445,7 +445,8 @@ enum Cmd {
     /// the pools' skills' hooks that apply, on stdout. Never fails.
     #[command(hide = true)]
     Hook {
-        /// `session-start`, `prompt-submit`, `stop` or `session-end`.
+        /// `session-start`, `prompt-submit`, `stop`, `session-end`,
+        /// `subagent-start` or `subagent-stop`.
         event: String,
         /// The agent (its id in the agent table).
         #[arg(long)]

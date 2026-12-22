@@ -16,6 +16,20 @@ and listed with their assets on the
   telemetry, public links, the services a pool's administrator names), who
   receives what and how to switch it off. The winget manifest names it as
   `PrivacyUrl`.
+- Two events for a skill's tool hooks, `subagent-start` and `subagent-stop`
+  (#752; [ADR-0094](docs/adr/0094-a-skill-carries-hooks-that-give-text-to-the-agents.md),
+  addendum 2026-12-22): Claude Code's and Codex's `SubagentStart` and
+  `SubagentStop`, so an upstream learns when a sub-agent runs, also one that
+  works in the background after the answer that started it. The tool gets
+  the sub-agent's id and type besides the usual fields; nothing reaches the
+  agent. A hub before 0.62.0 skips these hooks and keeps the skill's others.
+- A tool hook at the end of an answer, of a session or of a sub-agent gets
+  the token count (#744): the session's from its start, its sub-agents'
+  included (at a sub-agent's end that sub-agent's alone), as the tags the
+  session review writes (`tokens-in:<n>`, `tokens-out:<n>`, …,
+  `tokens-out@<model>:<n>`). devstack reads the transcript on this machine
+  and sends only the counts, never the transcript or a path; a session that
+  ends without its review still reports what it used.
 
 ### Fixed
 

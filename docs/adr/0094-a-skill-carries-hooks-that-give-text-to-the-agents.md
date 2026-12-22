@@ -1,6 +1,6 @@
 # ADR-0094: A skill carries hooks that give text to the agents; the hub writes one entry per agent and event, `devstack hook` picks the texts
 
-- **Status:** Accepted (card in the pull request); built; addenda 2026-11-06 (end-of-session events, #462; an upstream the agent has set up itself counts, #473), 2026-12-02 (a hook calls a tool of its upstream; event `stop`, #672)
+- **Status:** Accepted (card in the pull request); built; addenda 2026-11-06 (end-of-session events, #462; an upstream the agent has set up itself counts, #473), 2026-12-02 (a hook calls a tool of its upstream; event `stop`, #672), 2026-12-22 (a sub-agent's start and end; the token count, #752, #744)
 - **Date:** 2026-11-05
 - **Deciders:** project owner
 - **Related:** [ADR-0074](0074-a-pool-hands-out-skill-sets-the-hub-installs-them-for-the-agents.md) (skill sets, acceptance, the agent table), [ADR-0077](0077-a-sets-skills-are-grouped-and-switched-one-by-one.md) (a skill switched on and off), [ADR-0079](0079-skills-local-to-a-working-tree.md) (a skill bound to repositories), [ADR-0083](0083-the-hub-takes-out-what-an-agent-switched-off-leaves.md) (an agent switched off leaves nothing), [ADR-0069](0069-devstack-mcp-can-carry-the-tools-of-upstream-mcp-servers.md) (a pool's upstreams, accepted per member), [ADR-0071](0071-the-dashboard-writes-no-file-of-a-repository.md), [ADR-0070](0070-a-review-card-comes-before-the-code-an-adr-records-what-was-built.md); issue #453
@@ -314,3 +314,67 @@ Decided while building, not on the card:
 `crates/devstack-hub/src/poolskills.rs` (`HookDetail::tool`),
 `crates/devstack/src/doctor.rs` (`agent_hooks`), `ui/src/lib/flow.ts`,
 `ui/src/components/SkillsFlow.vue`.
+
+## Addendum 2026-12-22: a sub-agent's start and end; the token count
+
+Issues #752 and #744. The timer of a session (the tool hooks of the
+2026-12-02 addendum) stops with the session's answer; a sub-agent that works
+on in the background after it was booked nowhere, and the session's tokens
+reached its upstream only through the session review, which a session that
+crashed never had. The owner approved the review card in the conversation on
+**2026-12-22**, all four points:
+
+| # | Category | Point | Beats | Reversing costs |
+|---|---|---|---|---|
+| 1 | contract | Two new events `subagent-start` and `subagent-stop` (Claude Code's and Codex's `SubagentStart`/`SubagentStop`); they take tool hooks only, no text reaches the model or the sub-agent. | Text hooks that give the sub-agent context. | Additive: the format has users, so only ever add. |
+| 2 | trust | On these events the upstream gets `subagent` (its id) and `subagent_type` (`Explore`, or the name of an agent of one's own) besides the 2026-12-02 fields; `session` stays the parent's. No `background`: the agents do not say it; the upstream sees it in an end after the answer's `stop`. | Guessing it from `background_tasks`. | Taking a field away breaks upstreams. |
+| 3 | trust | `tokens` (#744): on `stop` and `session-end` the hub reads the transcript on this machine and sends only counts, as the tags the session review writes, the session's whole count from its start, its sub-agents' included; on `subagent-stop` that sub-agent's alone. Never the transcript or a path. | A delta per answer; sending the transcript. | The field stays; how it counts is part of the contract. |
+| 4 | concept | The hub reads a transcript on from where it stopped, keeping per transcript what it counted in its state, so a long session fits the hook's five seconds; out of time, `tokens` is left out this time and the next report makes up for it. | Reading the whole transcript every time. | Low. |
+
+As built:
+
+1. **The format** (`devstack_node::hooks`). `Event::SubagentStart`,
+   `Event::SubagentStop`; `Event::tools_only` names the events that take
+   tool hooks only (`stop` and these two). A hub before this release skips
+   them as an event it does not know (#462) and keeps the skill's others.
+2. **The entries.** Both events are agent events, `SubagentStart` and
+   `SubagentStop` for Claude Code and Codex; the dispatcher prints nothing
+   on them.
+3. **The arguments** (`agenthooks::tool_args`). `subagent` and
+   `subagent_type` from the input's `agent_id` and `agent_type`, only what
+   looks like a name (letters, digits, `._:@/-`, 100 at most).
+4. **The count** (`devstack_hub::tokens`, `agenthooks::tokens_of`). Claude
+   Code: the last `message.usage` per `message.id` (the same answer is
+   written several times while it streams; a repeat among the last 32
+   replaces its count), lines of another `sessionId` (a fork's history) left
+   out; only a line with `"usage"` in it is parsed. The session's count is
+   its transcript and `<session>/subagents/**/agent-*.jsonl`; a sub-agent's
+   is its `agent_transcript_path`. The tags are those of the session review
+   (`tokens-in`, `-out`, `-cache-read`, `-cache-write`, `-cache-write-1h`
+   where every answer said the split; `tokens-<kind>@<model>` for each other
+   model than the session's first, only kinds not 0), 25 at most: per-model
+   tags that would pass it are left out. Codex: the rollout's last
+   `token_count` (input without the cached part, cached as `cache-read`), no
+   1 h part, no models.
+5. **The state.** `hook-tokens/<hash of the path>.json` keeps the offset of
+   the last whole line read, the counts per model, the session's first
+   model and the last answers' ids; a shorter file or another session counts
+   again; a file not touched for seven days is removed at a session's start.
+   One second for the count, out of the three for the event's calls.
+
+Decided while building, not on the card:
+
+- `tokens` is not sent on `prompt-submit` (every prompt ends in a `stop`) nor
+  on `subagent-start`.
+- On `subagent-stop` the session's model, against which the sub-agent's own
+  model is named, is the `model` argument (the agent's input, else the
+  session transcript's last answer).
+- Codex gets `tokens` only where its hook input names the rollout
+  (`transcript_path`); a sub-agent's, where it names `agent_transcript_path`.
+- Measured on a session transcript of 3 MB: 120 ms for the first count,
+  5 ms for the next; the tags equal those of the session review's script.
+
+*Enforced by, added:* `crates/devstack-node/src/hooks.rs`
+(`Event::SubagentStart`, `Event::SubagentStop`, `Event::tools_only`),
+`crates/devstack-hub/src/agenthooks.rs` (`event_name`, `tool_args`,
+`tokens_of`), `crates/devstack-hub/src/tokens.rs`, `ui/src/lib/flow.ts`.
