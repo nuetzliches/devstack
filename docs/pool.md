@@ -314,7 +314,12 @@ containers each took over the last ten minutes, and as disk its tree
 (without `.git` and its state), its snapshot, artifacts, logs and volumes,
 and its Compose images; with nothing running, 0.5 CPU, 1 GiB and 10 GiB of
 disk. `[lanes.need]` and the profile's `need` in the stack file raise each
-part to what they say. The lease says the need and where it came from, in
+part to what they say, measured or not; the placement preview (`devstack
+pool placement`, the MCP `placement`, the dashboard) holds the same floor,
+since 0.62.0 for CPU, memory and disk as well as GPUs, so a node it shows as
+able to take a lane is one the lease takes
+([ADR-0114](adr/0114-a-start-in-the-pool-can-ask-for-gpus.md) addendum
+2026-12-22; a coordinator before 0.62.0 holds it for GPUs only). The lease says the need and where it came from, in
 the lane's start and in `daemon.log` (`remote_lane_need`). Of its memory it
 names the builds' part (`builds`, [ADR-0119](adr/0119-a-lanes-memory-counts-what-it-owns-and-names-its-builds.md)):
 the compilers and the build servers that stay warm after a build, the most

@@ -439,43 +439,26 @@ pub async fn history(Query(h): Query<HistoryQuery>) -> Response {
 /// `GET /hub/pool/placement?pool=&repo=&lane=&cpus=&memory=&profile=`:
 /// where the coordinator would start a lane of this machine's, best first,
 /// with why (ADR-0026 point 3), by what the lane's runs with `profile`
-/// took (ADR-0049): what the dashboard shows beside the nodes. A lane whose
-/// stack file names no lane image goes to no node (ADR-0028).
+/// took (ADR-0049), at least what its stack file declares (#731): what the
+/// dashboard shows beside the nodes. A lane whose stack file names no lane
+/// image goes to no node (ADR-0028).
 pub async fn placement(Query(q): Query<PlacementQuery>) -> Response {
-    let p = PoolQuery { pool: q.pool };
-    let profile = q.profile.filter(|p| !p.is_empty());
+    let p = PoolQuery {
+        pool: q.pool.clone(),
+    };
+    let profile = q.profile.clone().filter(|p| !p.is_empty());
     let stacks: Vec<_> = devstack_daemon::registry::list()
         .into_iter()
         .filter(|e| e.name == q.repo)
         .collect();
-    // GPUs it needs (ADR-0114): what its stack file declares, raised by
-    // those a start would ask for (`gpus`, `gpu_memory`).
+    // What its stack file declares (CPUs, memory, disk, GPUs; ADR-0049
+    // point 5): the floor the lease will hold (#731).
     let declared = stacks.iter().find_map(|e| {
-        devstack_daemon::lanes::lane_declared_gpus(&e.file, &q.lane, profile.as_deref())
+        devstack_daemon::lanes::lane_declared_need(&e.file, &q.lane, profile.as_deref())
     });
-    let asked = q
-        .gpus
-        .filter(|n| *n > 0)
-        .map(|count| devstack_node::share::GpuNeed {
-            count,
-            memory: q.gpu_memory.unwrap_or(0),
-        });
-    let gpus = devstack_daemon::remote::with_gpus(
-        declared.map(|g| devstack_node::share::Need {
-            gpus: Some(g),
-            ..Default::default()
-        }),
-        asked,
-    )
-    .and_then(|n| n.gpus);
-    let need = devstack_node::share::Need {
-        cpus: q.cpus.unwrap_or(0.0),
-        memory: q.memory.unwrap_or(0),
-        gpus,
-        ..Default::default()
-    };
+    let (need, floor) = placement_ask(declared, &q);
     match blocking(&p, move |l| {
-        let mut order = l.placement(&q.repo, &q.lane, need, profile.as_deref())?;
+        let mut order = l.placement(&q.repo, &q.lane, need, floor, profile.as_deref())?;
         let blocked = stacks
             .iter()
             .find_map(|e| devstack_daemon::lanes::lane_not_in_pool(&e.file, &q.lane));
@@ -489,6 +472,34 @@ pub async fn placement(Query(q): Query<PlacementQuery>) -> Response {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(&e),
     }
+}
+
+/// What the hub's placement asks the coordinator: the estimate (what the
+/// dashboard says, at least what the stack file declares, which is all an
+/// older coordinator reads) and the floor (`declared`, raised by the GPUs a
+/// start would ask for, ADR-0114), as the lease of `up --on pool` holds it.
+fn placement_ask(
+    declared: Option<devstack_node::share::Need>,
+    q: &PlacementQuery,
+) -> (
+    devstack_node::share::Need,
+    Option<devstack_node::share::Need>,
+) {
+    let asked = q
+        .gpus
+        .filter(|n| *n > 0)
+        .map(|count| devstack_node::share::GpuNeed {
+            count,
+            memory: q.gpu_memory.unwrap_or(0),
+        });
+    let floor = devstack_daemon::remote::with_gpus(declared, asked);
+    let base = floor.unwrap_or_default();
+    let need = devstack_node::share::Need {
+        cpus: q.cpus.unwrap_or(0.0).max(base.cpus),
+        memory: q.memory.unwrap_or(0).max(base.memory),
+        ..base
+    };
+    (need, floor)
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,6 +720,53 @@ mod tests {
         assert!(!ok("https://user@pool.example"));
         assert!(!ok("https://"));
         assert!(!ok("pool.example:4261"));
+    }
+
+    /// The dashboard's placement asks with what the stack file declares
+    /// as the floor, CPUs, memory and disk with the GPUs (#731); the
+    /// dashboard itself sends none of them.
+    #[test]
+    fn the_placement_asks_with_the_declared_floor() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devstack.toml");
+        std::fs::write(
+            &file,
+            "version = 1\n[stack]\nname = \"t\"\n[services.api]\nrun = \"x\"\n\
+             [lanes.need]\ncpus = 2\nmemory = \"4G\"\n\
+             [profiles.face]\nneed = { cpus = 6, memory = \"16G\", disk = \"60G\", gpus = { count = 1, memory = \"14G\" } }\n",
+        )
+        .unwrap();
+        let q = |s: &str| -> super::PlacementQuery {
+            let uri: axum::http::Uri = format!("/hub/pool/placement?repo=t&lane=wt{s}")
+                .parse()
+                .unwrap();
+            axum::extract::Query::try_from_uri(&uri).unwrap().0
+        };
+        let declared = devstack_daemon::lanes::lane_declared_need(&file, "wt", Some("face"));
+        let (need, floor) = super::placement_ask(declared, &q("&profile=face"));
+        let floor = floor.expect("the declared floor");
+        assert_eq!(
+            (floor.cpus, floor.memory, floor.disk_lane),
+            (6.0, 16 * GIB, 60 * GIB)
+        );
+        let g = floor.gpus.expect("the profile's GPUs");
+        assert_eq!((g.count, g.memory), (1, 14 * GIB));
+        // The estimate an older coordinator reads is at least the floor.
+        assert_eq!(need, floor);
+
+        // A start asking for more GPUs raises them; more CPUs from the
+        // dashboard raise the estimate, not the floor.
+        let declared = devstack_daemon::lanes::lane_declared_need(&file, "wt", None);
+        let (need, floor) = super::placement_ask(declared, &q("&cpus=3&gpus=2&gpu_memory=8"));
+        let floor = floor.unwrap();
+        assert_eq!((floor.cpus, floor.memory), (2.0, 4 * GIB));
+        assert_eq!(floor.gpus.map(|g| (g.count, g.memory)), Some((2, 8)));
+        assert_eq!((need.cpus, need.memory), (3.0, 4 * GIB));
+
+        // Nothing declared, nothing asked: no floor.
+        let (need, floor) = super::placement_ask(None, &q(""));
+        assert_eq!((need, floor), (devstack_node::share::Need::default(), None));
     }
 }
 

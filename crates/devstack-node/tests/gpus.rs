@@ -112,7 +112,7 @@ fn a_lane_that_needs_a_gpu_goes_only_to_a_node_with_one() {
 
     // The placement: as `devstack pool placement --profile face` asks.
     let order = dev
-        .placement("shop", "train", face(), Some("face"))
+        .placement("shop", "train", face(), Some(face()), Some("face"))
         .unwrap();
     let by = |n: &str| order.iter().find(|p| p.name == n).unwrap();
     assert!(by("gpu-box").eligible, "{order:?}");

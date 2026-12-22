@@ -867,21 +867,11 @@ fn lane_file(main_file: &Path, lane: &str) -> PathBuf {
         .unwrap_or_else(|| main_file.to_path_buf())
 }
 
-/// The GPUs `lane`'s stack file declares it needs, with `profile`
-/// (`[lanes.need] gpus`, ADR-0049): for the placement the dashboard shows
-/// (ADR-0114).
-pub fn lane_declared_gpus(
-    main_file: &Path,
-    lane: &str,
-    profile: Option<&str>,
-) -> Option<devstack_node::share::GpuNeed> {
-    lane_declared_need(main_file, lane, profile)?.gpus
-}
-
 /// What `lane`'s stack file declares it needs at least, with `profile`
 /// (`[lanes.need]` raised by the profile's `need`, ADR-0049 point 5), as
 /// the pool reads it: the floor its lease holds, GPUs included (ADR-0114),
-/// for a placement that is to say what the lease will (#728).
+/// for a placement that is to say what the lease will (#728, #731): the
+/// CLI's, the MCP's and the hub's for the dashboard.
 pub fn lane_declared_need(
     main_file: &Path,
     lane: &str,

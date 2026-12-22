@@ -3457,7 +3457,7 @@ pub fn placement(stack_file: &Path, lane: &str, profile: Option<&str>) -> Result
         // its nodes' reports, without their policies (it says so).
         let mut computed_here = false;
         let order = local
-            .placement(&repo, lane, need, profile.as_deref())
+            .placement(&repo, lane, need, Some(need), profile.as_deref())
             .or_else(|e| {
                 if !e.to_string().starts_with("404") {
                     return Err(e.to_string());
@@ -3549,7 +3549,8 @@ pub fn placement(stack_file: &Path, lane: &str, profile: Option<&str>) -> Result
 /// `profile`: what its lease will hold at least (#728), the floor its stack
 /// file declares (`[lanes.need]` raised by the profile's `need`, GPUs
 /// included), as the lease of `up --on pool` takes it (ADR-0049 point 5,
-/// ADR-0114). The coordinator raises it to what its runs took.
+/// ADR-0114). Sent as the estimate and as the floor: the coordinator raises
+/// it to what its runs took, never below it (#731).
 fn placement_need(file: &Path, lane: &str, profile: Option<&str>) -> devstack_node::share::Need {
     devstack_daemon::lanes::lane_declared_need(file, lane, profile).unwrap_or_default()
 }

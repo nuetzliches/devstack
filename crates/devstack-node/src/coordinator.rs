@@ -2063,7 +2063,13 @@ async fn events(
 /// else the requester's estimate; each part at least what the stack file
 /// declares, and at least the least (ADR-0033 point 4).
 fn need_of(s: &Inner, r: &LeaseRequest) -> (crate::share::Need, String) {
-    let (base, from) = match s.footprints.get(&r.repo, r.profile.as_deref()) {
+    need_with(&s.footprints, r)
+}
+
+/// [`need_of`] with the footprints `fp`: the one formula of the lease and
+/// of the placement's preview (#731).
+fn need_with(fp: &crate::footprint::Footprints, r: &LeaseRequest) -> (crate::share::Need, String) {
+    let (base, from) = match fp.get(&r.repo, r.profile.as_deref()) {
         Some((n, runs)) => (
             n,
             format!(
@@ -2220,10 +2226,11 @@ fn with_held(why: &str, held: Held) -> String {
     )
 }
 
-/// `GET /v1/placement?repo=&lane=&cpus=&memory=&disk=&profile=`: where a
-/// lane of the caller's would go, best first, with why (what the dashboard
-/// shows beside the nodes to start it on). `disk` is the requester's
-/// estimate of the lane's own part.
+/// `GET /v1/placement?repo=&lane=&cpus=&memory=&disk=&profile=&gpus=&gpu_memory=&floor_cpus=&floor_memory=&floor_disk=`:
+/// where a lane of the caller's would go, best first, with why (what the
+/// dashboard shows beside the nodes to start it on). `disk` is the
+/// requester's estimate of the lane's own part; the `floor_*` and the GPUs
+/// are what its stack file declares, held as the lease holds them.
 async fn placement(
     AxState(s): AxState<Shared>,
     Extension(peer): Extension<Peer>,
@@ -2231,7 +2238,13 @@ async fn placement(
 ) -> ApiResult<Json<Vec<Placement>>> {
     let me = member(&s, &peer)?;
     let ms = s.store.list().map_err(internal)?;
-    let r = LeaseRequest {
+    let r = placement_request(q);
+    Ok(Json(placement_for(&s, &ms, &me, &r, true)))
+}
+
+/// The lease a placement's preview ranks for: what `q` asks.
+fn placement_request(q: PlacementQuery) -> LeaseRequest {
+    LeaseRequest {
         node: String::new(),
         repo: q.repo,
         lane: q.lane,
@@ -2242,19 +2255,30 @@ async fn placement(
             ..Default::default()
         },
         need_from: None,
-        // GPUs it needs, as the lease will say (ADR-0114).
-        floor: q.gpus.filter(|n| *n > 0).map(|count| crate::share::Need {
-            gpus: Some(crate::share::GpuNeed {
-                count,
-                memory: q.gpu_memory.unwrap_or(0),
-            }),
+        // What its stack file declares and the GPUs it needs: the floor
+        // the lease will hold, applied by the same `need_of` (ADR-0114,
+        // #731).
+        floor: Some(crate::share::Need {
+            cpus: q
+                .floor_cpus
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .unwrap_or(0.0),
+            memory: q.floor_memory.unwrap_or(0),
+            disk_lane: q.floor_disk.unwrap_or(0),
+            gpus: q
+                .gpus
+                .filter(|n| *n > 0)
+                .map(|count| crate::share::GpuNeed {
+                    count,
+                    memory: q.gpu_memory.unwrap_or(0),
+                }),
             ..Default::default()
-        }),
+        })
+        .filter(|f| *f != crate::share::Need::default()),
         profile: q.profile.filter(|p| !p.is_empty()),
         devstack: Some(Release::this()),
         warm: false,
-    };
-    Ok(Json(placement_for(&s, &ms, &me, &r, true)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2274,6 +2298,15 @@ struct PlacementQuery {
     gpus: Option<u32>,
     #[serde(default)]
     gpu_memory: Option<u64>,
+    /// What its stack file declares (CPUs, memory and the lane's own disk
+    /// in bytes): a floor, as `LeaseRequest::floor` is, over what its runs
+    /// took (#731). An older requester does not send them.
+    #[serde(default)]
+    floor_cpus: Option<f64>,
+    #[serde(default)]
+    floor_memory: Option<u64>,
+    #[serde(default)]
+    floor_disk: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5175,6 +5208,71 @@ mod placement_tests {
             }
             .over()
         );
+    }
+
+    #[test]
+    fn the_preview_holds_the_declared_floor_as_the_lease_does() {
+        // #731: once the pool measured a repository's runs, the preview
+        // ranked by the measured need alone, while the lease raised it to
+        // the floor its stack file declares.
+        let dir = tempfile::tempdir().unwrap();
+        let fp = crate::footprint::Footprints::load(dir.path());
+        fp.record(
+            &crate::footprint::Run {
+                id: "l1".into(),
+                repo: "shop".into(),
+                profile: None,
+                peak: Need {
+                    cpus: 1.0,
+                    memory: 2 * GIB,
+                    disk_lane: GIB,
+                    ..Need::default()
+                },
+                capped: true,
+                steady: None,
+            },
+            0,
+        );
+        let floor = Need {
+            cpus: 6.0,
+            memory: 16 * GIB,
+            disk_lane: 60 * GIB,
+            ..Need::default()
+        };
+        // The lease, as `up --on pool` asks for it.
+        let lease = LeaseRequest {
+            node: String::new(),
+            repo: "shop".into(),
+            lane: "fix".into(),
+            need: floor,
+            need_from: None,
+            floor: Some(floor),
+            profile: None,
+            devstack: Some(Release::this()),
+            warm: false,
+        };
+        // The preview, as `devstack pool placement` asks for it.
+        let uri: axum::http::Uri =
+            crate::member::placement_path("shop", "fix", floor, Some(floor), None)
+                .parse()
+                .unwrap();
+        let axum::extract::Query(q) =
+            axum::extract::Query::<PlacementQuery>::try_from_uri(&uri).unwrap();
+        let preview = placement_request(q);
+        let (held, _) = need_with(&fp, &lease);
+        let (shown, from) = need_with(&fp, &preview);
+        assert_eq!((held.cpus, held.memory), (6.0, 16 * GIB));
+        assert_eq!(shown, held, "the preview shows another need: {from}");
+        assert!(from.contains("raised to what its stack file declares"));
+        // Room for the measured need, not for the floor: CPU and memory
+        // short on one node, disk on the other.
+        let small = node(4.0, 8, &[]);
+        let mut tight = node(16.0, 64, &[]);
+        tight.disk_free = Some(40 * GIB);
+        let nodes = [("a", "small", &small), ("b", "tight", &tight)];
+        let by_lease = order(&nodes, held);
+        assert!(by_lease.iter().all(|p| !p.1), "{by_lease:?}");
+        assert_eq!(order(&nodes, shown), by_lease);
     }
 }
 

@@ -561,37 +561,17 @@ impl Local {
     }
 
     /// Where a lane of this machine's would go in the pool, best first:
-    /// with `profile`, by what its runs took (ADR-0049).
+    /// with `profile`, by what its runs took (ADR-0049), at least `floor`,
+    /// what its stack file declares (#731).
     pub fn placement(
         &self,
         repo: &str,
         lane: &str,
         need: crate::share::Need,
+        floor: Option<crate::share::Need>,
         profile: Option<&str>,
     ) -> Result<Vec<crate::coordinator::Placement>> {
-        let enc = |s: &str| {
-            s.bytes()
-                .map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                        (b as char).to_string()
-                    }
-                    _ => format!("%{b:02X}"),
-                })
-                .collect::<String>()
-        };
-        let mut profile = profile.map_or(String::new(), |p| format!("&profile={}", enc(p)));
-        // GPUs it needs (ADR-0114): an older coordinator ignores them.
-        if let Some(g) = need.gpus.filter(|g| g.count > 0) {
-            profile.push_str(&format!("&gpus={}&gpu_memory={}", g.count, g.memory));
-        }
-        self.get(&format!(
-            "/v1/placement?repo={}&lane={}&cpus={}&memory={}&disk={}{profile}",
-            enc(repo),
-            enc(lane),
-            need.cpus,
-            need.memory,
-            need.disk_lane
-        ))
+        self.get(&placement_path(repo, lane, need, floor, profile))
     }
 
     pub fn members(&self) -> Result<Vec<MemberView>> {
@@ -898,8 +878,89 @@ impl Local {
     }
 }
 
+/// `GET /v1/placement` for `lane` of `repo`: `need` as the requester
+/// expects it, `floor` what its stack file declares (#731), GPUs from the
+/// floor (else from `need`, ADR-0114). An older coordinator ignores the
+/// `floor_*` and ranks by `need` as before.
+pub(crate) fn placement_path(
+    repo: &str,
+    lane: &str,
+    need: crate::share::Need,
+    floor: Option<crate::share::Need>,
+    profile: Option<&str>,
+) -> String {
+    let enc = |s: &str| {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let mut path = format!(
+        "/v1/placement?repo={}&lane={}&cpus={}&memory={}&disk={}",
+        enc(repo),
+        enc(lane),
+        need.cpus,
+        need.memory,
+        need.disk_lane
+    );
+    if let Some(p) = profile {
+        path.push_str(&format!("&profile={}", enc(p)));
+    }
+    let gpus = floor.and_then(|f| f.gpus).or(need.gpus);
+    if let Some(g) = gpus.filter(|g| g.count > 0) {
+        path.push_str(&format!("&gpus={}&gpu_memory={}", g.count, g.memory));
+    }
+    if let Some(f) = floor {
+        if f.cpus.is_finite() && f.cpus > 0.0 {
+            path.push_str(&format!("&floor_cpus={}", f.cpus));
+        }
+        if f.memory > 0 {
+            path.push_str(&format!("&floor_memory={}", f.memory));
+        }
+        if f.disk() > 0 {
+            path.push_str(&format!("&floor_disk={}", f.disk()));
+        }
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// The placement sends what the stack file declares as a floor, and the
+    /// estimate an older coordinator reads as before (#731).
+    #[test]
+    fn the_placement_sends_the_declared_floor() {
+        use crate::share::{GpuNeed, Need};
+        let floor = Need {
+            cpus: 6.0,
+            memory: 16 << 30,
+            disk_lane: 60 << 30,
+            gpus: Some(GpuNeed {
+                count: 1,
+                memory: 14 << 30,
+            }),
+            ..Need::default()
+        };
+        let p = super::placement_path("my shop", "fix", floor, Some(floor), Some("face"));
+        assert_eq!(
+            p,
+            format!(
+                "/v1/placement?repo=my%20shop&lane=fix&cpus=6&memory={m}&disk={d}&profile=face\
+                 &gpus=1&gpu_memory={g}&floor_cpus=6&floor_memory={m}&floor_disk={d}",
+                m = 16u64 << 30,
+                d = 60u64 << 30,
+                g = 14u64 << 30
+            )
+        );
+        // Nothing declared: no floor, as an older requester asks.
+        let p = super::placement_path("shop", "fix", Need::default(), None, None);
+        assert_eq!(p, "/v1/placement?repo=shop&lane=fix&cpus=0&memory=0&disk=0");
+    }
 
     /// A connection that breaks before an answer is asked once more; an
     /// answer, an error status included, is not.
