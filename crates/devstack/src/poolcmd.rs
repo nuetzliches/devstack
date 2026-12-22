@@ -1221,6 +1221,7 @@ pub fn upstreams(pool: &str, action: Option<crate::PoolUpstreamsAction>) -> Resu
             client_id,
             client_secret,
             scopes,
+            exclusive,
         } => {
             let auth = match login.as_str() {
                 "oauth" => PoolAuth::Oauth {
@@ -1246,6 +1247,7 @@ pub fn upstreams(pool: &str, action: Option<crate::PoolUpstreamsAction>) -> Resu
                 prefix,
                 allow: allow.into_iter().filter(|t| !t.trim().is_empty()).collect(),
                 auth,
+                exclusive,
             };
             u.check().map_err(|e| anyhow!(e))?;
             let list = local.admin_upstream_put(&u)?;
@@ -1297,8 +1299,13 @@ pub fn upstreams(pool: &str, action: Option<crate::PoolUpstreamsAction>) -> Resu
         } else {
             u.allow.join(", ")
         };
+        let only = if u.exclusive {
+            "; exclusive (agents use no other server or connector for it)"
+        } else {
+            ""
+        };
         println!(
-            "  {:<16} {}  {}__…  {login}; {tools}",
+            "  {:<16} {}  {}__…  {login}; {tools}{only}",
             u.name,
             u.url,
             u.prefix()

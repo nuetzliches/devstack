@@ -3129,7 +3129,10 @@ const INSTRUCTIONS_WAIT: std::time::Duration = std::time::Duration::from_secs(3)
 
 /// `GET /hub/upstreams/instructions`: the `instructions` each upstream gave
 /// when its session opened, for `devstack mcp`'s `initialize`:
-/// `{instructions: [{name, prefix, instructions, cut}]}`. Upstreams are
+/// `{instructions: [{name, prefix, instructions, cut}], exclusive: [{name,
+/// prefix}]}`, `exclusive` the accepted upstreams a pool makes exclusive
+/// (#741; an older hub has no such key, and an older `devstack mcp`
+/// ignores it). Upstreams are
 /// asked side by side for at most [`INSTRUCTIONS_WAIT`]; one that is slow,
 /// down or logged out is left out unless a session of it gave some before
 /// (and keeps being asked after the answer, for the `tools/list` that
@@ -3159,8 +3162,10 @@ async fn upstream_instructions(State(s): State<AppState>) -> Response {
         }
     })
     .await;
-    match tokio::task::spawn_blocking(move || ups.instructions()).await {
-        Ok(i) => Json(serde_json::json!({ "instructions": i })).into_response(),
+    match tokio::task::spawn_blocking(move || (ups.instructions(), ups.exclusive())).await {
+        Ok((i, x)) => {
+            Json(serde_json::json!({ "instructions": i, "exclusive": x })).into_response()
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

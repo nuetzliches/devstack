@@ -1137,6 +1137,8 @@ export type McpUpstreamFromPool = {
   pool_prefix: string;
   /** Where an agent has a server of its own at this URL (#473). */
   direct?: AgentOwnServer[];
+  /** The pool reaches this service only through devstack (#741); an own entry is a duplicate to remove. */
+  exclusive?: boolean;
 };
 
 /** An MCP server a coding agent has configured itself, outside devstack. */
@@ -1162,6 +1164,8 @@ export type PoolUpstream = {
   prefix?: string;
   allow?: string[];
   auth: { kind: 'none' } | { kind: 'token' } | { kind: 'oauth'; client_id?: string; client_secret?: OauthClientSecret; scopes?: string[] };
+  /** The pool reaches this service only through devstack (#741): agents are told to use no other server or connector for it. Absent: off. */
+  exclusive?: boolean;
 };
 
 /** Where a deployment is: as a candidate moves, plus `replaced` once a later one is live. */

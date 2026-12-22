@@ -92,14 +92,26 @@ fn tools_from(start: bool) -> Option<Vec<Value>> {
 /// start included: an agent waits for that answer before anything else.
 const INSTRUCTIONS_WAIT: Duration = Duration::from_secs(5);
 
-/// The `instructions` the upstreams gave (`{name, prefix, instructions,
-/// cut}` each), for `initialize`; empty when none are configured, and when
-/// the hub (or, without one, the upstreams) do not answer within
-/// [`INSTRUCTIONS_WAIT`]. The asking goes on in the background then, and
-/// warms the tools for the `tools/list` that follows.
-pub fn instructions() -> Vec<Value> {
+/// What `initialize` says about the upstreams.
+#[derive(Debug, Default)]
+pub struct Instructions {
+    /// The `instructions` the upstreams gave (`{name, prefix, instructions,
+    /// cut}` each).
+    pub quoted: Vec<Value>,
+    /// The accepted upstreams a pool makes exclusive (`{name, prefix}`
+    /// each, #741).
+    pub exclusive: Vec<Value>,
+}
+
+/// The upstreams' [`Instructions`], for `initialize`; empty when none are
+/// configured. The quoted ones are empty when the hub (or, without one, the
+/// upstreams) do not answer within [`INSTRUCTIONS_WAIT`]; the asking goes on
+/// in the background then, and warms the tools for the `tools/list` that
+/// follows. The exclusive ones come from the hub, or, when it gives none
+/// in time, from what it kept on this machine: they ask no upstream.
+pub fn instructions() -> Instructions {
     if !configured() {
-        return Vec::new();
+        return Instructions::default();
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let asked = std::thread::Builder::new()
@@ -110,18 +122,34 @@ pub fn instructions() -> Vec<Value> {
                 // process's; it is gone when the thread ends, so ask here.
                 let d = direct();
                 let _ = d.tools(&devstack_hub::upstreams::http());
-                d.instructions()
+                Some((d.instructions(), Some(d.exclusive())))
             } else {
-                hub("/hub/upstreams/instructions", None, INSTRUCTIONS_WAIT)
-                    .and_then(|v| v["instructions"].as_array().cloned())
-                    .unwrap_or_default()
+                hub("/hub/upstreams/instructions", None, INSTRUCTIONS_WAIT).map(|v| {
+                    (
+                        v["instructions"].as_array().cloned().unwrap_or_default(),
+                        // An older hub has no such key.
+                        v["exclusive"].as_array().cloned(),
+                    )
+                })
             };
             let _ = tx.send(i);
         });
-    if asked.is_err() {
-        return Vec::new();
+    let got = if asked.is_ok() {
+        rx.recv_timeout(INSTRUCTIONS_WAIT).ok().flatten()
+    } else {
+        None
+    };
+    match got {
+        Some((quoted, Some(exclusive))) => Instructions { quoted, exclusive },
+        Some((quoted, None)) => Instructions {
+            quoted,
+            exclusive: Vec::new(),
+        },
+        None => Instructions {
+            quoted: Vec::new(),
+            exclusive: direct().exclusive(),
+        },
     }
-    rx.recv_timeout(INSTRUCTIONS_WAIT).unwrap_or_default()
 }
 
 /// Call the upstream tool `name`: its `CallToolResult`.

@@ -1005,6 +1005,7 @@ devstack pool upstreams add tracker https://mcp.example.com/mcp      # OAuth by 
 devstack pool upstreams add wiki https://wiki.example.com/mcp --login token --allow search,get_page
 devstack pool upstreams add github https://api.githubcopilot.com/mcp/ \
   --client-id <id> --client-secret <secret> --scope repo,read:org      # an OAuth app of the pool's
+devstack pool upstreams add timetrack https://time.example.com/mcp --exclusive   # only through devstack
 devstack pool upstreams remove wiki
 devstack pool upstreams                                              # the list, for any member
 ```
@@ -1050,6 +1051,26 @@ command that removes it (`claude mcp remove --scope user tracker`), and
 `devstack doctor` warns with the same: accepted as well, the agent gets the
 tools twice. A hook bound to that upstream applies for the agent that has it
 set up itself, accepted in the hub or not.
+
+From 0.62.0 an admin can make an entry **exclusive** (`--exclusive`, or the
+checkbox *Only through devstack* in the pool area; off by default): the pool
+reaches that service only through devstack, with its login, filters, hooks
+and telemetry. For each exclusive entry a member accepted, `devstack mcp`
+puts a sentence into its instructions, before the upstreams' own: use the
+entry's `<prefix>__` tools only, never the same service's tools from another
+MCP server or a connector (a claude.ai or Claude Desktop connector included),
+not even as a fallback; tell the user once per session which one is
+duplicated and recommend removing it. Where the duplicate is an entry the
+agent can edit (`~/.claude.json`, a `.mcp.json`, Codex `config.toml`), the
+agent offers to remove it and does so only after the user agrees; for a
+connector it only says where to disconnect it. The hub never writes an
+agent's configuration. The sentence names the entry and its prefix, never
+its URL. The *MCP upstreams* page marks the entry *only through devstack*,
+and its warning under a local duplicate, like `devstack doctor`'s, says that
+the pool reaches the service only through devstack. The switch is part of
+the entry: a change without `--exclusive` turns it off. A hub before 0.62.0
+ignores it (its agents get no sentence), and a coordinator before 0.62.0
+drops it when an admin changes the entry.
 
 ## Public links through the pool
 

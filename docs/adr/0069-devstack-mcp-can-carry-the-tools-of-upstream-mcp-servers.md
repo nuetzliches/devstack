@@ -1,6 +1,6 @@
 # ADR-0069: `devstack mcp` can carry the tools of upstream MCP servers, logged in once by the hub
 
-- **Status:** Accepted (2026-10-27, [card](https://github.com/nuetzliches/devstack/issues/316#issuecomment-6452598449)); amended 2026-10-27 (the keychain spike: `keyring`, a file on Linux without a Secret Service); addendum 2026-10-28 (option B: a pool names upstreams, card approved 2026-10-28); addendum 2026-10-30 (an OAuth app's client secret, card approved 2026-10-30); addendum 2026-11-04 (the upstreams' instructions in `initialize`, card approved 2026-11-04); addendum 2026-11-06 (a pool's upstream an agent has set up itself, card approved 2026-11-06); addendum 2026-11-10 (a filter on a tool's result, card approved 2026-11-10)
+- **Status:** Accepted (2026-10-27, [card](https://github.com/nuetzliches/devstack/issues/316#issuecomment-6452598449)); amended 2026-10-27 (the keychain spike: `keyring`, a file on Linux without a Secret Service); addendum 2026-10-28 (option B: a pool names upstreams, card approved 2026-10-28); addendum 2026-10-30 (an OAuth app's client secret, card approved 2026-10-30); addendum 2026-11-04 (the upstreams' instructions in `initialize`, card approved 2026-11-04); addendum 2026-11-06 (a pool's upstream an agent has set up itself, card approved 2026-11-06); addendum 2026-11-10 (a filter on a tool's result, card approved 2026-11-10); addendum 2026-12-22 (an upstream the pool makes exclusive, card approved 2026-12-22)
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [#316](https://github.com/nuetzliches/devstack/issues/316), [ADR-0007](0007-one-http-api-is-the-control-surface.md), [ADR-0019](0019-control-api-security.md), [ADR-0021](0021-a-hub-serves-the-dashboard.md), [ADR-0032](0032-the-pool-is-administered-in-the-dashboard.md), [ADR-0054](0054-macos-is-a-developer-platform-in-preview.md), [ADR-0060](0060-the-tray-is-a-client-of-the-hub.md), [ADR-0067](0067-a-change-at-runtime-says-who-made-it.md)
@@ -276,7 +276,8 @@ agents was lost on the way.
 An upstream's allowlist does not narrow its instructions: they are the
 server's, not a tool's. An upstream whose instructions the user does not
 want in every session is removed or declined; there is no switch per
-upstream. A pool's upstream reaches an agent only after the member
+upstream (the addendum of 2026-12-22 adds one a pool sets, `exclusive`,
+which adds a sentence rather than taking text away). A pool's upstream reaches an agent only after the member
 accepted it (addendum 2026-10-28, point 3), as its tool descriptions do.
 
 ## Enforced by
@@ -412,3 +413,78 @@ each refusal with the command's exit and stderr, never the field. A filter
 names an upstream that exists when it is saved; removing the user's own
 upstream removes its filters. A file of filters that cannot be read fails
 every call of the upstreams instead of passing results through.
+
+## Addendum 2026-12-22: an upstream the pool makes exclusive
+
+An agent can reach a pool's upstream a second way: as a connector of
+claude.ai or Claude Desktop, or through an entry of its own in
+`~/.claude.json`, a `.mcp.json` or Codex's `config.toml`. It then picks
+either, often the unprefixed one, and bypasses what devstack adds (the
+pool's login, filters, hooks, telemetry); and the two can answer
+differently: in a pool, a connector answered 502 while the same server
+through `devstack mcp` worked, and the agent reported the service as down
+(#741). The addendum of 2026-11-10 put keeping an agent away from other
+connectors out of scope (its point 6); a skill with a session-start hook
+could carry the rule, but has to list the upstreams by hand.
+
+The owner approved these points of the card in the conversation on
+**2026-12-22** (all four):
+
+| # | Category | Point | Beats | Reversing costs |
+|---|---|---|---|---|
+| 1 | contract | A pool upstream gets a switch `exclusive` (admin: `devstack pool upstreams add … --exclusive`, and the dashboard's pool upstreams page), default off. This lifts ADR-0069's "there is no switch per upstream". An older hub ignores the field, an older coordinator drops it when an admin changes the entry. | A switch per member; the rule for all upstreams always | Additive; the field stays |
+| 2 | concept | For each accepted exclusive upstream `devstack mcp` puts one generated sentence into its instructions, before the quoted upstream sections: use only the `<prefix>__` tools; do not use tools of the same service from another MCP server or connector, also not as a fallback; tell the user once per session which one is duplicated and recommend removing it. Only the name and prefix, no URL (ADR-0069 addendum 2026-11-04 point 5 stays). | Maintaining it by hand in a skill hook | Low |
+| 3 | trust | A duplicate is removed only by the agent, only in files it can edit (`~/.claude.json`, a `.mcp.json`, Codex `config.toml`), and only after the user agreed; for a claude.ai or Claude Desktop connector it only says where to disconnect it. The hub itself never writes an agent's configuration (ADR-0069 addendum 2026-11-06 point 6 stays). | The hub removing it | Low |
+| 4 | concept | `devstack doctor` and the upstreams page name a local duplicate of an exclusive upstream as a warning rather than a hint (the detection from #473 stays as it is). | A new detection | Low |
+
+As built: `PoolUpstream` in `crates/devstack-node/src/upstreams.rs` has
+`exclusive` (serde default `false`, not written when off, so the file and
+the list stay what an older coordinator or hub reads); an admin's change
+sets it as sent, and the audit detail of the change names it.
+`devstack pool upstreams add … --exclusive` sends it, and the list prints
+it; `PoolUpstreams.vue` has a checkbox for it and marks such an entry
+*only through devstack*. The hub carries it from the pool's list into
+`pool.exclusive` of `GET /hub/upstreams` (`FromPool`), and
+`Upstreams::exclusive()` names the accepted exclusive ones as `{name,
+prefix}`: `name` the one the pool gives it, `prefix` the one its tools have
+here (the member's own prefix, if they gave one). `GET
+/hub/upstreams/instructions` carries them as `exclusive` beside
+`instructions`, whether or not the upstream gave instructions or answers.
+`crates/devstack/src/mcp.rs` (`exclusive_text`) puts them into the
+`initialize` answer after devstack's own text and before the quoted
+sections: a heading sentence (*Your pool reaches these services only
+through devstack:*), a line per upstream (*`<name>`: use its `<prefix>__`
+tools only, not another MCP server's or connector's.*), and the rule for a
+duplicate once (not as a fallback; tell the user once per session; offer to
+remove an entry in `~/.claude.json`, a `.mcp.json` or Codex `config.toml`
+and do it only after the user agrees; for a connector of claude.ai or
+Claude Desktop only say where to disconnect it). The sections get what
+this leaves of the 4096 characters, so they are cut first. The *MCP
+upstreams* page marks such an upstream *only through devstack*, and its
+advice under a local duplicate (still a warning) says that the pool reaches
+the service only through devstack; `devstack doctor`'s warning for it says
+the same.
+
+Decided while building, not on the card:
+
+- The duplicate rule is written once after the per-upstream lines instead
+  of being repeated in each: the same meaning in about a third of the
+  characters, so that many exclusive upstreams fit beside the quoted
+  sections. Lines that would not fit are counted (*N more, named on the
+  dashboard's Upstreams page.*) instead of named; the rule always stays.
+- The list travels as a key of its own (`exclusive`) beside `instructions`
+  rather than as a flag on its entries: an exclusive upstream without
+  instructions would otherwise be an empty quoted section for an older
+  `devstack mcp`. An older hub sends no such key, and the agent gets no
+  sentence; a hub that does not answer in time is replaced by what it kept
+  on this machine (`upstreams.toml`, `pool-upstreams.json`), which needs
+  no upstream to answer.
+- A name or prefix that is not one a pool can give (`[a-z0-9-]` and
+  `[A-Za-z0-9_]`, up to 32) is not passed on, so that nothing but a name
+  reaches the instructions.
+- `devstack doctor` and the page already warned about every local
+  duplicate (#473); they stay warnings for every upstream, and for an
+  exclusive one the text says why it must go. A change without
+  `--exclusive` (or from an older CLI or dashboard) turns it off: the
+  entry is what the admin sends, as for every other field but the client
+  secret.

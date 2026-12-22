@@ -313,6 +313,12 @@ pub struct FromPool {
     /// upstream is there twice, or there without being accepted.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub direct: Vec<crate::agentmcp::Direct>,
+    /// The pool reaches this service only through devstack (#741, ADR-0069
+    /// addendum 2026-12-22): once accepted, `devstack mcp` tells the agent to
+    /// use no other server or connector for it, and a `direct` entry is a
+    /// duplicate to remove.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
 }
 
 /// What the hub keeps of an upstream's login in the secrets store.
@@ -673,6 +679,7 @@ impl Upstreams {
                         why,
                         pool_prefix: e.prefix(),
                         direct: Vec::new(),
+                        exclusive: e.exclusive,
                     },
                 ));
             }
@@ -1724,6 +1731,23 @@ impl Upstreams {
                     "cut": cut,
                 }))
             })
+            .collect()
+    }
+
+    /// The pools' upstreams the user accepted that their pool makes
+    /// exclusive (#741, ADR-0069 addendum 2026-12-22), as `devstack mcp`
+    /// names them in its instructions: `{name, prefix}`, `name` the one the
+    /// pool gives it (without the pool), `prefix` the one its tools have
+    /// here. Whether or not the upstream gave instructions, or answers at
+    /// all; asks none. Never a URL.
+    pub fn exclusive(&self) -> Vec<Value> {
+        let Ok(f) = self.read() else {
+            return Vec::new();
+        };
+        self.pooled(&f)
+            .into_iter()
+            .filter(|(_, p)| p.status == "accepted" && p.exclusive)
+            .map(|(u, p)| json!({ "name": p.name, "prefix": u.prefix() }))
             .collect()
     }
 }
@@ -2986,6 +3010,53 @@ mod tests {
             Some("tt__session_event")
         );
         assert_eq!(ups.pool_tool("other", "time-track", "session_event"), None);
+    }
+
+    /// #741: the pool's `exclusive` reaches the dashboard's view, and
+    /// `devstack mcp` hears of an exclusive upstream only once it is
+    /// accepted, by its name in the pool and the prefix it has here, with
+    /// or without instructions of its own, and never with its URL.
+    #[test]
+    fn an_exclusive_pool_upstream_is_named_for_the_agent_only_while_accepted() {
+        let d = tempfile::tempdir().unwrap();
+        let pool = format!("t{}x", std::process::id());
+        let mut only = entry("time-track", "https://time.example.com/mcp", None);
+        only.exclusive = true;
+        let pools: Pools = std::sync::Arc::new(Mutex::new(vec![(
+            pool.clone(),
+            Some(vec![
+                only,
+                entry("wiki", "https://wiki.example.com/mcp", None),
+            ]),
+        )]));
+        let ups = pooled_hub(d.path(), &pools);
+        ups.refresh_pools();
+        let flag = |name: &str| {
+            ups.views()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.upstream.name == format!("{pool}:{name}"))
+                .and_then(|v| v.pool.map(|p| p.exclusive))
+        };
+        assert_eq!(flag("time-track"), Some(true));
+        assert_eq!(flag("wiki"), Some(false));
+        let shown = serde_json::to_value(ups.views().unwrap()).unwrap();
+        assert!(
+            shown.as_array().unwrap().iter().all(|v| {
+                v["pool"]["exclusive"] == true || v["pool"].get("exclusive").is_none()
+            }),
+            "off is not shown: {shown}"
+        );
+        assert!(ups.exclusive().is_empty(), "offered is not named");
+        ups.accept(&pool, "wiki", None).unwrap();
+        assert!(ups.exclusive().is_empty(), "wiki is not exclusive");
+        ups.accept(&pool, "time-track", Some("tt".into())).unwrap();
+        assert_eq!(
+            ups.exclusive(),
+            vec![json!({ "name": "time-track", "prefix": "tt" })]
+        );
+        ups.decline(&pool, "time-track").unwrap();
+        assert!(ups.exclusive().is_empty(), "declined is not named");
     }
 
     #[test]

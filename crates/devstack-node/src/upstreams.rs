@@ -40,6 +40,13 @@ pub struct PoolUpstream {
     pub allow: Vec<String>,
     #[serde(default)]
     pub auth: PoolAuth,
+    /// The pool reaches this service only through `devstack mcp` (#741,
+    /// ADR-0069 addendum 2026-12-22): the agent is told to use its
+    /// `<prefix>__` tools and no other server's or connector's for it, and a
+    /// local duplicate is a warning. Off by default; an older hub ignores
+    /// it, an older coordinator drops it on a change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
 }
 
 /// How a pool's upstream logs in.
@@ -302,6 +309,30 @@ mod tests {
             assert!(up("wiki", bad).check().is_err(), "{bad}");
         }
         assert!(up("Wiki", "https://wiki.example.com/mcp").check().is_err());
+    }
+
+    #[test]
+    fn exclusive_round_trips_and_an_older_entry_without_it_loads_as_off() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file an older coordinator wrote: no `exclusive`.
+        std::fs::write(
+            dir.path().join(FILE),
+            br#"{"upstreams":[{"name":"wiki","url":"https://wiki.example.com/mcp","auth":{"kind":"none"}}]}"#,
+        )
+        .unwrap();
+        assert!(!load(dir.path())[0].exclusive);
+        // Off is not written, so an older reader sees the same entry.
+        let off = serde_json::to_value(&load(dir.path())[0]).unwrap();
+        assert!(off.get("exclusive").is_none());
+        // An admin's change sets it as given, and takes it away as given.
+        let mut u = up("wiki", "https://wiki.example.com/mcp");
+        u.exclusive = true;
+        put(dir.path(), u.clone()).unwrap().unwrap();
+        assert!(load(dir.path())[0].exclusive);
+        assert_eq!(load(dir.path())[0].redacted()["exclusive"], true);
+        u.exclusive = false;
+        put(dir.path(), u).unwrap().unwrap();
+        assert!(!load(dir.path())[0].exclusive);
     }
 
     #[test]

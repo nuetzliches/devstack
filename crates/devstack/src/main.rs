@@ -491,6 +491,12 @@ enum PoolUpstreamsAction {
         /// The OAuth scopes the login asks for, comma-separated.
         #[arg(long = "scope", value_delimiter = ',')]
         scopes: Vec<String>,
+        /// The pool reaches this service only through devstack: the agent
+        /// is told to use its tools and no other MCP server's or
+        /// connector's for it, and a local duplicate is a warning. Left out
+        /// on a change: off.
+        #[arg(long)]
+        exclusive: bool,
     },
     /// Take an upstream off the pool's list.
     Remove { name: String },
@@ -1551,6 +1557,45 @@ mod tests {
             parse(&["pool", "upstreams", "add", "wiki", "https://wiki.example.com/mcp", "--allow", "search,get"]).cmd,
             Cmd::Pool { action: Some(PoolAction::Upstreams { action: Some(PoolUpstreamsAction::Add { name, allow, login, .. }) }), .. }
                 if name == "wiki" && allow == ["search", "get"] && login == "oauth"
+        ));
+        assert!(matches!(
+            parse(&[
+                "pool",
+                "upstreams",
+                "add",
+                "wiki",
+                "https://wiki.example.com/mcp"
+            ])
+            .cmd,
+            Cmd::Pool {
+                action: Some(PoolAction::Upstreams {
+                    action: Some(PoolUpstreamsAction::Add {
+                        exclusive: false,
+                        ..
+                    })
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "pool",
+                "upstreams",
+                "add",
+                "wiki",
+                "https://wiki.example.com/mcp",
+                "--exclusive"
+            ])
+            .cmd,
+            Cmd::Pool {
+                action: Some(PoolAction::Upstreams {
+                    action: Some(PoolUpstreamsAction::Add {
+                        exclusive: true,
+                        ..
+                    })
+                }),
+                ..
+            }
         ));
         assert!(matches!(
             parse(&["pool", "upstreams", "add", "gh", "https://gh.example.com/mcp", "--client-id", "app", "--client-secret", "s", "--scope", "repo,read:org"]).cmd,

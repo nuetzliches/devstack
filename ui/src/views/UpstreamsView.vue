@@ -362,7 +362,10 @@ function how(u: McpUpstream): string {
             <div class="main">
               <strong
                 >{{ u.pool ? u.pool.name : u.name }}
-                <span v-if="u.pool" class="pill sm outline" data-testid="upstream-pool">from pool {{ u.pool.pool }}</span></strong
+                <span v-if="u.pool" class="pill sm outline" data-testid="upstream-pool">from pool {{ u.pool.pool }}</span>
+                <span v-if="u.pool?.exclusive" class="pill sm outline" data-testid="upstream-exclusive" title="Your pool reaches this service only through devstack: agents use these tools and no other MCP server or connector for it"
+                  >only through devstack</span
+                ></strong
               >
               <span class="faint small">{{ u.command?.length ? line(u.command) : u.url }}</span>
               <span class="small">
@@ -373,7 +376,7 @@ function how(u: McpUpstream): string {
               </span>
               <span v-if="u.pool?.why" class="faint small">{{ u.pool.why }}</span>
               <span v-for="d in u.pool?.direct ?? []" :key="d.agent + d.scope + d.name" class="small warn-text" data-testid="upstream-direct">
-                {{ ownServerWhere(d) }} {{ ownServerAdvice(u.pool!.status) }} <code>{{ d.remove }}</code>
+                {{ ownServerWhere(d) }} {{ ownServerAdvice(u.pool!.status, u.pool!.exclusive) }} <code>{{ d.remove }}</code>
               </span>
             </div>
             <div v-if="u.pool && u.pool.status !== 'accepted'" class="actions">
