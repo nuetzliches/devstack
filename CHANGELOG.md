@@ -9,6 +9,14 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- A privacy policy, [PRIVACY.md](PRIVACY.md): what devstack keeps on the
+  machine, every network connection it makes (the release check, a pool, its
+  telemetry, public links, the services a pool's administrator names), who
+  receives what and how to switch it off. The winget manifest names it as
+  `PrivacyUrl`.
+
 ### Fixed
 
 - A save made while a lane's dev server prepares its start reaches it (#736).
