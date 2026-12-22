@@ -1329,10 +1329,13 @@ counts as tags, `tokens-in:<n>`, `tokens-out:<n>`, `tokens-cache-read:<n>`,
 `tokens-cache-write:<n>` (5 minutes and one hour together) and
 `tokens-cache-write-1h:<n>` (the hour's part, where the transcript says it),
 then `tokens-<kind>@<model>:<n>` for each model other than the session's
-(the sub-agents'), only kinds that are not 0, 25 tags at most. On `stop` and
-`session-end` it is the session's whole count from its start, its
-sub-agents' included, not this answer's: a lost report is made good by the
-next. On `subagent-stop` it is that sub-agent's alone. devstack reads the
+(the sub-agents'), or for every model once the session itself changed its
+own, only kinds that are not 0, 25 tags at most. On `stop` and
+`session-end` it is the session's whole count from its start, not this
+answer's: a lost report is made good by the next. Claude Code's includes its
+sub-agents'; Codex's is what its rollout says. On `subagent-stop` it is that
+sub-agent's alone. A model whose name does not look like a model's id (a
+path of a local gateway) counts in the sums and is not named. devstack reads the
 agent's transcript on this machine for it (Claude Code: the last `usage` of
 each answer; Codex: the rollout's last `token_count`, without the hour's part
 and the models) and sends only the counts and model names, never the

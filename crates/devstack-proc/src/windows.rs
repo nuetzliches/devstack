@@ -327,15 +327,13 @@ impl Tree {
     }
 
     /// [`Self::kill`], then a check that nothing outlived the job (#751): a
-    /// descendant of the root found by parent id, or a process still in the
-    /// job once it had time to empty, is ended through the process tree and
-    /// named in the report.
+    /// descendant of the root, or a process still in the job once it had
+    /// time to empty, is ended one by one and named in the report. The
+    /// descendants are read before the job ends: with the processes between
+    /// gone, no parent id leads from the root to a grandchild that escaped.
     pub(crate) fn kill_reporting(&mut self) -> crate::KillReport {
         use std::time::{Duration, Instant};
-        let root = self.child.id();
-        // The child's handle keeps the root's id and times readable after
-        // it ended; read now all the same, the bound of the walk below.
-        let created = creation_time(root);
+        let mut kin = family(self.child.id(), None);
         let before = self.job.query_pids().unwrap_or_default();
         self.kill();
         // TerminateJobObject does not wait for the processes to end.
@@ -345,10 +343,21 @@ impl Tree {
             std::thread::sleep(Duration::from_millis(20));
             left = self.job.query_pids().unwrap_or_default();
         }
-        let escaped = kill_tree(root, created, &left);
+        let all = processes().unwrap_or_default();
+        for pid in left {
+            if !kin.iter().any(|k| k.pid == pid) {
+                kin.push(Kin {
+                    pid,
+                    created: creation_time(pid),
+                    name: name_in(&all, pid),
+                });
+            }
+        }
+        let escaped = end_kin(kin);
         let outside = escaped.iter().filter(|e| !before.contains(&e.pid)).count();
+        let running = escaped.iter().filter(|e| !e.ended).count();
         crate::KillReport {
-            ended: before.len() + outside,
+            ended: before.len() + outside - running,
             escaped,
         }
     }
@@ -481,81 +490,118 @@ fn processes() -> Option<Vec<(u32, u32, String)>> {
     Some(all)
 }
 
-/// `root` and its descendants in `all` (from [`processes`]), root first. A
-/// child only counts if it was created after its parent, so a process that
-/// reuses a dead parent's id is never mistaken for a child. Where a parent
-/// has exited, the nearest ancestor still known stands in for it, down to
-/// `root_created` (when the root was started): a process older than that is
-/// never part of the tree.
-fn descendants(root: u32, root_created: Option<u64>, all: &[(u32, u32, String)]) -> Vec<u32> {
-    use std::collections::HashMap;
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &(pid, parent, _) in all {
-        children.entry(parent).or_default().push(pid);
+/// A process of a tree: its id with when it was created, which together name
+/// it even after it ended and its id went to another one.
+#[derive(Debug, Clone)]
+struct Kin {
+    pid: u32,
+    created: Option<u64>,
+    name: String,
+}
+
+impl Kin {
+    /// Whether this very process still runs.
+    fn alive(&self) -> bool {
+        pid_alive(self.pid) && (self.created.is_none() || creation_time(self.pid) == self.created)
     }
-    // (pid, the creation time a child of it must not precede)
-    let mut tree: Vec<(u32, Option<u64>)> = vec![(root, creation_time(root).or(root_created))];
+}
+
+/// Add to `kin` every process of `all` (from [`processes`]) whose parent is
+/// one of them, and theirs. A child only counts if it was created after its
+/// parent, and not when its parent's id belongs to another process by now
+/// that is older than the child: a reused id makes no kin.
+fn grow(kin: &mut Vec<Kin>, all: &[(u32, u32, String)]) {
     let mut i = 0;
-    while i < tree.len() {
-        let (parent, bound) = tree[i];
-        for &c in children.get(&parent).map(Vec::as_slice).unwrap_or_default() {
-            let created = creation_time(c);
+    while i < kin.len() {
+        let (parent, bound) = (kin[i].pid, kin[i].created);
+        let reused = creation_time(parent).filter(|now| Some(*now) != bound);
+        for (pid, _, name) in all.iter().filter(|(_, p, _)| *p == parent) {
+            let created = creation_time(*pid);
             let newer = matches!((bound, created), (Some(b), Some(t)) if t >= b);
-            if newer && !tree.iter().any(|(p, _)| *p == c) {
-                tree.push((c, created));
+            let anothers = matches!((reused, created), (Some(r), Some(t)) if t >= r);
+            if newer && !anothers && !kin.iter().any(|k| k.pid == *pid && k.created == created) {
+                kin.push(Kin {
+                    pid: *pid,
+                    created,
+                    name: name.clone(),
+                });
             }
         }
         i += 1;
     }
-    tree.into_iter().map(|(p, _)| p).collect()
+}
+
+/// `root` and its descendants as they run now, root first. `root_created`
+/// (when it was started) stands in when it cannot be read any more. Parent
+/// ids lead only through processes that still run: ask before ending any.
+fn family(root: u32, root_created: Option<u64>) -> Vec<Kin> {
+    let all = processes().unwrap_or_default();
+    let mut kin = vec![Kin {
+        pid: root,
+        created: creation_time(root).or(root_created),
+        name: name_in(&all, root),
+    }];
+    grow(&mut kin, &all);
+    kin
+}
+
+fn name_in(all: &[(u32, u32, String)], pid: u32) -> String {
+    all.iter()
+        .find(|(p, _, _)| *p == pid)
+        .map(|(_, _, exe)| exe.clone())
+        .unwrap_or_default()
+}
+
+/// End those of `kin` that still run, and what they started meanwhile (a
+/// runner whose child ended starts the next one), until none is left or
+/// ending them does not help. Returns those that ran when it came to them,
+/// with their executable and command line read before.
+fn end_kin(mut kin: Vec<Kin>) -> Vec<crate::Escaped> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let mut found: Vec<(Kin, Option<String>)> = Vec::new();
+    for round in 0..20 {
+        grow(&mut kin, &processes().unwrap_or_default());
+        let running: Vec<Kin> = kin.iter().filter(|k| k.alive()).cloned().collect();
+        if running.is_empty() {
+            break;
+        }
+        if round > 0 {
+            // TerminateProcess does not wait for the process to end.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        for k in running {
+            if !found
+                .iter()
+                .any(|(f, _)| f.pid == k.pid && f.created == k.created)
+            {
+                found.push((k.clone(), command_line(k.pid)));
+            }
+            // SAFETY: handle checked and closed.
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, k.pid);
+                if !h.is_null() {
+                    TerminateProcess(h, 1);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(k, command_line)| crate::Escaped {
+            pid: k.pid,
+            ended: !k.alive(),
+            name: k.name,
+            command_line,
+        })
+        .collect()
 }
 
 /// End `root` and every descendant (ADR-0020: cancelling one build in the
-/// shared build job), found by parent id as [`descendants`] does, and the
-/// processes `also` names. Returns the processes it ended: those alive when
-/// it came to them, with their executable and command line read before.
-pub(crate) fn kill_tree(root: u32, root_created: Option<u64>, also: &[u32]) -> Vec<crate::Escaped> {
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    let Some(all) = processes() else {
-        return Vec::new();
-    };
-    let mut pids = descendants(root, root_created, &all);
-    for &p in also {
-        if !pids.contains(&p) {
-            pids.push(p);
-        }
-    }
-    let mut ended = Vec::new();
-    for pid in pids {
-        if !pid_alive(pid) {
-            continue;
-        }
-        let name = all
-            .iter()
-            .find(|(p, _, _)| *p == pid)
-            .map(|(_, _, exe)| exe.clone())
-            .unwrap_or_default();
-        let command_line = command_line(pid);
-        // SAFETY: handle checked and closed.
-        let done = unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if h.is_null() {
-                false
-            } else {
-                let ok = TerminateProcess(h, 1) != 0;
-                CloseHandle(h);
-                ok
-            }
-        };
-        if done {
-            ended.push(crate::Escaped {
-                pid,
-                name,
-                command_line,
-            });
-        }
-    }
-    ended
+/// shared build job), found by parent id ([`family`]). Returns the
+/// processes that ran when it came to them.
+pub(crate) fn kill_tree(root: u32, root_created: Option<u64>) -> Vec<crate::Escaped> {
+    end_kin(family(root, root_created))
 }
 
 /// The command line of a process, `None` when it cannot be read (#751: for
@@ -863,6 +909,11 @@ mod tests {
         }
     }
 
+    /// The ids of `root` and its descendants, root first.
+    fn pids(root: u32) -> Vec<u32> {
+        super::family(root, None).iter().map(|k| k.pid).collect()
+    }
+
     /// Three processes at least: cmd, and two pings started from it.
     const TWO_PINGS: &str = "start /b ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul";
 
@@ -882,8 +933,7 @@ mod tests {
         let root = owned.root_pid();
         let members = at_least(3, || owned.pids());
         assert!(members.len() >= 3, "{members:?}");
-        let all = super::processes().unwrap();
-        let tree = super::descendants(root, super::creation_time(root), &all);
+        let tree = pids(root);
         assert!(tree.len() >= 3, "{tree:?}");
         let report = owned.kill_reporting();
         assert!(report.ended >= 3, "{report:?}");
@@ -891,6 +941,50 @@ mod tests {
         for pid in members.iter().chain(&tree) {
             assert!(!super::pid_alive(*pid), "{pid} still runs");
         }
+    }
+
+    /// Review before 0.62.0, finding 3: a grandchild that no job held is
+    /// found after everything between the root and it is gone (as the end of
+    /// the job leaves it): by then no parent id leads to it any more.
+    #[test]
+    fn a_grandchild_is_found_after_its_parents_ended() {
+        let mut child = std::process::Command::new("cmd")
+            .args([
+                "/d",
+                "/c",
+                "cmd",
+                "/d",
+                "/c",
+                "ping",
+                "-n",
+                "60",
+                "127.0.0.1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let root = child.id();
+        let tree = at_least(3, || pids(root));
+        assert_eq!(tree.len(), 3, "cmd, cmd, ping: {tree:?}");
+        let kin = super::family(root, None);
+        // What the end of a job does to the two shells it held.
+        for pid in &tree[..2] {
+            let ok = std::process::Command::new("taskkill")
+                .args(["/f", "/pid", &pid.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "taskkill {pid}");
+        }
+        let _ = child.wait();
+        assert!(super::pid_alive(tree[2]), "ping outlived them");
+        let ended = super::end_kin(kin);
+        assert!(!super::pid_alive(tree[2]), "ping still runs: {ended:?}");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!((ended[0].pid, ended[0].ended), (tree[2], true));
     }
 
     /// The walk by parent id ends what no job holds, and says what it ended:
@@ -906,12 +1000,9 @@ mod tests {
             .spawn()
             .unwrap();
         let root = child.id();
-        let created = super::creation_time(root);
-        let tree = at_least(3, || {
-            super::descendants(root, created, &super::processes().unwrap())
-        });
+        let tree = at_least(3, || pids(root));
         assert!(tree.len() >= 3, "{tree:?}");
-        let ended = super::kill_tree(root, created, &[]);
+        let ended = super::kill_tree(root, super::creation_time(root));
         let _ = child.wait();
         let pings: Vec<_> = ended
             .iter()

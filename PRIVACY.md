@@ -153,12 +153,28 @@ An administrator of your pool can name, for its members:
   agent; your agent's requests to them go to those servers;
 - **skill sets** for coding agents, which the coordinator fetches from a
   git host (such as GitHub) and your machine downloads from the
-  coordinator;
+  coordinator. A skill of such a set can carry **hooks**. A hook gives text
+  to the agent, or it calls a tool of one of the MCP servers above by
+  itself, without the agent deciding (see below);
 - **deploy targets**, to which `devstack deploy` sends a pushed commit;
 - a **provisioner**, through which the coordinator asks for more machines.
 
 Each of these is used only when the administrator set it up, and the data
 goes to the service the administrator named, under that service's terms.
+
+**What a hook that calls a tool sends.** When a session of your coding agent
+starts or ends, when you send a prompt, when an answer ends and when a
+sub-agent starts or ends, the hook's MCP server gets: which of these it was,
+the session's id, the agent (such as Claude Code), the repository's `origin`
+address (without credentials; nothing for a path on your machine), the model
+and its effort setting; for a sub-agent its id and type; at the end of an
+answer, a session or a sub-agent the number of tokens used, by model.
+devstack reads these numbers from the agent's transcript on your machine;
+the transcript, your prompts and local paths are not sent. It happens only
+while you have accepted both the skill set and the MCP server in the
+dashboard. Switch the skill off there, or choose "Stop using" for the
+server, and it ends. The dashboard's Skills page shows each such hook and
+what it sends.
 
 ## Who is responsible for what
 

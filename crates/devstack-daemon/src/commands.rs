@@ -299,6 +299,7 @@ fn stop_step(tree: &mut devstack_proc::Owned, run: u64, step: usize) -> devstack
             serde_json::json!({
                 "pid": e.pid,
                 "exe": e.name,
+                "gone": e.ended,
                 "command_line": e.command_line,
             })
         })
@@ -327,17 +328,28 @@ fn stopped(report: &devstack_proc::KillReport) -> String {
         1 => " with its 1 process".to_string(),
         n => format!(" with its {n} processes"),
     };
-    if !report.escaped.is_empty() {
-        let names: Vec<String> = report
+    let named = |ended: bool| -> Vec<String> {
+        report
             .escaped
             .iter()
+            .filter(|e| e.ended == ended)
             .map(|e| format!("{} (pid {})", e.name, e.pid))
-            .collect();
-        let n = report.escaped.len();
+            .collect()
+    };
+    let (gone, left) = (named(true), named(false));
+    if !gone.is_empty() {
         s.push_str(&format!(
-            "; {n} of them had outlived its job and {} ended by the process tree: {}",
-            if n == 1 { "was" } else { "were" },
-            names.join(", ")
+            "; {} of them had outlived its job and {} ended by the process tree: {}",
+            gone.len(),
+            if gone.len() == 1 { "was" } else { "were" },
+            gone.join(", ")
+        ));
+    }
+    if !left.is_empty() {
+        s.push_str(&format!(
+            "; {} could not be ended and still {}",
+            left.join(", "),
+            if left.len() == 1 { "runs" } else { "run" },
         ));
     }
     s
@@ -527,16 +539,18 @@ singleton = true
             escaped: Vec::new(),
         };
         assert_eq!(stopped(&one), " with its 1 process");
-        let escaped = KillReport {
+        let mut escaped = KillReport {
             ended: 6,
             escaped: vec![
                 Escaped {
                     pid: 4711,
+                    ended: true,
                     name: "node.exe".into(),
                     command_line: Some("node worker.js --token=secret".into()),
                 },
                 Escaped {
                     pid: 4712,
+                    ended: true,
                     name: "node.exe".into(),
                     command_line: None,
                 },
@@ -549,6 +563,15 @@ singleton = true
              by the process tree: node.exe (pid 4711), node.exe (pid 4712)"
         );
         assert!(!s.contains("secret"));
+        // One that could not be ended is not among the ended ones.
+        escaped.ended = 5;
+        escaped.escaped[1].ended = false;
+        assert_eq!(
+            stopped(&escaped),
+            " with its 5 processes; 1 of them had outlived its job and was ended \
+             by the process tree: node.exe (pid 4711); node.exe (pid 4712) could \
+             not be ended and still runs"
+        );
     }
 
     fn stack() -> devstack_config::Stack {

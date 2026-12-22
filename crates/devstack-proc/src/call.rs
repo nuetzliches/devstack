@@ -70,7 +70,7 @@ impl Call {
         match &self.job {
             Some(job) => job.terminate(),
             None => {
-                crate::windows::kill_tree(self.child.id(), self.created, &[]);
+                crate::windows::kill_tree(self.child.id(), self.created);
             }
         }
         // The group is the child's own (it leads it).

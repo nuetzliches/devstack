@@ -583,6 +583,7 @@ impl Supervisor {
             loopback: Mutex::new(BTreeMap::new()),
             persisted: Mutex::new(Persisted {
                 main: persisted.main,
+                settled: persisted.settled,
                 records: Vec::new(),
                 stops: Vec::new(),
                 held: persisted.held,
@@ -1467,10 +1468,11 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// rescan): what changed is not known.
 pub(crate) const RESCAN: &str = "(rescan)";
 
-/// The path a change carries when the stack file changed how a service is
-/// built (its build id differs) while its files did not: after a restore,
-/// the build last promoted was made by another definition.
-pub(crate) const DEFINITION: &str = "(build definition)";
+/// The path a change carries after a restore when the tree is not the one the
+/// restored build was chosen for ([`crate::state::Persisted::settled`]) while
+/// no watched file changed since the last daemon: the stack file changed how
+/// the service is built, or a change the last daemon saw was never built.
+pub(crate) const UNSETTLED: &str = "(changed before this start)";
 
 /// Logs kept per service: the newest starts (plan §11).
 pub const KEEP_RUN_LOGS: usize = 20;

@@ -293,6 +293,7 @@ The running instance was left as it was."
         if let Some(id) = &build {
             let mut pers = self.persisted.lock().unwrap();
             pers.main.insert(name.into(), id.clone());
+            pers.settled.insert(name.into(), id.clone());
             pers.save(&self.state_dir);
         }
         proxy.set_pending(None);
@@ -402,6 +403,21 @@ The running instance was left as it was."
             return Err(format!("`{name}` is not running"));
         }
         self.absorb(name);
-        self.replace(name, &svc, Some((id, dir)))
+        self.replace(name, &svc, Some((id, dir)))?;
+        // The user chose it over the tree as it is: the next restore keeps it
+        // until the tree changes again.
+        self.settle(name, &svc);
+        Ok(())
+    }
+
+    /// Main is what the user wants for the tree as it is now, whatever build
+    /// it is ([`crate::state::Persisted::settled`]).
+    pub(super) fn settle(&self, name: &str, svc: &Service) {
+        let tree = devstack_build::build_id(&self.snapshot.lock().unwrap().manifest, svc);
+        if let Ok(tree) = tree {
+            let mut pers = self.persisted.lock().unwrap();
+            pers.settled.insert(name.into(), tree);
+            pers.save(&self.state_dir);
+        }
     }
 }

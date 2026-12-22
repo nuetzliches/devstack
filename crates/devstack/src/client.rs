@@ -690,9 +690,10 @@ const EXITED_GRACE: Duration = Duration::from_secs(8);
 /// its diagnostic log.
 fn daemon_report(state_dir: &Path) -> String {
     let out = std::fs::read_to_string(state_dir.join("daemon.out")).unwrap_or_default();
+    // An agent reads this too (MCP `up`).
     let log: Vec<String> = devstack_daemon::diag::tail(&state_dir.join("daemon.log"), 20, None)
         .iter()
-        .map(|l| devstack_daemon::diag::pretty(l))
+        .map(|l| devstack_daemon::diag::pretty_for_agent(l))
         .collect();
     format!(
         "{}\n--- {} (last lines)\n{}",

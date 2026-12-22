@@ -225,6 +225,11 @@ pub fn session(
 ) -> Option<Vec<String>> {
     let main = count(state, kind, transcript, session, until)?;
     let mut models = main.models;
+    // A session that changed its model names every one: what no tag names
+    // the reader gives to the session's model, and it may have kept the
+    // first or the last (review before 0.62.0, finding 4).
+    let changed = models.keys().filter(|m| !m.is_empty()).count() > 1;
+    let first = main.first.filter(|_| !changed);
     if kind == Kind::Claude {
         for f in subagent_files(transcript, session) {
             let c = count(state, kind, &f, session, until)?;
@@ -233,7 +238,7 @@ pub fn session(
             }
         }
     }
-    tags(kind, &models, main.first.as_deref(), main.codex)
+    tags(kind, &models, first.as_deref(), main.codex)
 }
 
 /// The tags of one sub-agent's count: its transcript at `transcript` alone;
@@ -250,8 +255,8 @@ pub fn subagent(
     tags(kind, &c.models, session_model, c.codex)
 }
 
-/// The tags: the sum, then per model other than `first`, as long as they
-/// fit (the sum always does).
+/// The tags: the sum, then per model other than `first` (none: every
+/// model), as long as they fit (the sum always does).
 fn tags(
     kind: Kind,
     models: &BTreeMap<String, Tokens>,
@@ -398,7 +403,7 @@ fn take(c: &mut Counted, kind: Kind, line: &[u8], session: Option<&str>) {
             let t = Tokens::from(u);
             let model = m
                 .model
-                .filter(|m| !m.is_empty() && !m.starts_with('<'))
+                .filter(|m| is_model_id(m))
                 .map(|m| m.to_ascii_lowercase())
                 .unwrap_or_default();
             if !model.is_empty() && c.first.is_none() {
@@ -440,6 +445,20 @@ fn take(c: &mut Counted, kind: Kind, line: &[u8], session: Option<&str>) {
             }
         }
     }
+}
+
+/// Whether `m` looks like a model's id, as it may leave this machine:
+/// `<synthetic>` is no model, and a gateway for a local model may name it by
+/// its path (security review before 0.62.0, finding 1). An id may hold `/`,
+/// `:` and `@` (`vendor/model`, `arn:…`, `model@version`).
+pub fn is_model_id(m: &str) -> bool {
+    let b = m.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    m.len() <= 100
+        && !drive
+        && b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:/@[]-".contains(c))
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -548,6 +567,42 @@ mod tests {
         .unwrap();
         assert_eq!(one[1], "tokens-out:7");
         assert!(one.contains(&"tokens-out@claude-haiku-5-5:7".to_string()));
+    }
+
+    /// A session that changed its model names each of its models: the reader
+    /// gives what no tag names to one model of the session, and which one it
+    /// kept, the first or the last, is not known here (review before 0.62.0,
+    /// finding 4).
+    #[test]
+    fn a_session_that_changed_its_model_names_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("s.jsonl");
+        append(&main, &answer("s", "a", "m-1", 2, 0, None));
+        append(&main, &answer("s", "b", "m-2", 3, 0, None));
+        let tags = session(dir.path(), Kind::Claude, &main, Some("s"), later()).unwrap();
+        assert_eq!(tags[1], "tokens-out:5");
+        for t in ["tokens-out@m-1:2", "tokens-out@m-2:3"] {
+            assert!(tags.contains(&t.to_string()), "{t}: {tags:?}");
+        }
+    }
+
+    /// Only what looks like a model's id leaves the machine: a gateway for a
+    /// local model may name it by its path (security review before 0.62.0,
+    /// finding 1). Its tokens stay in the sum.
+    #[test]
+    fn a_model_that_is_a_path_is_counted_and_not_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, odd) in ["/home/me/x.gguf", "C:/Users/me/x.gguf", &"m".repeat(200)]
+            .into_iter()
+            .enumerate()
+        {
+            let main = dir.path().join(format!("s{i}.jsonl"));
+            append(&main, &answer("s", "a", "m-1", 2, 0, None));
+            append(&main, &answer("s", "b", odd, 3, 0, None));
+            let tags = session(dir.path(), Kind::Claude, &main, Some("s"), later()).unwrap();
+            assert_eq!(tags[1], "tokens-out:5");
+            assert!(tags.iter().all(|t| !t.contains('@')), "{tags:?}");
+        }
     }
 
     /// A line still being written is read when it is whole; a cache write

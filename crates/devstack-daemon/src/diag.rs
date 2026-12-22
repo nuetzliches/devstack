@@ -576,6 +576,30 @@ pub fn pretty(line: &str) -> String {
     out
 }
 
+/// [`pretty`] for a coding agent, whose context goes to a model's provider:
+/// without the command lines of processes, which may hold secrets (security
+/// review before 0.62.0, finding 3). The file and `devstack logs --daemon`
+/// have them.
+pub fn pretty_for_agent(line: &str) -> String {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.remove("command_line");
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(mut v @ Value::Object(_)) => {
+            strip(&mut v);
+            pretty(&v.to_string())
+        }
+        _ => pretty(line),
+    }
+}
+
 /// Delete the oldest files in `dir` whose name starts with `prefix`, keeping
 /// the newest `keep`. A file still open elsewhere (Windows) stays; the next
 /// round gets it.
@@ -732,6 +756,21 @@ mod tests {
             p.contains(" service=api") && p.contains(" reason=\"build failed\""),
             "{p}"
         );
+    }
+
+    #[test]
+    fn an_agent_reads_no_command_lines() {
+        let line = json!({ "at": "2026-12-22T12:00:00.000+01:00", "level": "warn", "event": "command_step_stopped", "ended": 2,
+            "escaped": [{ "pid": 4711, "exe": "node.exe", "command_line": "node w.js --token=secret" }] })
+        .to_string();
+        assert!(pretty(&line).contains("--token=secret"));
+        let p = pretty_for_agent(&line);
+        assert!(!p.contains("secret") && !p.contains("command_line"), "{p}");
+        assert!(
+            p.contains("command_step_stopped") && p.contains("4711"),
+            "{p}"
+        );
+        assert_eq!(pretty_for_agent("no JSON"), "no JSON");
     }
 
     #[test]

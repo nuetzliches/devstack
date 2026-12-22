@@ -507,6 +507,12 @@ pub struct Persisted {
     /// Service -> artifact id in the main slot (ADR-0016: restored without building).
     #[serde(default)]
     pub main: BTreeMap<String, String>,
+    /// Service -> the build id of the tree its main slot was chosen for: that
+    /// of the promoted build, or, after a `rollback`, that of the tree the
+    /// user went back from. A restore whose tree has another one has a change
+    /// to follow. Missing in a state an earlier release wrote.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settled: BTreeMap<String, String>,
     /// Process trees to clean up after a crash (Linux; ADR-0016).
     #[serde(default)]
     pub records: Vec<devstack_proc::Record>,

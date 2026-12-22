@@ -299,10 +299,12 @@ pub struct KillReport {
     pub escaped: Vec<Escaped>,
 }
 
-/// A process ended outside its tree's job.
+/// A process that outlived the end of its tree's job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Escaped {
     pub pid: u32,
+    /// Whether it is gone now; `false`: it could not be ended.
+    pub ended: bool,
     /// Its executable (`node.exe`).
     pub name: String,
     /// Its command line, when it could be read. It may hold secrets: for a
