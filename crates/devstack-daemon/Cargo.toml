@@ -26,7 +26,7 @@ hyper-util.workspace = true
 notify.workspace = true
 globset.workspace = true
 ignore.workspace = true
-keyring.workspace = true
+keyring-core.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +38,13 @@ ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 junction.workspace = true
+windows-native-keyring-store.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

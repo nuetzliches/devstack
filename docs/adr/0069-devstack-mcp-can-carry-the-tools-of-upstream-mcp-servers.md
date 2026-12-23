@@ -95,6 +95,14 @@ instead, readable by the user alone (`0600`, as the hub's sessions file);
 the dashboard is to say so. On Windows and macOS there is no file: a
 keychain that refuses is said when a secret is used.
 
+*Note 2026-12-23 (#343).* The stores `keyring` 4 chose from are now used
+directly, through `keyring-core`: `keyring` 4 holds the Linux store at
+zbus 5, whose crates are unmaintained, and its own documentation points an
+application that picks its stores there. Same stores, same entries, so no
+secret moves. The one store of a process is opened on a thread without a
+tokio runtime (`devstack-daemon`'s `keychain` module): zbus 6 would tie its
+connection to the runtime it is opened in.
+
 ## Alternatives considered
 
 - **A. Proxy in the hub, user level only.** Chosen.

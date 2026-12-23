@@ -12,6 +12,7 @@ pub mod health;
 pub mod idle;
 pub mod journal;
 pub mod keptlogs;
+pub mod keychain;
 pub mod laneprojects;
 pub mod lanes;
 pub mod leftover;
