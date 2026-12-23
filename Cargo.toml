@@ -28,8 +28,12 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
 # The order of a user's file the hub adds entries to (agent hooks, ADR-0094).
 indexmap = { version = "2", features = ["serde"] }
-# The hub's secrets of upstream MCP servers in the OS keychain (ADR-0069).
-keyring = "4"
+# Secrets in the OS keychain (ADR-0069, ADR-0121): the platforms' stores
+# directly, as `keyring` 4 holds the Linux one at zbus 5 (#343).
+keyring-core = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+windows-native-keyring-store = "1"
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 # `devstack secret set` reads a value without echoing it (ADR-0121).
 rpassword = "7.5"
 junction = { version = "2", default-features = false }

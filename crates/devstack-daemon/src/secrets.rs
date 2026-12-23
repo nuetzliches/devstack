@@ -20,6 +20,7 @@
 //!   `{"refs": [...], "project": "..."}` on stdin, `{"values": {...},
 //!   "errors": {...}}` on stdout; a nonzero exit is the provider down.
 
+use crate::keychain;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -457,7 +458,7 @@ fn has_keychain() -> bool {
             return true;
         }
         let probe = format!("secret-probe-{}", std::process::id());
-        let Ok(e) = keyring::Entry::new(SERVICE, &probe) else {
+        let Ok(e) = keychain::entry(SERVICE, &probe) else {
             return false;
         };
         let ok = e.set_password("probe").is_ok() && e.get_password().is_ok_and(|p| p == "probe");
@@ -502,10 +503,10 @@ fn keychain_get(path: &str) -> Result<String, String> {
             .remove(&account(path))
             .ok_or_else(|| format!("not set (`devstack secret set {path}`)"));
     }
-    let e = keyring::Entry::new(SERVICE, &account(path)).map_err(|e| e.to_string())?;
+    let e = keychain::entry(SERVICE, &account(path)).map_err(|e| e.to_string())?;
     match e.get_password() {
         Ok(v) => Ok(v),
-        Err(keyring::Error::NoEntry) => Err(format!("not set (`devstack secret set {path}`)")),
+        Err(keychain::Error::NoEntry) => Err(format!("not set (`devstack secret set {path}`)")),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -532,7 +533,7 @@ pub fn keychain_set(path: &str, value: &str, scope: &Scope) -> Result<String, St
             file.display()
         ));
     }
-    keyring::Entry::new(SERVICE, &account(path))
+    keychain::entry(SERVICE, &account(path))
         .and_then(|e| e.set_password(value))
         .map_err(|e| e.to_string())?;
     Ok("this machine's keychain".into())
@@ -546,10 +547,10 @@ pub fn keychain_remove(path: &str) -> Result<bool, String> {
         write_file(&all)?;
         return Ok(had);
     }
-    let e = keyring::Entry::new(SERVICE, &account(path)).map_err(|e| e.to_string())?;
+    let e = keychain::entry(SERVICE, &account(path)).map_err(|e| e.to_string())?;
     match e.delete_credential() {
         Ok(()) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(keychain::Error::NoEntry) => Ok(false),
         Err(e) => Err(e.to_string()),
     }
 }

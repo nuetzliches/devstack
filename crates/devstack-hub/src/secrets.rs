@@ -9,6 +9,7 @@
 //! Nothing here leaves the hub: no route hands a secret out (no token
 //! passthrough, ADR-0069).
 
+use devstack_daemon::keychain::{Entry, Error};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -88,7 +89,7 @@ impl Secrets {
                 e.get_password()
             })? {
                 Ok(s) => Ok(Some(s)),
-                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(Error::NoEntry) => Ok(None),
                 Err(e) => Err(e.to_string()),
             },
             Store::File { path, lock } => {
@@ -123,7 +124,7 @@ impl Secrets {
                 let _one = keychain();
                 e.delete_credential()
             })? {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Ok(()) | Err(Error::NoEntry) => Ok(()),
                 Err(e) => Err(e.to_string()),
             },
             Store::File { path, lock } => {
@@ -148,8 +149,9 @@ fn keychain() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn entry(service: &str, upstream: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(service, &format!("upstream:{upstream}")).map_err(|e| e.to_string())
+fn entry(service: &str, upstream: &str) -> Result<Entry, String> {
+    devstack_daemon::keychain::entry(service, &format!("upstream:{upstream}"))
+        .map_err(|e| e.to_string())
 }
 
 /// The keychain works here: a probe entry is written, read and removed.
@@ -159,7 +161,7 @@ fn probe(service: &str) -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
-    let Ok(e) = keyring::Entry::new(service, "probe") else {
+    let Ok(e) = devstack_daemon::keychain::entry(service, "probe") else {
         return false;
     };
     let ok = e.set_password("probe").is_ok() && e.get_password().is_ok_and(|p| p == "probe");

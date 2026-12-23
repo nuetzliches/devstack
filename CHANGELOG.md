@@ -9,6 +9,14 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Changed
+
+- The Linux keychain is reached over zbus 6, so devstack no longer contains
+  zbus 5, whose `zvariant`, `zvariant_derive` and `zbus_names` are
+  unmaintained (RUSTSEC-2026-0370, -0371, -0372; #343,
+  [ADR-0069](docs/adr/0069-devstack-mcp-can-carry-the-tools-of-upstream-mcp-servers.md)).
+  Secrets stay where they are, on every platform.
+
 ### Fixed
 
 - The token count a tool hook gets names the hour's part of the cache writes
