@@ -1539,7 +1539,7 @@ fn first_lines(text: &str, n: usize) -> String {
     text.lines().take(n).collect::<Vec<_>>().join("\n")
 }
 
-fn on_this_platform(svc: &Service) -> bool {
+pub(crate) fn on_this_platform(svc: &Service) -> bool {
     svc.platforms.is_empty() || svc.platforms.contains(&Platform::current())
 }
 
@@ -1643,7 +1643,16 @@ fn answers_locally(port: u16) -> bool {
 /// "port N is already in use by another process", with that process when
 /// the system says which (`node.exe, pid 4711`): a leftover of an earlier
 /// run is told apart from another program.
+///
+/// A port Windows reserves has no such process: said with its range.
 pub fn port_taken(port: u16) -> String {
+    if let Some((a, b)) = crate::reserved::Reserved::now().range_of(port)
+        && !devstack_proc::tcp_listening(port)
+    {
+        return format!(
+            "port {port} is in a range Windows reserves ({a}-{b}), so nothing can open it"
+        );
+    }
     match port_holder(port) {
         Some(who) => format!("port {port} is already in use by another process ({who})"),
         None => format!("port {port} is already in use by another process"),

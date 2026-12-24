@@ -27,6 +27,14 @@ and listed with their assets on the
 - The Skills page's flow no longer says "not given yet" of a hook that calls
   a tool at the end of an answer, a session or a sub-agent: devstack does
   not record these calls, and it now says "called every time".
+- A new lane gets no number that moves one of its ports, its containers' host
+  ports included, into a range Windows reserves (Hyper-V, WSL and Docker
+  Desktop take such ranges). Docker ran the container without its published
+  port there, and `devstack up` failed later, at whatever needed it. The
+  ranges can change when Windows restarts: a lane that started before is
+  refused by `devstack up` before anything starts, with the service or
+  container, the port and the range. A single service on a reserved port says
+  so too, no longer that another process holds the port.
 
 ## [0.62.0] - 2026-12-22
 

@@ -209,6 +209,7 @@ deployment has no tool at all: only the user confirms it.
 | `devstack up`: Docker is not running | `up` (CLI and MCP) starts Docker Desktop and waits; with Docker Engine as a Linux service it names `sudo systemctl start docker` for the user |
 | "the daemon of this stack (pid …) does not answer" or "… refused: missing or wrong token" | it hangs, or the token changed since it started: `devstack logs --daemon -n 50` says what it did last; `devstack down --all` in the main tree ends it by its pid, lanes included (ask the user first), then `devstack up` |
 | a port is taken | another process (often a second copy of the stack, an IDE run, a leftover process) holds it; find it (`Get-NetTCPConnection -LocalPort <p>` / `ss -ltnp`) and ask before ending it |
+| "Windows reserves ports it needs" / "in a range Windows reserves" | no process holds it: Hyper-V, WSL or Docker Desktop took the range, and it can change when Windows restarts. Give the service or container the message names another base port in this worktree (a container's in the `.env` its Compose files read, a service's as `port` in the stack file), then `devstack down` and `devstack up` |
 | `failed` candidate | the old build keeps running; `devstack status` shows the reason, the build log is in `.devstack/logs/<service>/build-<id>.log` |
 | `held` candidate | waits for `devstack promote <service>` after the user agreed |
 | `devstack status`: "the stack file changed since the daemon started" | the daemon reads the file once: `devstack down` + `devstack up` (ask first if others use the stack) |
