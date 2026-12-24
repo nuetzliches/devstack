@@ -1030,6 +1030,16 @@ not empty. Two services whose ports differ by a multiple of `port_step`
 those lane numbers, and `devstack check` warns where that hits one of the
 first three lanes.
 
+On Windows a new lane also skips a number that moves one of its ports into a
+TCP range Windows reserves (Hyper-V, WSL and Docker Desktop take them;
+`netsh interface ipv4 show excludedportrange protocol=tcp` lists them, those
+marked `*` can be opened and do not count). The ranges can change when
+Windows restarts. A lane that started before keeps its number: `devstack up`
+then refuses it before anything starts and names the service or container, the
+port and the range. Give that one another base port in the worktree (a
+container's in the `.env` its Compose files read, a service's as `port` in the
+stack file), then `devstack down` and `devstack up`.
+
 Every `git worktree` of the repository is a **lane** of the main tree's
 daemon, the moment git creates it; the dashboard shows it under the stack,
 named by its branch. `devstack up` in it starts it: its own build, its own

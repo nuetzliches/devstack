@@ -140,6 +140,37 @@ impl Supervisor {
         self.up_begun()
     }
 
+    /// Before a lane's `up`: refused when Windows reserves a port it needs,
+    /// with the holder, the port and the range ([`crate::reserved`]). Its
+    /// ports were free of them when it got its number, but the ranges can
+    /// change when Windows restarts. Not on a node: its ports there are the
+    /// node's.
+    pub fn reserved_check(&self) -> Result<(), String> {
+        if self.lane.is_empty() || self.external_infra().is_some() {
+            return Ok(());
+        }
+        self.reserved_check_in(&crate::reserved::Reserved::now())
+    }
+
+    pub(crate) fn reserved_check_in(
+        &self,
+        reserved: &crate::reserved::Reserved,
+    ) -> Result<(), String> {
+        if reserved.is_empty() {
+            return Ok(());
+        }
+        // The services' ports in the lane's stack are moved already.
+        let ports = crate::reserved::lane_ports(
+            self.docker(),
+            &self.stack(),
+            &self.repo,
+            &self.lane,
+            0,
+            self.files_offset(),
+        );
+        crate::reserved::refusal(&self.lane, &ports, reserved, devstack_proc::tcp_listening)
+    }
+
     /// Take the start of this tree's `up` (ADR-0096 point 4): `false` when
     /// one is under way already, which the caller joins instead of running
     /// a second (two `docker compose up` on one project take each other's

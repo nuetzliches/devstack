@@ -32,6 +32,7 @@
 
 use crate::api::{self, AppState};
 use crate::remote::RemoteLane;
+use crate::reserved::Reserved;
 use crate::state::{Notice, NoticeLevel};
 use crate::supervisor::Supervisor;
 use serde::{Deserialize, Serialize};
@@ -403,6 +404,10 @@ fn range_taken(
 /// The number a lane numbered `number` starts with: its own while its range
 /// is free ([`range_taken`]), else the first free one ([`free_number_in`],
 /// `others` the numbers of the stack's other lanes). `None`: none is free.
+/// A port Windows has `reserved` moves only a `fresh` lane, one that never
+/// started: a lane that did keeps its number, and its `up` says which port
+/// it cannot open ([`Supervisor::reserved_check`]).
+#[allow(clippy::too_many_arguments)]
 fn number_to_start(
     number: u16,
     base: &[u16],
@@ -410,14 +415,25 @@ fn number_to_start(
     step: u16,
     others: &[u16],
     foreign: &BTreeSet<u16>,
+    reserved: &Reserved,
+    fresh: bool,
     in_use: impl Fn(u16) -> bool,
 ) -> Option<u16> {
-    let taken = lane_offset(number, step)
-        .is_none_or(|off| range_taken(base, services, off, foreign, &in_use));
+    let taken = lane_offset(number, step).is_none_or(|off| {
+        // A bind fails on a reserved port as on one in use.
+        range_taken(base, services, off, foreign, |p| {
+            !reserved.contains(p) && in_use(p)
+        }) || (fresh
+            && base
+                .iter()
+                .any(|p| p.checked_add(off).is_none_or(|q| reserved.contains(q))))
+    });
     if !taken {
         return Some(number);
     }
-    free_number_in(base, others, step, foreign, in_use)
+    free_number_in(base, others, step, foreign, |p| {
+        reserved.contains(p) || in_use(p)
+    })
 }
 
 /// Whom each lane is shared with, from `.devstack/lane-shares.json`. The
@@ -1466,6 +1482,8 @@ impl Lanes {
             let mut added = false;
             let mut moved = false;
             let mut no_ports = Vec::new();
+            // Read once, and only when a worktree needs a number.
+            let mut reserved: Option<Reserved> = None;
             for w in &trees {
                 // Its path stays on this machine (ADR-0037 point 4).
                 crate::diag::add_root(&w.path, "<worktree>");
@@ -1500,7 +1518,9 @@ impl Lanes {
                     })
                     .find(|n| !known.contains_key(n))
                     .expect("a free name");
-                let Some(number) = self.free_number(&known, false) else {
+                let Some(number) =
+                    self.free_number(&known, reserved.get_or_insert_with(Reserved::now), false)
+                else {
                     no_ports.push(w.path.clone());
                     continue;
                 };
@@ -1923,9 +1943,14 @@ impl Lanes {
 
     /// The first lane number whose port range collides with nothing: the main
     /// lane, another lane, what the other stacks registered on this machine
-    /// claim (ADR-0082 point 5) and, with `probe`, a port in use on this
-    /// machine.
-    fn free_number(&self, known: &BTreeMap<String, Known>, probe: bool) -> Option<u16> {
+    /// claim (ADR-0082 point 5), what Windows has `reserved` and, with
+    /// `probe`, a port in use on this machine.
+    fn free_number(
+        &self,
+        known: &BTreeMap<String, Known>,
+        reserved: &Reserved,
+        probe: bool,
+    ) -> Option<u16> {
         let numbers: Vec<u16> = known.values().map(|k| k.entry.number).collect();
         let foreign = crate::registry::foreign_claims(&self.own_id());
         free_number_in(
@@ -1933,7 +1958,7 @@ impl Lanes {
             &numbers,
             self.main.stack().lanes.port_step,
             &foreign,
-            |q| probe && crate::supervisor::port_in_use(q),
+            |q| reserved.contains(q) || (probe && crate::supervisor::port_in_use(q)),
         )
     }
 
@@ -1944,10 +1969,28 @@ impl Lanes {
     /// too (#539). The registry and the ports are read without holding
     /// `known` (a sync, the lane list and the claims wait on it); the number
     /// is taken under it, and looked for again if another lane's start took
-    /// it meanwhile.
-    fn free_range_for(&self, mut entry: LaneEntry) -> Result<LaneEntry, String> {
+    /// it meanwhile. A lane that never started takes no number that moves
+    /// one of its own ports into a range Windows reserves; its number was
+    /// found from the main tree's ports as far as they were known then.
+    fn free_range_for(&self, entry: LaneEntry) -> Result<LaneEntry, String> {
+        self.free_range_in(entry, &Reserved::now())
+    }
+
+    fn free_range_in(
+        &self,
+        mut entry: LaneEntry,
+        reserved: &Reserved,
+    ) -> Result<LaneEntry, String> {
         let stack = self.main.stack();
-        let (base, services) = (self.lane_base(), ports(&stack));
+        let (mut base, services) = (self.lane_base(), ports(&stack));
+        let fresh = !self.state_dir(&entry.name).exists();
+        if fresh && !reserved.is_empty() {
+            base.extend(
+                self.own_ports(&entry, self.main.shift())?
+                    .iter()
+                    .map(|p| p.port),
+            );
+        }
         let foreign = crate::registry::foreign_claims(&self.own_id());
         for _ in 0..3 {
             let others: Vec<u16> = self
@@ -1965,6 +2008,8 @@ impl Lanes {
                 stack.lanes.port_step,
                 &others,
                 &foreign,
+                reserved,
+                fresh,
                 crate::supervisor::port_in_use,
             )
             .ok_or("no free port range for another lane")?;
@@ -1990,6 +2035,42 @@ impl Lanes {
             return Ok(entry);
         }
         Err("no free port range for another lane: the lanes kept changing".into())
+    }
+
+    /// The TCP ports the lane `entry` opens here with its files' ports moved
+    /// by `offset`, from its own stack file and Compose files.
+    fn own_ports(
+        &self,
+        entry: &LaneEntry,
+        offset: u16,
+    ) -> Result<Vec<crate::reserved::LanePort>, String> {
+        let (repo, _, stack) = self.files_stack(entry)?;
+        Ok(crate::reserved::lane_ports(
+            self.main.docker(),
+            &stack,
+            &repo,
+            &entry.name,
+            offset,
+            offset,
+        ))
+    }
+
+    /// Before a start on a node: its ports are forwarded here, so one that
+    /// Windows reserves refuses it as it does a start here
+    /// ([`Supervisor::reserved_check`]).
+    fn reserved_check(&self, entry: &LaneEntry, reserved: &Reserved) -> Result<(), String> {
+        if reserved.is_empty() {
+            return Ok(());
+        }
+        let offset = self
+            .files_offset(entry.number)
+            .ok_or_else(|| format!("lane number {} is beyond the port range", entry.number))?;
+        crate::reserved::refusal(
+            &entry.name,
+            &self.own_ports(entry, offset)?,
+            reserved,
+            devstack_proc::tcp_listening,
+        )
     }
 
     /// This stack's id in the registry of stacks.
@@ -2529,6 +2610,22 @@ impl Lanes {
         &self,
         entry: &LaneEntry,
     ) -> Result<(PathBuf, PathBuf, devstack_config::Stack, u16), String> {
+        let (repo, file, stack) = self.files_stack(entry)?;
+        // The main stack's step: the free ranges were chosen with it. Moved
+        // from the files' ports: the main tree's shift too (ADR-0082).
+        let offset = self
+            .files_offset(entry.number)
+            .ok_or_else(|| format!("lane number {} is beyond the port range", entry.number))?;
+        let stack = lane_stack(&stack, offset)?;
+        Ok((repo, file, stack, offset))
+    }
+
+    /// A lane's worktree, its stack file and what that says, with the
+    /// profile the lane starts with, on the ports the file gives.
+    fn files_stack(
+        &self,
+        entry: &LaneEntry,
+    ) -> Result<(PathBuf, PathBuf, devstack_config::Stack), String> {
         let repo = devstack_proc::long_path(&entry.path);
         if !repo.is_dir() {
             return Err(format!("{} is gone", repo.display()));
@@ -2547,13 +2644,7 @@ impl Lanes {
             })?,
             None => stack,
         };
-        // The main stack's step: the free ranges were chosen with it. Moved
-        // from the files' ports: the main tree's shift too (ADR-0082).
-        let offset = self
-            .files_offset(entry.number)
-            .ok_or_else(|| format!("lane number {} is beyond the port range", entry.number))?;
-        let stack = lane_stack(&stack, offset)?;
-        Ok((repo, file, stack, offset))
+        Ok((repo, file, stack))
     }
 
     fn open(&self, entry: &LaneEntry) -> Result<Arc<Lane>, String> {
@@ -2985,6 +3076,7 @@ impl Lanes {
             None => {
                 let lane = self.activate(&path, profile.as_deref())?;
                 lane.sup.set_lane_workers(workers);
+                lane.sup.reserved_check()?;
                 let sup = lane.sup.clone();
                 std::thread::Builder::new()
                     .name(format!("lane-cold-{name}"))
@@ -3891,7 +3983,11 @@ impl Lanes {
         // From the artifacts it ran (ADR-0016 point 4), as `devstack up` in
         // its worktree: a service that fails shows as failed, as after any
         // `up`, and the lane runs the rest.
-        match self.activate(&path, l.profile.as_deref()) {
+        // A port Windows reserved since is said with the lane.
+        let lane = self
+            .activate(&path, l.profile.as_deref())
+            .and_then(|lane| lane.sup.reserved_check().map(|()| lane));
+        match lane {
             Ok(lane) => {
                 lane.sup.set_lane_workers(l.workers);
                 let failed = lane.sup.up().err();
@@ -4153,10 +4249,14 @@ impl Lanes {
         self.begin_move(&name, "start", on, 3);
         // Its ports here are forwarded by its number: not onto a range
         // another stack claims or another process holds (#539).
-        let entry = match self.free_range_for(entry) {
+        let reserved = Reserved::now();
+        let entry = match self
+            .free_range_in(entry, &reserved)
+            .map_err(|e| format!("lane `{name}`: {e}"))
+            .and_then(|e| self.reserved_check(&e, &reserved).map(|()| e))
+        {
             Ok(e) => e,
             Err(e) => {
-                let e = format!("lane `{name}`: {e}");
                 self.start_failed(&name, on, &e);
                 return Err(e);
             }
@@ -4625,7 +4725,8 @@ impl Lanes {
             .activate(&entry.path, profile.as_deref())
             .and_then(|lane| {
                 lane.sup.ask_lane_workers(workers);
-                lane.sup.up().inspect_err(|_| {
+                let up = lane.sup.reserved_check().and_then(|()| lane.sup.up());
+                up.inspect_err(|_| {
                     lane.sup.down(true);
                     let removed = self.map.lock().unwrap().remove(name);
                     if let Some(l) = removed {
@@ -5021,28 +5122,146 @@ port = 8080
         let services = [4400, 4401];
         let free = |_| false;
         let none = BTreeSet::new();
+        let no = Reserved::default();
         // Its range is free: it keeps its number, even beside other lanes.
         assert_eq!(
-            number_to_start(2, &base, &services, 100, &[1, 3], &none, free),
+            number_to_start(2, &base, &services, 100, &[1, 3], &none, &no, false, free),
             Some(2)
         );
         // Another stack claims lane 2's 4600: the first free one, past the
         // stack's own lanes 1 and 3.
         let foreign = BTreeSet::from([4600]);
         assert_eq!(
-            number_to_start(2, &base, &services, 100, &[1, 3], &foreign, free),
+            number_to_start(
+                2,
+                &base,
+                &services,
+                100,
+                &[1, 3],
+                &foreign,
+                &no,
+                false,
+                free
+            ),
             Some(4)
         );
         // Another process holds lane 2's 4601: the same.
         assert_eq!(
-            number_to_start(2, &base, &services, 100, &[1, 3], &none, |p| p == 4601),
+            number_to_start(2, &base, &services, 100, &[1, 3], &none, &no, false, |p| p
+                == 4601),
             Some(4)
         );
         // Nothing is free below 65536.
         assert_eq!(
-            number_to_start(1, &[65000], &[65000], 1000, &[], &none, |_| true),
+            number_to_start(1, &[65000], &[65000], 1000, &[], &none, &no, false, |_| {
+                true
+            }),
             None
         );
+    }
+
+    #[test]
+    fn a_reserved_range_moves_only_a_lane_that_never_started() {
+        let (base, services) = ([4400, 5450], [4400]);
+        let none = BTreeSet::new();
+        // 5450 is a container's host port: lane 9 would publish it on 6350.
+        let reserved = Reserved::new([(6274, 6373)]);
+        // As a bind says it: a reserved port cannot be opened.
+        let in_use = |p| reserved.contains(p);
+        let start = |number, fresh| {
+            number_to_start(
+                number,
+                &base,
+                &services,
+                100,
+                &[],
+                &none,
+                &reserved,
+                fresh,
+                in_use,
+            )
+        };
+        assert_eq!(start(9, true), Some(1));
+        // It started before the range came: its number stays, `up` says why
+        // it does not start.
+        assert_eq!(start(9, false), Some(9));
+        // A service's port too.
+        let service = Reserved::new([(4500, 4599)]);
+        let start = |fresh| {
+            number_to_start(1, &base, &services, 100, &[], &none, &service, fresh, |p| {
+                service.contains(p)
+            })
+        };
+        assert_eq!(start(false), Some(1));
+        assert_eq!(start(true), Some(2));
+    }
+
+    /// Both cases on a worktree whose own stack file names a port the main
+    /// tree's does not: a new lane gets the next number whose ports are all
+    /// free of the ranges; one that started before keeps its number and is
+    /// refused with the holder, the port and the range.
+    #[test]
+    fn a_lane_meets_no_reserved_range_or_says_so_before_it_starts() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = repo_with_worktree(dir.path());
+        let text =
+            "version = 1\n[stack]\nname = \"t\"\n[services.web]\nrun = \"x\"\nport = 42100\n";
+        std::fs::write(repo.join("devstack.toml"), text).unwrap();
+        std::fs::write(
+            wt.join("devstack.toml"),
+            format!("{text}[services.api]\nrun = \"x\"\nport = 43100\n"),
+        )
+        .unwrap();
+        let state = repo.join(".devstack");
+        remembered(&state, &[("wt", &wt)]);
+        let main = Supervisor::new(
+            devstack_config::from_str(text, Path::new("t")).unwrap(),
+            repo.join("devstack.toml"),
+            repo.clone(),
+            state.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let lanes = Lanes::load(
+            state,
+            main.clone(),
+            devstack_proc::Options::default(),
+            rt.handle().clone(),
+            Arc::new("t".into()),
+            0,
+        );
+        let entry = |lanes: &Lanes| lanes.known.lock().unwrap()["wt"].entry.clone();
+        assert_eq!(entry(&lanes).number, 1);
+        // Lane 1 moves `api`, which only the worktree has, into the first
+        // range, lane 2 moves `web` into the second.
+        let reserved = Reserved::new([(43150, 43249), (42300, 42300)]);
+        let got = lanes.free_range_in(entry(&lanes), &reserved).unwrap();
+        assert!(got.number >= 3, "{}", got.number);
+        assert_eq!(entry(&lanes).number, got.number, "remembered");
+
+        // Started once: another range over its `api` after a restart.
+        let lane = lanes.open(&got).unwrap();
+        let port = 43100 + 100 * got.number;
+        let reserved = Reserved::new([(port - 5, port + 5)]);
+        let kept = lanes.free_range_in(got.clone(), &reserved).unwrap();
+        assert_eq!(kept.number, got.number);
+        let want = format!("`api` port {port} (reserved: {}-{})", port - 5, port + 5);
+        for e in [
+            lane.sup.reserved_check_in(&reserved).unwrap_err(),
+            // The same before a start on a node.
+            lanes.reserved_check(&kept, &reserved).unwrap_err(),
+        ] {
+            assert!(e.contains("lane `wt`") && e.contains(&want), "{e}");
+        }
+        assert_eq!(lane.sup.reserved_check_in(&Reserved::default()), Ok(()));
+        lane.sup.close();
+        main.close();
     }
 
     /// A started lane asked for another profile or other GPUs is refused

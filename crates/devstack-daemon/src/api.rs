@@ -404,6 +404,15 @@ async fn up(State(s): State<AppState>, body: Option<Json<UpBody>>) -> Response {
         s.sup.up_dropped();
         return r;
     }
+    // Before the 202, so that whoever asked is told, and nothing starts.
+    let sup = s.sup.clone();
+    let checked = tokio::task::spawn_blocking(move || sup.reserved_check())
+        .await
+        .unwrap_or_else(|e| Err(format!("the check of the ports failed: {e}")));
+    if let Err(e) = checked {
+        s.sup.up_dropped();
+        return err(StatusCode::CONFLICT, e);
+    }
     let sup = s.sup.clone();
     tokio::task::spawn_blocking(move || {
         if let Err(e) = sup.up_begun() {
