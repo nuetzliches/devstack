@@ -23,8 +23,17 @@ and listed with their assets on the
   coordinator. Update the coordinator and the nodes: an older one knows the
   first address only.
 
+- The sidebar's stacks can be divided into sections of your own: **New
+  section…** in the order menu, or **Move to section…** in a stack's menu. A
+  section is filled by hand, or fills itself: with what runs, with the 5 stacks
+  opened last or the 5 with the newest commits. Sections fold, and a folded one
+  shows whether something in it runs or fails. They are kept in the browser
+  ([ADR-0135](docs/adr/0135-the-sidebar-has-sections-filled-by-hand-or-by-a-rule.md)).
+
 ### Changed
 
+- The sidebar no longer writes "offline" beside every stopped stack: its empty
+  dot and its tooltip say it, and longer names fit.
 - The Linux keychain is reached over zbus 6, so devstack no longer contains
   zbus 5, whose `zvariant`, `zvariant_derive` and `zbus_names` are
   unmaintained (RUSTSEC-2026-0370, -0371, -0372; #343,

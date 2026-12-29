@@ -25,6 +25,7 @@ const { useHub } = await import('@/stores/hub');
 const { persist } = await import('@/lib/persist');
 const { useUi } = await import('@/stores/ui');
 const { useHidden } = await import('@/lib/stackOrder');
+const { rereadSections } = await import('@/lib/stackSections');
 const Sidebar = (await import('./Sidebar.vue')).default;
 
 const entry: StackEntry = { id: 'ab12', name: 'shop', file: '/src/shop/devstack.toml', repo: '/src/shop', running: true, daemon: { pid: 1, port: 7000, started: 0, version: '0.9.8' }, last_seen: null };
@@ -35,6 +36,7 @@ let fake: FakeTransport;
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  rereadSections();
   setActivePinia(createPinia());
   fake = new FakeTransport();
   t.current = fake;
@@ -554,5 +556,171 @@ describe('the sidebar', () => {
     expect(reloaded.names()).toEqual(['shop', 'zoo']);
     expect(sessionStorage.getItem('devstack.sidebar.filter.query')).toBe('""');
     reloaded.app.unmount();
+  });
+
+  // ------------------------------------------------- sections (ADR-0135)
+
+  const doc = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)!;
+  /** Each heading with the stacks under it. */
+  const parts = (el: HTMLElement) => {
+    const out: [string, string[]][] = [];
+    for (const li of el.querySelectorAll<HTMLElement>('[data-part], [data-stack]')) {
+      if (li.dataset.part) out.push([li.querySelector('.part-name')!.textContent!.trim(), []]);
+      else out.at(-1)![1].push(li.querySelector('[data-testid="sidebar-stack"] .label')!.textContent!.trim());
+    }
+    return out;
+  };
+  async function menuOf(el: HTMLElement, id: string) {
+    q(el, `[data-stack="${id}"] [data-testid="sidebar-stack-menu"]`).click();
+    await settle();
+  }
+  async function saveSection(name?: string) {
+    if (name !== undefined) {
+      const field = doc('section-name') as HTMLInputElement;
+      field.value = name;
+      field.dispatchEvent(new Event('input'));
+    }
+    await settle();
+    document.querySelector<HTMLFormElement>('#section-form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+  }
+  async function newRule(el: HTMLElement, rule: string) {
+    q(el, '[data-testid="sidebar-order"]').click();
+    await settle();
+    doc('sidebar-new-section').click();
+    await settle();
+    const radio = doc(`section-fill-${rule}`) as HTMLInputElement;
+    radio.checked = true;
+    radio.dispatchEvent(new Event('change'));
+    await saveSection();
+  }
+
+  it('has no heading without a section, and one per part once a stack is moved into a new one', async () => {
+    const { el, app } = await twoStacks();
+    expect(el.querySelector('[data-part]')).toBeNull();
+
+    await menuOf(el, 'cd34');
+    doc('sidebar-menu-move').click();
+    await settle();
+    doc('sidebar-move-new').click();
+    await settle();
+    await saveSection('  ');
+    expect(doc('section-problem').textContent).toBe('Enter a name.');
+    await saveSection('Tools');
+    expect(parts(el)).toEqual([['Tools', ['zoo']], ['Other', ['shop']]]);
+
+    // Back to none from the same menu.
+    await menuOf(el, 'cd34');
+    doc('sidebar-menu-move').click();
+    await settle();
+    expect(doc('sidebar-move-to').getAttribute('aria-checked')).toBe('true');
+    doc('sidebar-move-none').click();
+    await settle();
+    expect(parts(el)).toEqual([['Other', ['shop', 'zoo']]]);
+    app.unmount();
+  });
+
+  it('moves a stack to Running when it starts and back to its section when it stops', async () => {
+    const { el, app } = await twoStacks();
+    const zoo: StackEntry = { ...entry, id: 'cd34', name: 'zoo', repo: '/src/zoo', running: false, daemon: null };
+    const send = async (list: StackEntry[]) => {
+      fake.stream('/hub/events').handlers.onMessage({ type: 'stacks', stacks: list });
+      await settle();
+    };
+    await menuOf(el, 'cd34');
+    doc('sidebar-menu-move').click();
+    await settle();
+    doc('sidebar-move-new').click();
+    await settle();
+    await saveSection('Tools');
+    await newRule(el, 'running');
+    expect(parts(el)).toEqual([['Running', ['shop']], ['Tools', ['zoo']]]);
+    fake.on('/hub/stacks/cd34/api/v1/lanes', ok([]));
+    await send([entry, { ...zoo, running: true }]);
+    expect(parts(el)).toEqual([['Running', ['shop', 'zoo']]]);
+    await send([{ ...entry, running: false }, zoo]);
+    expect(parts(el)).toEqual([['Tools', ['zoo']], ['Other', ['shop']]]);
+
+    // Empty, so without a heading: the dialog still lists it, to be removed.
+    q(el, '[data-testid="sidebar-order"]').click();
+    await settle();
+    doc('sidebar-new-section').click();
+    await settle();
+    expect(doc('section-unseen').textContent).toContain('Running');
+    expect((doc('section-fill-running') as HTMLInputElement).disabled).toBe(true);
+    app.unmount();
+  });
+
+  it('folds a section, says what runs in it, and opens it for the filter and for a route to its stack', async () => {
+    const { el, app } = await twoStacks();
+    fake.stream('/hub/events').handlers.onState?.('open');
+    await router.push('/pool');
+    await settle();
+    await menuOf(el, 'ab12');
+    doc('sidebar-menu-move').click();
+    await settle();
+    doc('sidebar-move-new').click();
+    await settle();
+    await saveSection('Apps');
+    expect(el.querySelector('[data-testid="sidebar-section-dot"]')).toBeNull();
+    q(el, '[data-testid="sidebar-section"]').click();
+    await settle();
+    expect(parts(el)).toEqual([['Apps', []], ['Other', ['zoo']]]);
+    expect(q(el, '[data-testid="sidebar-section-dot"]').classList.contains('on')).toBe(true);
+
+    q(el, '[data-testid="sidebar-filter-toggle"]').click();
+    await settle();
+    input(el, '[data-testid="sidebar-filter"]', 'shop');
+    await settle();
+    expect(parts(el)).toEqual([['Apps', ['shop']]]);
+    input(el, '[data-testid="sidebar-filter"]', '');
+    await settle();
+    expect(parts(el)[0]).toEqual(['Apps', []]);
+
+    await router.push('/s/ab12');
+    await settle();
+    expect(parts(el)[0]).toEqual(['Apps', ['shop']]);
+    app.unmount();
+  });
+
+  it('offers to update when a stack opened since belongs to Recently opened', async () => {
+    await router.push('/pool');
+    const { el, app } = await twoStacks();
+    await newRule(el, 'opened');
+    const before = parts(el);
+    await router.push('/s/cd34');
+    await settle();
+    expect(parts(el)).toEqual(before);
+    q(el, '[data-testid="sidebar-order-refresh"]').click();
+    await settle();
+    expect(parts(el)[0]).toEqual(['Recently opened', expect.arrayContaining(['zoo'])]);
+    expect(el.querySelector('[data-testid="sidebar-order-refresh"]')).toBeNull();
+    app.unmount();
+  });
+
+  it('renames a section, and removing it keeps its stacks in the list', async () => {
+    const { el, app } = await twoStacks();
+    await menuOf(el, 'cd34');
+    doc('sidebar-menu-move').click();
+    await settle();
+    doc('sidebar-move-new').click();
+    await settle();
+    await saveSection('Tools');
+    q(el, '[data-testid="sidebar-section-menu"]').click();
+    await settle();
+    doc('sidebar-section-rename').click();
+    await settle();
+    await saveSection('Helpers');
+    expect(parts(el)[0]).toEqual(['Helpers', ['zoo']]);
+
+    const ui = useUi();
+    vi.spyOn(ui, 'confirm').mockResolvedValue(true);
+    q(el, '[data-testid="sidebar-section-menu"]').click();
+    await settle();
+    doc('sidebar-section-remove').click();
+    await settle();
+    expect(el.querySelector('[data-part]')).toBeNull();
+    expect([...el.querySelectorAll('[data-stack]')]).toHaveLength(2);
+    app.unmount();
   });
 });

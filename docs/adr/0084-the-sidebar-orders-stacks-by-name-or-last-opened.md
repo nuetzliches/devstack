@@ -62,3 +62,10 @@ current times would give differs from the one shown, the sidebar shows a
 button that takes the snapshot anew
 ([ADR-0102](0102-the-stacks-list-orders-by-last-commit-hides-stacks-and-filters.md),
 addendum 2026-11-23).
+
+## Addendum 2026-12-29
+
+[ADR-0135](0135-the-sidebar-has-sections-filled-by-hand-or-by-a-rule.md)
+amends point 3: for a user who made a "Running" section, a stack that starts
+or stops changes its section at once. Without one, a start or a stop moves
+nothing, as before.

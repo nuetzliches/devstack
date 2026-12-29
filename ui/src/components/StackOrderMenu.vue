@@ -2,11 +2,13 @@
 // The menu that orders the stacks (by name, last opened, last edited): the
 // sidebar's and the start page's, one choice for both (lib/stackOrder.ts).
 // The page draws the button that opens it, in its own look, from the slot.
+// The sidebar's also makes a new section (`sections`), which only it has.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useOrderChoice, type StackOrder } from '@/lib/stackOrder';
 import Icon from './icons/Icon.vue';
 
-const props = defineProps<{ menuTestId: string }>();
+const props = defineProps<{ menuTestId: string; sections?: boolean }>();
+const emit = defineEmits<{ newSection: [] }>();
 
 const choice = useOrderChoice();
 const options: { value: StackOrder; label: string; title: string }[] = [
@@ -38,6 +40,10 @@ function close() {
 function pick(o: StackOrder) {
   choice.choose(o);
   close();
+}
+function newSection() {
+  close();
+  emit('newSection');
 }
 function onDown(e: PointerEvent) {
   if (menuEl.value?.contains(e.target as Node) || button.value?.contains(e.target as Node)) return;
@@ -85,6 +91,10 @@ onBeforeUnmount(close);
         <span v-else class="check-space" aria-hidden="true" />
         {{ o.label }}
       </button>
+      <template v-if="props.sections">
+        <div class="sep" role="separator" />
+        <button type="button" class="opt" role="menuitem" data-testid="sidebar-new-section" @click="newSection"><Icon name="plus" :size="14" /> New section…</button>
+      </template>
     </div>
   </Teleport>
 </template>
@@ -120,6 +130,11 @@ onBeforeUnmount(close);
 .opt:focus-visible {
   background: var(--surface-hover);
   outline: none;
+}
+.sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border);
 }
 .check-space {
   width: 14px;
