@@ -5,6 +5,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 
+// First: its macros replace the standard ones in the modules below.
+#[macro_use]
+mod out;
+
 mod buildcmd;
 mod client;
 mod deploycmd;
@@ -1222,6 +1226,10 @@ fn hook(event: &str, agent: &str) {
 }
 
 fn main() -> Result<()> {
+    out::run(command)
+}
+
+fn command() -> Result<()> {
     // Daemons, agents and the hub hold many connections (unix: the soft
     // limit up to the hard one).
     let _ = devstack_proc::raise_open_files();
