@@ -144,19 +144,25 @@ export function useStackOrdering(stacks: () => readonly { id: string; name: stri
   // (ADR-0084, ADR-0102 addendum 2026-11-23): the page then offers to take the
   // snapshot anew, and nothing moves until the user says so. A newer time that
   // keeps the order is no change; by name there is nothing to take.
+  const live = computed(() => {
+    void openedVersion.value;
+    const times: Record<string, number> = {};
+    for (const s of stacks()) if (s.last_commit != null) times[s.id] = s.last_commit;
+    return { opened: openedTimes(), edited: times };
+  });
   const stale = computed(() => {
     if (order.value === 'name') return false;
-    void openedVersion.value;
     const list = stacks();
-    const live: Record<string, number> = {};
-    for (const s of list) if (s.last_commit != null) live[s.id] = s.last_commit;
     const ids = (l: readonly Named[]) => l.map((s) => s.id).join(',');
-    return ids(sort(list)) !== ids(orderStacks(list, order.value, openedTimes(), favourites.list(), live));
+    return ids(sort(list)) !== ids(orderStacks(list, order.value, live.value.opened, favourites.list(), live.value.edited));
   });
   return {
     order,
     choose,
     stale,
+    /** The times of this page's snapshot, and as known now: the sidebar's sections go by them (lib/stackSections.ts). */
+    snapshot: computed(() => ({ opened: opened.value, edited: edited.value })),
+    live,
     /** Takes the snapshot anew, both pages' alike: choosing the order already chosen. */
     refresh: () => choose(order.value),
     /** `list` in the chosen order, the favourites first. */

@@ -14,7 +14,8 @@
 // stacks changes or it says a stack's worktrees did (no polling, ADR-0021,
 // ADR-0078). A stack's menu (its
 // "…" button, or a right click) starts, stops and removes it. A star marks a
-// favourite: favourites list first (ADR-0086).
+// favourite: favourites list first (ADR-0086). The user can divide the list
+// into sections, filled by hand or by a rule (ADR-0135).
 import { storeToRefs } from 'pinia';
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -35,6 +36,7 @@ import {
   useHidden,
   useStackOrdering,
 } from '@/lib/stackOrder';
+import { divideStacks, forgetSection, useSections, type SectionPart, type StackSection } from '@/lib/stackSections';
 import { useHub } from '@/stores/hub';
 import { connectedTo, usePool } from '@/stores/pool';
 import { useStack } from '@/stores/stack';
@@ -45,6 +47,7 @@ import ShareSwitch from './ShareSwitch.vue';
 import Icon from './icons/Icon.vue';
 import ShiftHint from './ShiftHint.vue';
 import StackOrderMenu from './StackOrderMenu.vue';
+import StackSectionDialog from './StackSectionDialog.vue';
 
 const hub = useHub();
 const stack = useStack();
@@ -147,11 +150,69 @@ const matched = computed(() => filterStacks(ordered.value, query.value, worktree
 const isHidden = (s: StackEntry) => hidden.has(s.id) && !s.running;
 const stacks = computed(() => matched.value.stacks.filter((s) => !isHidden(s)));
 const hiddenStacks = computed(() => matched.value.stacks.filter(isHidden));
-/** The list in two parts: the stacks, then (a row of its own, folded until opened) the hidden ones. */
-const groups = computed(() => [
-  { key: 'shown', head: false, stacks: stacks.value },
-  { key: 'hidden', head: hiddenStacks.value.length > 0, stacks: showHidden.value ? hiddenStacks.value : [] },
-]);
+
+// The sections (this browser only): each stack once, in the first that takes
+// it. Divided before the filter, so typing moves no stack to another section.
+const sections = useSections();
+/** It runs, or is on its way up: a reload keeps it under "running", its daemon being away for a moment. */
+const runsNow = (s: StackEntry) => s.running || !!hub.starting[s.id] || (stack.id === s.id && stack.busy.stack === 'restart');
+const divide = (times: { opened: Record<string, number>; edited: Record<string, number> }) =>
+  divideStacks(
+    ordered.value.filter((s) => !isHidden(s)),
+    sections.list.value,
+    { running: runsNow, favourite: (s) => favourites.has(s.id), assigned: (s) => sections.of(s.id)?.id ?? null, ...times },
+  );
+const divided = computed(() => divide(ordering.snapshot.value));
+/** The times known now would list a stack elsewhere: the heading offers to take them (ADR-0102, addendum 2026-11-23). */
+const stale = computed(() => {
+  if (ordering.stale.value) return true;
+  if (!sections.list.value.some((s) => s.rule === 'opened' || s.rule === 'edited')) return false;
+  const places = (parts: SectionPart<StackEntry>[]) => parts.map((p) => `${p.key}:${p.stacks.map((s) => s.id).join(',')}`).join(';');
+  return places(divided.value) !== places(divide(ordering.live.value));
+});
+const partOf = (id: string) => divided.value.find((p) => p.stacks.some((s) => s.id === id)) ?? null;
+/** The sections without a heading now: the dialog lists them, or they could not be removed. */
+const unseen = computed(() => sections.list.value.filter((s) => !divided.value.some((p) => p.key === s.id)));
+type Dotted = 'err' | 'warn' | 'on' | null;
+/** What a folded section says of its stacks: the worst of their dots, nothing while none runs. */
+function partDot(list: StackEntry[]): Dotted {
+  const dots = list.map(stackDot);
+  return (['err', 'warn', 'on'] as const).find((d) => dots.includes(d)) ?? null;
+}
+type Part = SectionPart<StackEntry> & { folded: boolean; count: number; dot: Dotted };
+/** The list in parts: the sections (one without a heading while there is none), then the hidden stacks, folded until opened. */
+const groups = computed<Part[]>(() => {
+  const kept = new Set(stacks.value.map((s) => s.id));
+  const filtering = words.value.length > 0;
+  const parts = divided.value
+    .map((p) => ({ ...p, stacks: p.stacks.filter((s) => kept.has(s.id)) }))
+    .filter((p) => p.stacks.length)
+    .map((p) => {
+      // What the filter found shows, whatever is folded.
+      const folded = p.name !== null && !filtering && sections.isFolded(p.key);
+      return { ...p, folded, count: p.stacks.length, dot: folded ? partDot(p.stacks) : null, stacks: folded ? [] : p.stacks };
+    });
+  const hiddenPart = { key: 'hidden', name: 'Hidden', section: null, folded: !showHidden.value, count: hiddenStacks.value.length, dot: null, stacks: showHidden.value ? hiddenStacks.value : [] };
+  return hiddenPart.count ? [...parts, hiddenPart] : parts;
+});
+function togglePart(p: Part) {
+  if (p.key === 'hidden') showHidden.value = !showHidden.value;
+  // Open for the filter only: a click would change what shows after it.
+  else if (!words.value.length) sections.fold(p.key, !p.folded);
+}
+function unfoldPartOf(id: string) {
+  const p = partOf(id);
+  if (p) sections.fold(p.key, false);
+}
+// A route to a stack (a link, a reload, a stack picked elsewhere) opens its
+// section, so its row is in sight; folded by hand after that, it stays so.
+watch(
+  () => (typeof route.params.stack === 'string' && hub.entry(route.params.stack) ? route.params.stack : ''),
+  (id) => {
+    if (id) unfoldPartOf(id);
+  },
+  { immediate: true },
+);
 /** A worktree matched, not the stack: only the matching worktrees show, open. */
 const lanesMatch = (s: StackEntry) => matched.value.byWorktree.has(s.id);
 const lanesShown = (s: StackEntry) =>
@@ -354,6 +415,7 @@ function openLane(s: StackEntry, lane: string | null) {
 // whole list shows again, scrolled so the pick stays in view.
 function endSearchAt(s: StackEntry) {
   if (!searching.value) return;
+  unfoldPartOf(s.id);
   closeSearch();
   void nextTick(() => document.querySelector(`.sidebar [data-stack="${s.id}"]`)?.scrollIntoView?.({ block: 'nearest' }));
 }
@@ -366,25 +428,46 @@ const laneShown = (s: StackEntry, lane: string) => route.params.stack === s.id &
 
 // ------------------------------------------------------------ stack menu
 
-const menu = ref<{ s: StackEntry; x: number; y: number } | null>(null);
+/** A stack's menu; `moving`: its list of sections instead. */
+const menu = ref<{ s: StackEntry; x: number; y: number; moving?: boolean } | null>(null);
+/** The menu of a section's heading. */
+const partMenu = ref<{ section: StackSection; x: number; y: number } | null>(null);
 const menuEl = ref<HTMLElement | null>(null);
 function openMenu(s: StackEntry, e: MouseEvent) {
+  partMenu.value = null;
+  menu.value = { s, ...menuPlace(e) };
+  settleMenu();
+}
+function openPartMenu(section: StackSection, e: MouseEvent) {
+  menu.value = null;
+  partMenu.value = { section, ...menuPlace(e) };
+  settleMenu();
+}
+function showSectionsMenu() {
+  menu.value!.moving = true;
+  settleMenu();
+}
+function menuPlace(e: MouseEvent): { x: number; y: number } {
   const at = e.type === 'contextmenu' ? { x: e.clientX, y: e.clientY } : (e.currentTarget as HTMLElement).getBoundingClientRect();
   const x = 'right' in at ? at.left : at.x;
   const y = 'bottom' in at ? at.bottom + 2 : at.y;
-  menu.value = { s, x, y };
+  return { x, y };
+}
+function settleMenu() {
   void nextTick(() => {
     // Inside the window, and its first entry focused for the keyboard.
     const el = menuEl.value;
-    if (!el || !menu.value) return;
+    const m = menu.value ?? partMenu.value;
+    if (!el || !m) return;
     const r = el.getBoundingClientRect();
-    menu.value.x = Math.max(4, Math.min(menu.value.x, window.innerWidth - r.width - 4));
-    menu.value.y = Math.max(4, Math.min(menu.value.y, window.innerHeight - r.height - 4));
+    m.x = Math.max(4, Math.min(m.x, window.innerWidth - r.width - 4));
+    m.y = Math.max(4, Math.min(m.y, window.innerHeight - r.height - 4));
     el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
   });
 }
 function closeMenu() {
   menu.value = null;
+  partMenu.value = null;
 }
 function onDown(e: PointerEvent) {
   if (menuEl.value && !menuEl.value.contains(e.target as Node)) closeMenu();
@@ -395,7 +478,7 @@ function onKey(e: KeyboardEvent) {
     closeMenu();
   }
 }
-watch(menu, (m, before) => {
+watch(() => !!(menu.value ?? partMenu.value), (m, before) => {
   if (m && !before) {
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('keydown', onKey);
@@ -460,6 +543,7 @@ async function removeStack(s: StackEntry) {
   forgetOpened(s.id);
   forgetFavourite(s.id);
   forgetHidden(s.id);
+  forgetSection(s.id);
   delete known.value[s.id];
   if (isCurrent(s)) void router.push('/');
 }
@@ -487,6 +571,55 @@ function toggleFavourite(s: StackEntry) {
   closeMenu();
   favourites.toggle(s.id);
 }
+
+// -------------------------------------------------------------- sections
+
+/** The dialog that makes a section (with a stack to move into it) or renames one. */
+const sectionDialog = ref<{ section: StackSection | null; stack: StackEntry | null } | null>(null);
+function newSection(s: StackEntry | null) {
+  closeMenu();
+  sectionDialog.value = { section: null, stack: s };
+}
+function renameSection(section: StackSection) {
+  closeMenu();
+  sectionDialog.value = { section, stack: null };
+}
+function moveTo(s: StackEntry, section: StackSection | null) {
+  closeMenu();
+  sections.assign(s.id, section?.id ?? null);
+  if (section) moved(s, section);
+}
+/** Opens the section the stack went to; says so when a section further up lists it for now. */
+function moved(s: StackEntry, section: StackSection) {
+  const at = partOf(s.id);
+  if (at && at.key !== section.id) ui.toast('info', `${s.name} belongs to ${section.name}`, `It stays under ${at.name} as long as that takes it.`);
+  else sections.fold(section.id, false);
+}
+function sectionMade(section: StackSection) {
+  const s = sectionDialog.value?.stack;
+  if (s) moved(s, section);
+  // Nothing shows of an empty section: say where it went.
+  else if (!partOfSection(section)) {
+    ui.toast('info', `${section.name} added`, section.rule ? 'It shows as soon as a stack belongs to it.' : 'It shows once you move a stack into it: "Move to section…" in the stack\'s menu.');
+  }
+}
+const partOfSection = (section: StackSection) => divided.value.some((p) => p.key === section.id);
+async function removeSection(section: StackSection) {
+  closeMenu();
+  const names = hub.stacks.filter((s) => sections.of(s.id)?.id === section.id).map((s) => s.name);
+  // A rule's section is made again in a moment; the stacks sorted into one by hand are not.
+  if (names.length) {
+    sectionDialog.value = null;
+    const ok = await ui.confirm({
+      title: `Remove the section ${section.name}`,
+      text: `${names.join(', ')}: ${names.length === 1 ? 'this stack stays' : 'these stacks stay'} in the list, in no section of yours.`,
+      confirmLabel: 'Remove',
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  sections.remove(section.id);
+}
 </script>
 
 <template>
@@ -503,7 +636,7 @@ function toggleFavourite(s: StackEntry) {
       >
         Stacks<Icon name="search" :size="12" class="head-search" :class="{ on: searching }" />
       </button>
-      <StackOrderMenu v-slot="o" menu-test-id="sidebar-order-menu">
+      <StackOrderMenu v-slot="o" menu-test-id="sidebar-order-menu" sections @new-section="newSection(null)">
         <button
           :ref="o.setButton"
           type="button"
@@ -520,7 +653,7 @@ function toggleFavourite(s: StackEntry) {
         </button>
       </StackOrderMenu>
       <button
-        v-if="ordering.stale.value"
+        v-if="stale"
         type="button"
         class="head-btn"
         title="The order has changed: update it"
@@ -572,19 +705,39 @@ function toggleFavourite(s: StackEntry) {
     </div>
     <ul class="stacks">
       <template v-for="g in groups" :key="g.key">
-      <li v-if="g.head" class="hidden-row">
-        <button
-          type="button"
-          class="item hidden-toggle"
-          :aria-expanded="showHidden"
-          title="Stacks hidden in this browser"
-          data-testid="sidebar-hidden-toggle"
-          @click="showHidden = !showHidden"
-        >
-          <Icon :name="showHidden ? 'chevronDown' : 'chevronRight'" :size="13" />
-          <span class="label">Hidden</span>
-          <span class="faint small tabular">{{ hiddenStacks.length }}</span>
-        </button>
+      <li v-if="g.name !== null" class="part" :class="{ first: g === groups[0] }" :data-part="g.key">
+        <div class="part-row" @contextmenu="g.section && ($event.preventDefault(), openPartMenu(g.section, $event))">
+          <button
+            type="button"
+            class="item part-toggle"
+            :aria-expanded="!g.folded"
+            :title="g.key === 'hidden' ? 'Stacks hidden in this browser' : g.section?.rule ? 'Filled automatically' : undefined"
+            :data-testid="g.key === 'hidden' ? 'sidebar-hidden-toggle' : 'sidebar-section'"
+            @click="togglePart(g)"
+          >
+            <Icon :name="g.folded ? 'chevronRight' : 'chevronDown'" :size="13" />
+            <span class="part-name truncate">{{ g.name }}</span>
+            <Icon v-if="g.section?.rule" name="zap" :size="11" class="part-rule" />
+            <span class="grow" />
+            <span v-if="g.dot" class="dot" :class="g.dot" role="img" :aria-label="{ err: 'a failure', warn: 'needs attention', on: 'running' }[g.dot]" data-testid="sidebar-section-dot" />
+            <span class="faint small tabular">{{ g.count }}</span>
+          </button>
+          <button
+            v-if="g.section"
+            type="button"
+            class="more-btn"
+            :class="{ open: partMenu?.section.id === g.section.id }"
+            :aria-label="`More for the section ${g.name}`"
+            aria-haspopup="menu"
+            :aria-expanded="partMenu?.section.id === g.section.id"
+            title="Rename, remove…"
+            data-testid="sidebar-section-menu"
+            @click.stop="partMenu?.section.id === g.section.id ? closeMenu() : openPartMenu(g.section, $event)"
+          >
+            <Icon name="more" :size="14" />
+          </button>
+          <span v-else class="more-space" />
+        </div>
       </li>
       <li v-for="s in g.stacks" :key="s.id" class="stack" :class="{ current: isCurrent(s), 'is-hidden': g.key === 'hidden' }" :data-stack="s.id">
         <div class="stack-row" @contextmenu.prevent="openMenu(s, $event)">
@@ -613,7 +766,8 @@ function toggleFavourite(s: StackEntry) {
             <span v-else class="dot" :class="stackDot(s)" aria-hidden="true" data-testid="sidebar-stack-dot" />
             <span class="label truncate">{{ s.name }}</span>
             <span v-if="!s.running && s.no_file" class="small not-set-up" data-testid="sidebar-stack-no-file">not set up</span>
-            <span v-else-if="!s.running" class="faint small">offline</span>
+            <!-- The empty dot and the tooltip say it to the eye. -->
+            <span v-else-if="!s.running" class="sr-only">offline</span>
             <span v-else-if="stackIdle(s)" class="faint small" data-testid="sidebar-stack-idle">idle</span>
           </button>
           <button
@@ -758,6 +912,16 @@ function toggleFavourite(s: StackEntry) {
       </button>
     </div>
     <AddStackDialog :open="adding" @close="adding = false" />
+    <StackSectionDialog
+      :open="!!sectionDialog"
+      :section="sectionDialog?.section ?? null"
+      :stack="sectionDialog?.stack ?? null"
+      :unseen="unseen"
+      @close="sectionDialog = null"
+      @made="sectionMade"
+      @rename="renameSection"
+      @remove="removeSection"
+    />
     <Teleport to="body">
       <div
         v-if="menu"
@@ -768,12 +932,43 @@ function toggleFavourite(s: StackEntry) {
         :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
         data-testid="sidebar-stack-menu-list"
       >
+        <template v-if="menu.moving">
+          <button
+            v-for="x in sections.byHand.value"
+            :key="x.id"
+            type="button"
+            class="opt"
+            role="menuitemradio"
+            :aria-checked="sections.of(menu.s.id)?.id === x.id"
+            data-testid="sidebar-move-to"
+            :data-section="x.id"
+            @click="moveTo(menu!.s, x)"
+          >
+            <Icon v-if="sections.of(menu.s.id)?.id === x.id" name="check" :size="14" /><span v-else class="check-space" aria-hidden="true" />
+            <span class="truncate">{{ x.name }}</span>
+          </button>
+          <button
+            v-if="sections.byHand.value.length"
+            type="button"
+            class="opt"
+            role="menuitemradio"
+            :aria-checked="!sections.of(menu.s.id)"
+            data-testid="sidebar-move-none"
+            @click="moveTo(menu!.s, null)"
+          >
+            <Icon v-if="!sections.of(menu.s.id)" name="check" :size="14" /><span v-else class="check-space" aria-hidden="true" /> No section
+          </button>
+          <div v-if="sections.byHand.value.length" class="sep" role="separator" />
+          <button type="button" class="opt" role="menuitem" data-testid="sidebar-move-new" @click="newSection(menu!.s)"><Icon name="plus" :size="14" /> New section…</button>
+        </template>
+        <template v-else>
         <button type="button" class="opt" role="menuitem" @click="(closeMenu(), openStack(menu!.s))"><Icon name="layers" :size="14" /> Open</button>
         <button v-if="menu.s.running" type="button" class="opt" role="menuitem" :disabled="!!hub.stopping[menu.s.id]" :title="`${SHIFT_SKIP_HINT}.`" data-testid="sidebar-menu-stop" @click="stopStack(menu!.s)"><Icon name="power" :size="14" /> {{ hub.stopping[menu.s.id] ? 'Stopping…' : 'Stop all…' }}<ShiftHint class="menu-hint" /></button>
         <button type="button" class="opt" role="menuitem" @click="copyPath(menu!.s)"><Icon name="copy" :size="14" /> Copy path</button>
         <button type="button" class="opt" role="menuitem" data-testid="sidebar-menu-fav" @click="toggleFavourite(menu!.s)">
           <Icon name="star" :size="14" /> {{ favourites.has(menu.s.id) ? 'Remove from favourites' : 'Add to favourites' }}
         </button>
+        <button type="button" class="opt" role="menuitem" data-testid="sidebar-menu-move" @click="showSectionsMenu"><Icon name="list" :size="14" /> Move to section…</button>
         <button v-if="isHidden(menu.s)" type="button" class="opt" role="menuitem" data-testid="sidebar-menu-show" @click="showStack(menu!.s)">
           <Icon name="eye" :size="14" /> Show again
         </button>
@@ -801,6 +996,19 @@ function toggleFavourite(s: StackEntry) {
         >
           <Icon name="trash" :size="14" /> Remove from the dashboard…<ShiftHint v-if="!menu.s.running" class="menu-hint" />
         </button>
+        </template>
+      </div>
+      <div
+        v-else-if="partMenu"
+        ref="menuEl"
+        class="ctx-menu"
+        role="menu"
+        :aria-label="partMenu.section.name"
+        :style="{ left: `${partMenu.x}px`, top: `${partMenu.y}px` }"
+        data-testid="sidebar-section-menu-list"
+      >
+        <button type="button" class="opt" role="menuitem" data-testid="sidebar-section-rename" @click="renameSection(partMenu!.section)"><Icon name="file" :size="14" /> Rename…</button>
+        <button type="button" class="opt danger" role="menuitem" title="Its stacks stay in the list" data-testid="sidebar-section-remove" @click="removeSection(partMenu!.section)"><Icon name="trash" :size="14" /> Remove the section</button>
       </div>
     </Teleport>
   </aside>
@@ -875,11 +1083,37 @@ function toggleFavourite(s: StackEntry) {
   flex: 1;
   min-width: 0;
 }
-.hidden-toggle {
+/* A section's heading: a line and a quiet label, no frame around its stacks. */
+.part {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.part.first {
+  margin-top: 0;
+}
+.part-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.part-row > .part-toggle {
+  gap: 6px;
+  padding: 4px 8px 4px 3px;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--text-muted);
 }
-.hidden-row {
-  margin-top: 4px;
+.part-name {
+  min-width: 0;
+}
+.part-rule {
+  flex: none;
+  color: var(--accent-text);
+}
+.check-space {
+  width: 14px;
+  flex: none;
 }
 .stack.is-hidden .stack-row > .item {
   color: var(--text-muted);
@@ -929,6 +1163,7 @@ function toggleFavourite(s: StackEntry) {
 }
 .stack-row:hover .fav-btn,
 .stack-row:hover .more-btn,
+.part-row:hover .more-btn,
 .fav-btn:focus-visible,
 .fav-btn.on,
 .more-btn:focus-visible,

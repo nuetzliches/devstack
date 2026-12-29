@@ -54,3 +54,9 @@ Point 5 is decided by
 [ADR-0102](0102-the-stacks-list-orders-by-last-commit-hides-stacks-and-filters.md):
 stacks can be hidden, in the browser, and favourites list first in its new
 order "Last edited first" too.
+
+## Addendum 2026-12-29
+
+[ADR-0135](0135-the-sidebar-has-sections-filled-by-hand-or-by-a-rule.md)
+amends point 1: once the user made a section, the favourites have a heading
+of their own in the sidebar. Without one they list first, without a heading.
