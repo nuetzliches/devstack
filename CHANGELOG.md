@@ -42,6 +42,11 @@ and listed with their assets on the
 
 ### Fixed
 
+- GitHub Desktop is offered on Linux too, in the path's menu and to clone a
+  repository in "Add a stack": a community build found as `github-desktop` on
+  `PATH`, or by the `x-github-client` link it registered (an AppImage, a
+  Flatpak). devstack took it for not available there
+  ([ADR-0046](docs/adr/0046-the-hub-opens-a-worktree-in-the-users-programs.md)).
 - A command whose reader closes the pipe early (`devstack status | head -1`)
   ends quietly instead of panicking with "failed printing to stdout". Its
   exit code is then 141, as a shell reports it for other tools cut short.

@@ -6,7 +6,8 @@
 //! A fixed list. Each program is found the way it makes itself known: an
 //! editor or agent by the URL scheme it registered (`vscode`, `claude`, ...),
 //! started by a link of that scheme, as the shell opens it; a terminal and
-//! Orca by their program on `PATH`; GitHub Desktop by its install folder. The page never names a program or a
+//! Orca by their program on `PATH`; GitHub Desktop by its install folder, on
+//! Linux by its program or its link. The page never names a program or a
 //! command line, only one of the ids found here. How each is found and
 //! started on this operating system is `devstack_desktop`'s.
 
@@ -64,7 +65,7 @@ enum How {
     /// Orca's CLI.
     Orca(PathBuf),
     /// GitHub Desktop: `--cli-open=<path>`, what its own `github` command
-    /// runs.
+    /// runs; on Linux the older port's link beside it.
     GitHubDesktop(PathBuf),
 }
 
