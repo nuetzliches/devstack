@@ -1449,6 +1449,32 @@ pub async fn sync(State(s): State<crate::AppState>) -> Response {
     .await
 }
 
+#[derive(Deserialize)]
+pub struct EnabledBody {
+    pub enabled: bool,
+}
+
+/// `PUT /hub/skills/sets/{pool}/{set}/skills/{name}` `{enabled}`: switch
+/// one skill of an accepted set on or off (ADR-0077).
+pub async fn skill(
+    State(s): State<crate::AppState>,
+    UrlPath((pool, set, name)): UrlPath<(String, String, String)>,
+    Json(b): Json<EnabledBody>,
+) -> Response {
+    on(&s, move |k| k.set_skill(&pool, &set, &name, b.enabled)).await
+}
+
+/// `PUT /hub/skills/sets/{pool}/{set}/groups/{group}` `{enabled}`: switch
+/// every skill of a group on or off; `-` is the skills without one.
+pub async fn group(
+    State(s): State<crate::AppState>,
+    UrlPath((pool, set, group)): UrlPath<(String, String, String)>,
+    Json(b): Json<EnabledBody>,
+) -> Response {
+    let group = if group == "-" { String::new() } else { group };
+    on(&s, move |k| k.set_group(&pool, &set, &group, b.enabled)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2023,30 +2049,4 @@ mod tests {
         assert_eq!(hub.view().sets[0].state, "changed");
         assert!(!home.path().join(".claude/skills/work-issue").exists());
     }
-}
-
-#[derive(Deserialize)]
-pub struct EnabledBody {
-    pub enabled: bool,
-}
-
-/// `PUT /hub/skills/sets/{pool}/{set}/skills/{name}` `{enabled}`: switch
-/// one skill of an accepted set on or off (ADR-0077).
-pub async fn skill(
-    State(s): State<crate::AppState>,
-    UrlPath((pool, set, name)): UrlPath<(String, String, String)>,
-    Json(b): Json<EnabledBody>,
-) -> Response {
-    on(&s, move |k| k.set_skill(&pool, &set, &name, b.enabled)).await
-}
-
-/// `PUT /hub/skills/sets/{pool}/{set}/groups/{group}` `{enabled}`: switch
-/// every skill of a group on or off; `-` is the skills without one.
-pub async fn group(
-    State(s): State<crate::AppState>,
-    UrlPath((pool, set, group)): UrlPath<(String, String, String)>,
-    Json(b): Json<EnabledBody>,
-) -> Response {
-    let group = if group == "-" { String::new() } else { group };
-    on(&s, move |k| k.set_group(&pool, &set, &group, b.enabled)).await
 }
