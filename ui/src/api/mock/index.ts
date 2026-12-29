@@ -722,7 +722,7 @@ export class MockTransport implements Transport {
     }
     if (p === '/hub/pools' && method === 'GET')
       return json(200, [
-        { name: 'default', joined: true, state: 'approved', coordinator: 'https://10.0.0.14:4260' },
+        { name: 'default', joined: true, state: 'approved', coordinator: hub.pool.addresses[0], addresses: hub.pool.addresses, in_use: hub.pool.addresses[0] },
         { name: 'customer', joined: true, state: 'approved', coordinator: 'https://172.20.1.5:4260' },
       ]);
     if (p === '/hub/pool' && method === 'GET' && url.searchParams.get('pool') === 'customer')
@@ -925,6 +925,10 @@ export class MockTransport implements Transport {
     const pp = /^\/hub\/pool\/nodes\/([^/]+)\/policy$/.exec(p);
     if (pp && method === 'POST') {
       const r = hub.pool.policy(decodeURIComponent(pp[1]), body as never);
+      return json(r.status, r.body);
+    }
+    if (p === '/hub/pool/addresses' && method === 'PUT') {
+      const r = hub.pool.setAddresses((body as { addresses?: string[] } | undefined)?.addresses ?? []);
       return json(r.status, r.body);
     }
     if (p === '/hub/pool/join' && method === 'POST') {

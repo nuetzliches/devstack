@@ -17,6 +17,8 @@
 //!   member's lanes may run on provisioned nodes (ADR-0051)
 //! - `POST /hub/pool/join` `{coordinator, fingerprint, name?}`: ask to join a
 //!   pool (`devstack join` without waiting)
+//! - `PUT /hub/pool/addresses` `{addresses}`: where this machine reaches the
+//!   coordinator, the preferred address first (ADR-0134)
 //! - `GET /hub/pools`: the pools this machine belongs to (ADR-0034)
 //! - `GET /hub/pool/upstreams`: the MCP upstreams the pool names for its
 //!   members; `POST /hub/pool/upstreams` (one), `DELETE
@@ -88,6 +90,8 @@ pub async fn pools() -> Response {
                     "joined": m.is_some(),
                     "state": m.as_ref().map(|m| m.state),
                     "coordinator": m.as_ref().map(|m| m.coordinator.clone()),
+                    "addresses": m.as_ref().map(|m| m.addresses()),
+                    "in_use": m.as_ref().and_then(|m| m.in_use()),
                 })
             })
             .collect::<Vec<_>>()
@@ -115,6 +119,11 @@ pub(crate) fn error(e: &MemberError) -> Response {
             StatusCode::BAD_GATEWAY,
             format!("the coordinator does not answer: {e}"),
         ),
+        MemberError::Unreachable(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("the coordinator does not answer: {e}"),
+        ),
+        MemberError::Invalid(e) => (StatusCode::BAD_REQUEST, e.clone()),
         e => (StatusCode::BAD_GATEWAY, e.to_string()),
     };
     (status, Json(json!({ "error": msg }))).into_response()
@@ -149,25 +158,29 @@ pub async fn overview(Query(q): Query<PoolQuery>) -> Response {
         }
         let me = json!({
             "id": m.id, "name": m.name, "state": m.state, "coordinator": m.coordinator,
+            "addresses": m.addresses(), "in_use": m.in_use(),
         });
         if m.state != State::Approved {
             return Ok(json!({ "joined": true, "me": me }));
         }
         let mine = l.me()?;
         let mut v = json!({ "joined": true, "me": me, "nodes": l.nodes()?, "leases": l.leases()? });
+        // Known now at the latest: the coordinator just answered.
+        v["me"]["in_use"] = json!(m.in_use());
         v["me"]["role"] = json!(mine.role);
         v["me"]["no_provisioned"] = json!(mine.no_provisioned);
         // What another machine runs to join this pool; the fingerprint is
         // public, the approval is what admits it.
+        let join_at = m.join_address();
         let as_pool = if pool == devstack_node::member::DEFAULT_POOL {
             String::new()
         } else {
             format!(" --pool {pool}")
         };
         v["join"] = json!({
-            "coordinator": m.coordinator,
+            "coordinator": join_at,
             "fingerprint": m.ca_fingerprint,
-            "command": format!("devstack join {} --fingerprint {}{as_pool}", m.coordinator, m.ca_fingerprint),
+            "command": format!("devstack join {} --fingerprint {}{as_pool}", join_at, m.ca_fingerprint),
         });
         if mine.role == Role::Admin {
             v["members"] = json!(l.admin_members()?);
@@ -575,12 +588,8 @@ pub async fn join(Query(q): Query<PoolQuery>, Json(b): Json<JoinBody>) -> Respon
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_else(|| "member".into());
-    let coordinator = b.coordinator.trim().trim_end_matches('/');
-    if let Err(e) = coordinator_address(coordinator) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
-    }
     match blocking(&q, move |l| {
-        l.join(b.coordinator.trim(), &b.fingerprint, name.trim())
+        l.join(&b.coordinator, &b.fingerprint, name.trim())
     })
     .await
     {
@@ -589,21 +598,29 @@ pub async fn join(Query(q): Query<PoolQuery>, Json(b): Json<JoinBody>) -> Respon
     }
 }
 
-/// A coordinator's address as `devstack join` prints it: `https://host[:port]`
-/// and nothing more. The hub asks it before the fingerprint has proved
-/// anything, so it takes no other scheme, path, query or user.
-fn coordinator_address(c: &str) -> Result<(), String> {
-    let what = || format!("`{c}`: a coordinator's address is https://<host>:<port>");
-    let rest = c
-        .get(..8)
-        .filter(|s| s.eq_ignore_ascii_case("https://"))
-        .map(|_| &c[8..])
-        .ok_or_else(what)?;
-    let ok = !rest.is_empty()
-        && rest
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'));
-    if ok { Ok(()) } else { Err(what()) }
+#[derive(Deserialize)]
+pub struct AddressesBody {
+    addresses: Vec<String>,
+}
+
+/// `PUT /hub/pool/addresses {addresses}`: where this machine reaches the
+/// pool's coordinator, the preferred one first (ADR-0134).
+pub async fn set_addresses(Query(q): Query<PoolQuery>, Json(b): Json<AddressesBody>) -> Response {
+    let r = blocking(&q, move |l| {
+        let set = l.set_addresses(&b.addresses)?;
+        Ok((l.dir().to_path_buf(), set))
+    })
+    .await;
+    match r {
+        Ok((dir, set)) => {
+            let pool = q.name().unwrap_or_default();
+            // Both hold a connection to, or an address toward, the old one.
+            crate::poolfeed::again(&pool);
+            crate::nodehost::poke(&pool, &dir);
+            Json(json!({ "addresses": set })).into_response()
+        }
+        Err(e) => error(&e),
+    }
 }
 
 pub async fn role(
@@ -711,7 +728,7 @@ pub async fn public_link_close(Query(q): Query<PoolQuery>, Json(b): Json<Value>)
 mod tests {
     #[test]
     fn a_coordinator_is_an_https_host_and_port() {
-        let ok = |c: &str| super::coordinator_address(c).is_ok();
+        let ok = |c: &str| devstack_node::member::address(c).is_ok();
         assert!(ok("https://pool.example:4261"));
         assert!(ok("HTTPS://10.0.0.5:4261"));
         assert!(ok("https://[fd00::1]:4261"));

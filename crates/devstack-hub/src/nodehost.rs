@@ -261,7 +261,7 @@ pub fn guests_or(asked: Option<usize>, last: Option<usize>) -> Option<usize> {
 pub fn agent_args(
     pool: &str,
     sw: &Switch,
-    api: &str,
+    apis: &[String],
     membership: Option<&str>,
     new_lanes: bool,
 ) -> Vec<String> {
@@ -272,9 +272,13 @@ pub fn agent_args(
         pool.into(),
         "--listen".into(),
         format!("0.0.0.0:{}", sw.port()),
-        "--api".into(),
-        api.into(),
     ];
+    // An agent that only lets the running lanes finish may be of an earlier
+    // release (its release is not checked first), which takes one `--api`.
+    let told = if new_lanes { apis.len() } else { 1 };
+    for api in apis.iter().take(told) {
+        a.extend(["--api".into(), api.clone()]);
+    }
     if let Some(m) = membership {
         a.extend(["--membership".into(), m.into()]);
     }
@@ -317,12 +321,29 @@ pub fn local_address(coordinator: &str) -> Option<std::net::IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
+/// Where requesters reach an agent of this machine on `port`: at its address
+/// toward each of the coordinator's, in their order, so that a coordinator
+/// in the office network and over a VPN names this machine in both.
+fn node_apis(member: &devstack_node::member::Membership, port: u16) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for ip in member.addresses().iter().filter_map(|a| local_address(a)) {
+        let api = format!("https://{ip}:{port}");
+        if !out.contains(&api) {
+            out.push(api);
+        }
+    }
+    out
+}
+
 /// One agent the hub runs (none on macOS yet).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 struct Agent {
     new_lanes: bool,
     /// The switch it was started with.
     switch: Switch,
+    /// The coordinator's addresses then: the agent holds what this machine's
+    /// address toward each was, and on Windows a copy of the membership.
+    toward: Vec<String>,
     started: Instant,
     output: std::sync::Arc<Mutex<Vec<String>>>,
     run: Run,
@@ -547,7 +568,7 @@ fn round(pool: &str, dir: &Path, poked: bool) {
             } != Switch {
                 enabled: true,
                 ..sw.clone()
-            },
+            } || a.toward != member.addresses(),
         })
     };
     // An agent started by hand for this membership (on Linux; on Windows
@@ -654,12 +675,11 @@ fn round(pool: &str, dir: &Path, poked: bool) {
                     return;
                 }
             }
-            let ip = local_address(&member.coordinator);
-            let api = match (ip, host(pool).api) {
-                (Some(ip), _) => format!("https://{ip}:{}", sw.port()),
+            let apis = match (node_apis(&member, sw.port()), host(pool).api) {
+                (found, _) if !found.is_empty() => found,
                 // Draining keeps the address it had.
-                (None, Some(api)) if !new_lanes => api,
-                (None, _) => {
+                (_, Some(api)) if !new_lanes => vec![api],
+                _ => {
                     set(pool, |h| {
                         h.state = State::Blocked;
                         h.detail = Some(format!(
@@ -689,10 +709,10 @@ fn round(pool: &str, dir: &Path, poked: bool) {
             set(pool, |h| {
                 h.state = State::Starting;
                 h.detail = None;
-                h.api = Some(api.clone());
+                h.api = apis.first().cloned();
                 h.output.clear();
             });
-            let launched = launch(pool, dir, &sw, &api, new_lanes);
+            let launched = launch(pool, dir, &sw, &member.addresses(), &apis, new_lanes);
             // `launch` ends an earlier hub's agent first, whether it starts.
             acted();
             match launched {
@@ -837,7 +857,8 @@ fn launch(
     pool: &str,
     dir: &Path,
     sw: &Switch,
-    api: &str,
+    toward: &[String],
+    apis: &[String],
     new_lanes: bool,
 ) -> Result<Agent, String> {
     let output = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
@@ -846,7 +867,8 @@ fn launch(
         let _ = &output;
         let config = devstack_node::node::NodeConfig {
             dir: dir.to_path_buf(),
-            api: api.to_string(),
+            api: apis.first().cloned().unwrap_or_default(),
+            also_at: apis.iter().skip(1).cloned().collect(),
             share: devstack_node::share::Settings {
                 enabled: new_lanes,
                 max_cpus: sw.max_cpus,
@@ -888,6 +910,7 @@ fn launch(
         Ok(Agent {
             new_lanes,
             switch: sw.clone(),
+            toward: toward.to_vec(),
             started: Instant::now(),
             output,
             run: Run::InProcess {
@@ -904,11 +927,12 @@ fn launch(
         // when the copy then fails.
         wsl::kill_agent(&distro, pool);
         wsl::copy_membership(&distro, dir, &target)?;
-        let args = agent_args(pool, sw, api, Some(&target), new_lanes);
+        let args = agent_args(pool, sw, apis, Some(&target), new_lanes);
         let child = wsl::spawn_agent(&distro, &args, output.clone())?;
         Ok(Agent {
             new_lanes,
             switch: sw.clone(),
+            toward: toward.to_vec(),
             started: Instant::now(),
             output,
             run: Run::Wsl { child, distro },
@@ -916,7 +940,7 @@ fn launch(
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = (pool, dir, sw, api, new_lanes, output);
+        let _ = (pool, dir, sw, toward, apis, new_lanes, output);
         Err("not on this platform".into())
     }
 }
@@ -1505,7 +1529,10 @@ mod tests {
         let a = agent_args(
             "default",
             &sw,
-            "https://10.0.0.7:4261",
+            &[
+                "https://10.0.0.7:4261".into(),
+                "https://100.64.0.7:4261".into(),
+            ],
             Some("/var/lib/devstack-node/default"),
             false,
         );
@@ -1516,15 +1543,20 @@ mod tests {
         );
         // The GPU cap goes to an agent that takes new lanes only: one that
         // lets running lanes finish may be of an earlier release.
-        let taking = agent_args("default", &sw, "https://x:4261", None, true).join(" ");
+        let x = ["https://x:4261".to_string(), "https://y:4261".to_string()];
+        let taking = agent_args("default", &sw, &x, None, true).join(" ");
+        assert!(
+            taking.contains("--api https://x:4261 --api https://y:4261"),
+            "{taking}"
+        );
         assert!(taking.contains("--max-gpus 0"), "{taking}");
         // Not set: not passed, for an agent that does not know it.
         assert!(
-            !agent_args("default", &Switch::default(), "https://x:4261", None, true)
+            !agent_args("default", &Switch::default(), &x, None, true)
                 .contains(&"--max-gpus".to_string())
         );
         assert!(
-            !agent_args("default", &Switch::default(), "https://x:4261", None, true)
+            !agent_args("default", &Switch::default(), &x, None, true)
                 .contains(&"--no-new-lanes".to_string())
         );
     }

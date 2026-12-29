@@ -64,6 +64,41 @@ The dashboard's **Pool** area does the same with a
 form. `devstack pool` then lists the machines, what each offers, and which
 lanes run where.
 
+### The coordinator's address
+
+When the coordinator moves (its IP changed), or when you also want to reach
+it from outside its network (over a VPN), change where this machine looks
+for it. Membership, key and approval stay, and it works while the
+coordinator does not answer at the old address:
+
+```sh
+devstack pool address                                   # shows the addresses, the one in use marked
+devstack pool address https://10.0.0.9:4260             # it moved
+devstack pool address https://10.0.0.5:4260 https://100.64.0.5:4260   # the office's, and the VPN's
+```
+
+The dashboard does the same under **Pool → Overview → Coordinator →
+Change**. The list replaces the one there was, eight at most, the preferred
+address first. devstack asks them all and uses the first that answers, keeps
+to it, and asks again when it stops answering (and every five minutes while
+it is not the first). A write goes to another address only when none of it
+was sent.
+
+Whatever the address, the coordinator proves itself with a certificate of
+the pool's CA for the name this machine joined at, so its certificate need
+not name the new address. A new address where something else answers is
+refused; one where nothing answers now is kept, and said. A devstack before
+0.63.0 uses the first address only, and checks the certificate for that one.
+
+A machine that **joins** checks the certificate for the address it is given,
+so it joins at one of the addresses `devstack node init --address` named.
+
+The nodes have addresses of their own: a lane's data goes to its node
+directly. For lanes over the VPN the node must be reached there too
+([`--api`](#run-a-node), more than once; the share switch does it by itself).
+
+### What a member runs
+
 A member that only asks for lanes needs nothing else. A machine runs other
 members' lanes only with a node agent, which an admin grants. The **share
 switch** (the sidebar, **Pool → This machine**) runs one
@@ -92,7 +127,9 @@ the WSL distribution and the port are kept in `node-host.json` beside the
 membership. The agent offers half of what is free, never more than the caps;
 it listens on port 4261 (`port` in the switch) on every address, and
 requesters reach it at the address this machine reaches the coordinator
-from. Until an admin grants the machine as a node, the switch says it waits
+from; with several [addresses of the
+coordinator](#the-coordinators-address), at its address toward each. It looks these up when it
+starts the agent: when the VPN connected later, turn the switch off and on. Until an admin grants the machine as a node, the switch says it waits
 for one. Turned off while other members' lanes run here, the agent takes no
 new lanes (`devstack node agent --no-new-lanes`) and ends once the last one
 did; their owners stop them, or an admin ends the lease.
@@ -174,7 +211,11 @@ gets the grant.
   GPU a process on the machine uses (more than a quarter of its memory) is
   never offered.
 - `--api https://host:port`: where requesters reach it, when `--listen` is
-  every address (`0.0.0.0:4261`).
+  every address (`0.0.0.0:4261`). Give it again for each further network it
+  is reached in (`--api https://10.0.0.7:4261 --api
+  https://100.64.0.7:4261`), the preferred one first: a requester uses the
+  first that answers. The coordinator and the requester need 0.63.0 for the
+  further ones; older ones know the first.
 - `--pool <name>`: the pool it serves (one agent per pool, see [Several
   pools](#several-pools)).
 - In a container, give it the Docker socket, mount its directory at the same
@@ -1550,7 +1591,7 @@ until it is approved.
 
 | What | Where |
 |---|---|
-| Membership (key, certificate, coordinator) | devstack's per-user state, `pool/`; other pools in `pools/<name>/`; `DEVSTACK_POOL_DIR` overrides the default pool's |
+| Membership (key, certificate, the coordinator's addresses) | devstack's per-user state, `pool/`; other pools in `pools/<name>/`; `DEVSTACK_POOL_DIR` overrides the default pool's |
 | Share settings, telemetry consent | `share.json`, `telemetry.json` beside the membership |
 | The pools' skill sets on a member | in the hub's state: `pool-skills.json` (the sets as last read), `skills.json` (the user's choices and the lock of what it installed), `skill-store/` (archives by SHA-256) |
 | Skill sets on the coordinator | `skills.json` (the sets), `skills/<set>/` (manifest and archives of the last fetch), `skill-sources/` (folder sources); `DEVSTACK_SKILLS_GITHUB_TOKEN`, `DEVSTACK_SKILLS_REFRESH_SECRET` |

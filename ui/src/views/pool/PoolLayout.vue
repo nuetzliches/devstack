@@ -7,6 +7,7 @@ import { useRoute, useRouter } from 'vue-router';
 import Icon from '@/components/icons/Icon.vue';
 import type { IconName } from '@/components/icons/icons';
 import { usePool } from '@/stores/pool';
+import PoolAddresses from '@/components/PoolAddresses.vue';
 import PoolNav from './PoolNav.vue';
 import PoolJoin from './PoolJoin.vue';
 import PoolOverview from './PoolOverview.vue';
@@ -52,7 +53,17 @@ const isActive = (name: string) => route.name === name || (name === 'pool-machin
   <div class="page pool" data-testid="pool">
     <PoolNav />
     <PoolJoin v-if="adding" another />
-    <p v-else-if="pool.error && !o" class="err" data-testid="pool-error"><Icon name="alert" :size="14" /> {{ pool.error }}</p>
+    <template v-else-if="pool.error && !o">
+      <p class="err" data-testid="pool-error"><Icon name="alert" :size="14" /> {{ pool.error }}</p>
+      <!-- The coordinator may have moved: its address is changed without it. -->
+      <section v-if="pool.addresses.length" class="card" data-testid="pool-error-addresses">
+        <header class="card-header">
+          <Icon name="server" :size="18" />
+          <h2>Coordinator</h2>
+        </header>
+        <div class="card-body"><PoolAddresses /></div>
+      </section>
+    </template>
     <PoolJoin v-else-if="o && !o.joined" />
     <template v-else-if="me">
       <template v-if="me.state === 'approved'">

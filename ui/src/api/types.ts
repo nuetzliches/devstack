@@ -947,7 +947,7 @@ export type PoolAuditEntry = {
 /** `GET /hub/pool`: what this machine sees of its pool. */
 export type PoolOverview = {
   joined: boolean;
-  me?: { id: string; name: string; state: PoolMemberState; role?: PoolRole; coordinator: string; /** Its lanes stay off provisioned nodes (ADR-0051 point 10). */ no_provisioned?: boolean };
+  me?: { id: string; name: string; state: PoolMemberState; role?: PoolRole; coordinator: string; /** The address of the coordinator that answered last. */ in_use?: string | null; /** Its lanes stay off provisioned nodes (ADR-0051 point 10). */ no_provisioned?: boolean };
   members?: PoolMember[];
   nodes?: PoolNode[];
   leases?: PoolLease[];
@@ -1014,7 +1014,14 @@ export type PoolEntry = {
   joined: boolean;
   state?: 'pending' | 'approved' | 'removed' | null;
   coordinator?: string | null;
+  /** Where this machine reaches the coordinator, the preferred address first; known without asking it. */
+  addresses?: string[] | null;
+  /** The one that answered last. */
+  in_use?: string | null;
 };
+
+/** An address after `PUT /hub/pool/addresses`; `problem`: it does not answer now, and is kept. */
+export type PoolAddress = { address: string; problem?: string };
 
 /** A service of a lane someone shares (ADR-0035). `forwarded`: its port here while this machine is connected to the lane (ADR-0053). */
 export type SharedService = { name: string; port: number; scheme: string; here: number; forwarded?: number };

@@ -78,7 +78,7 @@ impl NodeClient {
     ) -> Result<Answer> {
         let a = tls::request(
             self.config.clone(),
-            &self.node.api,
+            &self.node.addresses(),
             &self.node.id,
             method,
             path,
@@ -269,7 +269,7 @@ impl NodeClient {
         });
         let a = tls::request(
             self.config.clone(),
-            &self.node.api,
+            &self.node.addresses(),
             &self.node.id,
             method,
             &format!("/v1/leases/{lease}/api{path}"),
@@ -299,7 +299,13 @@ impl NodeClient {
         *req.uri_mut() = format!("/v1/leases/{lease}/api{path}")
             .parse()
             .map_err(|e| ClientError::Other(format!("{path}: {e}")))?;
-        Ok(tls::send(self.config.clone(), &self.node.api, &self.node.id, req).await?)
+        Ok(tls::send(
+            self.config.clone(),
+            &self.node.addresses(),
+            &self.node.id,
+            req,
+        )
+        .await?)
     }
 
     /// A read of a lane someone lets this machine view (ADR-0040), answered
@@ -323,7 +329,13 @@ impl NodeClient {
         *req.uri_mut() = format!("/v1/leases/{lease}/view{path}")
             .parse()
             .map_err(|e| ClientError::Other(format!("{path}: {e}")))?;
-        Ok(tls::send(self.config.clone(), &self.node.api, &self.node.id, req).await?)
+        Ok(tls::send(
+            self.config.clone(),
+            &self.node.addresses(),
+            &self.node.id,
+            req,
+        )
+        .await?)
     }
 
     /// A connection to `port` of a lane someone shares with this machine
@@ -336,7 +348,13 @@ impl NodeClient {
             .header(hyper::header::UPGRADE, "devstack-tcp")
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .map_err(|e| ClientError::Other(e.to_string()))?;
-        let mut res = tls::send(self.config.clone(), &self.node.api, &self.node.id, req).await?;
+        let mut res = tls::send(
+            self.config.clone(),
+            &self.node.addresses(),
+            &self.node.id,
+            req,
+        )
+        .await?;
         if res.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
             use http_body_util::BodyExt;
             let code = res.status().as_u16();
@@ -510,7 +528,13 @@ impl NodeClient {
             .map_err(|e| ClientError::Other(e.to_string()))?;
         let reader = tokio::spawn(read_into(path.to_path_buf(), tx));
         let answer = tokio::time::timeout(UPLOAD_WITHIN, async {
-            let res = tls::send(self.config.clone(), &self.node.api, &self.node.id, req).await?;
+            let res = tls::send(
+                self.config.clone(),
+                &self.node.addresses(),
+                &self.node.id,
+                req,
+            )
+            .await?;
             let status = res.status().as_u16();
             let text = res
                 .into_body()

@@ -123,7 +123,7 @@ fn offer_of(l: &Local, first: Leasing) -> Result<coordinator::LeaseOffer, String
     let t = Instant::now();
     loop {
         match at {
-            Leasing::Offer(o) => return Ok(o),
+            Leasing::Offer(o) => return Ok(*o),
             Leasing::Provisioning(p) => {
                 assert!(t.elapsed() < Duration::from_secs(20), "still: {}", p.why);
                 std::thread::sleep(Duration::from_millis(100));

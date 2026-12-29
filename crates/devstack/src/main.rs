@@ -574,6 +574,15 @@ enum PoolAction {
         #[command(subcommand)]
         action: Option<PoolSkillsAction>,
     },
+    /// Where this machine reaches the pool's coordinator: shows it, or sets
+    /// it. Several addresses, the preferred one first, where it is reached
+    /// in more than one network (the office's and a VPN's): the first that
+    /// answers is used. They replace the ones there are; the membership and
+    /// its approval stay.
+    Address {
+        /// `https://<host>:<port>`, one or more.
+        addresses: Vec<String>,
+    },
     /// The lanes others share with this machine (ADR-0035).
     Shared,
     /// Connect to a lane someone shares with this machine (ADR-0053): each
@@ -842,9 +851,11 @@ enum NodeAction {
         #[arg(long)]
         listen: String,
         /// Where requesters reach this node: `https://host:port`; default
-        /// from `--listen`.
+        /// from `--listen`. Several (`--api` again) where it is reached in
+        /// more than one network, a VPN's beside the office's: the
+        /// preferred one first; `--listen` must cover them all.
         #[arg(long)]
-        api: Option<String>,
+        api: Vec<String>,
         /// The most CPU cores it offers (default: half of what is free).
         #[arg(long)]
         max_cpus: Option<f64>,

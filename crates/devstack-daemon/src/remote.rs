@@ -789,7 +789,7 @@ fn wait_for_machine(
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
         match local.wait(&p.id).map_err(|e| e.to_string())? {
-            Leasing::Offer(o) => return Ok(o),
+            Leasing::Offer(o) => return Ok(*o),
             Leasing::Provisioning(next) => p = next,
         }
     }
@@ -923,7 +923,7 @@ impl RemoteLane {
             .lease_or_wait(&request)
             .map_err(|e| format!("lease on `{}`: {e}", spec.on))?
         {
-            Leasing::Offer(o) => o,
+            Leasing::Offer(o) => *o,
             Leasing::Provisioning(p) => {
                 let t = Instant::now();
                 let phase = wait_phase(&p);
@@ -2878,6 +2878,7 @@ mod tests {
                 id: "n".into(),
                 name: "build-box".into(),
                 api: "https://x:1".into(),
+                also_at: Vec::new(),
                 devstack: None,
             },
             lease: "new".into(),
@@ -2906,6 +2907,7 @@ mod tests {
             id: "n".into(),
             name: "build-box".into(),
             api: "https://x:1".into(),
+            also_at: Vec::new(),
             devstack: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2960,6 +2962,7 @@ mod tests {
                 id: node.into(),
                 name: node.into(),
                 api: "https://127.0.0.1:1".into(),
+                also_at: Vec::new(),
                 devstack: None,
             },
             lease: lease.into(),
@@ -3071,6 +3074,7 @@ mod tests {
                 id: "n".into(),
                 name: "build-box".into(),
                 api: "https://x:1".into(),
+                also_at: Vec::new(),
                 devstack: node,
             },
             coordinator,

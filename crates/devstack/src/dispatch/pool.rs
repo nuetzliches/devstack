@@ -31,6 +31,11 @@ pub(crate) fn run(file: &Path, cmd: Cmd) -> Result<()> {
         }
         Cmd::Pool { pool, action } => match action {
             None => poolcmd::pool(pool.as_deref()),
+            Some(PoolAction::Address { addresses }) => poolcmd::address(
+                pool.as_deref()
+                    .unwrap_or(devstack_node::member::DEFAULT_POOL),
+                &addresses,
+            ),
             Some(PoolAction::Shared) => hubcmd::shared(pool.as_deref()),
             Some(PoolAction::Provisioned { state }) => poolcmd::provisioned(
                 pool.as_deref()
@@ -144,7 +149,7 @@ fn node(file: &Path, action: NodeAction) -> Result<()> {
                 poolcmd::agent_unit(
                     &pool,
                     &listen,
-                    api.as_deref(),
+                    &api,
                     poolcmd::AgentShare {
                         max_cpus,
                         max_memory_gib,

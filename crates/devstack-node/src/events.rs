@@ -154,7 +154,7 @@ async fn connect(local: &Local) -> Result<hyper::body::Incoming, Fail> {
         .header(hyper::header::ACCEPT, "text/event-stream")
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .map_err(|e| Fail::Retry(e.to_string()))?;
-    let res = crate::tls::send_to(Arc::new(config), &m.coordinator, req)
+    let res = crate::tls::send_to(Arc::new(config), &m.addresses(), &m.name_checked(), req)
         .await
         .map_err(|e| Fail::Retry(e.to_string()))?;
     let status = res.status().as_u16();

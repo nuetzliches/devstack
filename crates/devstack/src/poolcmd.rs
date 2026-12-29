@@ -792,6 +792,39 @@ pub fn provisioned(pool: &str, state: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `devstack pool address [<url>…]`: where this machine reaches the
+/// coordinator (ADR-0134).
+pub fn address(pool: &str, addresses: &[String]) -> Result<()> {
+    let local = Local::new(&member_dir(pool)?);
+    let Some(m) = local.membership()? else {
+        bail!(
+            "this machine is in no pool `{pool}`: `devstack join <coordinator> --fingerprint <fp>{}`",
+            pool_arg(pool)
+        );
+    };
+    if addresses.is_empty() {
+        let at = local.reach();
+        println!("pool `{pool}`: its coordinator is reached at");
+        for a in m.addresses() {
+            let used = at.as_ref().is_ok_and(|x| *x == a);
+            println!("  {a}{}", if used { "  (in use)" } else { "" });
+        }
+        if let Err(e) = at {
+            println!("none of them answers now: {e}");
+        }
+        return Ok(());
+    }
+    let set = local.set_addresses(addresses)?;
+    println!("pool `{pool}`: its coordinator is reached at");
+    for c in &set {
+        match &c.problem {
+            None => println!("  {}  (answers)", c.address),
+            Some(e) => println!("  {}  (kept, but does not answer now: {e})", c.address),
+        }
+    }
+    Ok(())
+}
+
 /// `devstack pool`: every pool this machine belongs to, or the one named.
 pub fn pool(only: Option<&str>) -> Result<()> {
     let all = devstack_node::member::pools(&data_dir());
@@ -835,7 +868,9 @@ fn pool_one(pool: &str, local: &Local) -> Result<()> {
     let nodes = local.nodes()?;
     println!(
         "pool `{pool}` at {} (this machine: {} {})",
-        m.coordinator, m.id, m.name
+        m.in_use().unwrap_or(m.coordinator),
+        m.id,
+        m.name
     );
     println!(
         "{:<18}{:<24}{:<9}{:<10}{:<12}{:<10}SEEN",
@@ -906,7 +941,7 @@ pub struct AgentShare {
 pub fn agent(
     pool: &str,
     listen: &str,
-    api: Option<String>,
+    api: Vec<String>,
     offer: AgentShare,
     dedicated: bool,
     membership: Option<PathBuf>,
@@ -914,13 +949,19 @@ pub fn agent(
     let addr: std::net::SocketAddr = listen.parse().map_err(|e| {
         anyhow!("--listen {listen}: {e} (an address and a port, e.g. 10.0.0.5:4261)")
     })?;
-    if addr.ip().is_unspecified() && api.is_none() {
+    if addr.ip().is_unspecified() && api.is_empty() {
         bail!(
             "--listen {addr} is every address: name the one requesters reach with --api https://<address>:{}",
             addr.port()
         );
     }
-    let api = api.unwrap_or_else(|| format!("https://{addr}"));
+    let mut apis = api
+        .iter()
+        .map(|a| devstack_node::member::address(a))
+        .collect::<Result<Vec<_>, _>>()?;
+    if apis.is_empty() {
+        apis.push(format!("https://{addr}"));
+    }
     let share = devstack_node::share::Settings {
         enabled: offer.new_lanes,
         max_cpus: offer.max_cpus,
@@ -943,13 +984,16 @@ pub fn agent(
             )
         })?;
     println!(
-        "node agent of {} ({}) in the pool `{pool}` on {addr}; requesters reach it at {api}",
-        m.name, m.id
+        "node agent of {} ({}) in the pool `{pool}` on {addr}; requesters reach it at {}",
+        m.name,
+        m.id,
+        apis.join(", ")
     );
     devstack_node::node::serve_blocking(
         devstack_node::node::NodeConfig {
             dir,
-            api,
+            api: apis.remove(0),
+            also_at: apis,
             share,
             dedicated,
             free: None,
@@ -966,7 +1010,7 @@ pub fn agent(
 pub fn agent_unit(
     pool: &str,
     listen: &str,
-    api: Option<&str>,
+    api: &[String],
     offer: AgentShare,
     dedicated: bool,
 ) -> Result<String> {
@@ -979,8 +1023,8 @@ pub fn agent_unit(
         "--pool".into(),
         pool.into(),
     ];
-    if let Some(a) = api {
-        args.extend(["--api".into(), a.into()]);
+    for a in api {
+        args.extend(["--api".into(), a.clone()]);
     }
     if let Some(c) = offer.max_cpus {
         args.extend(["--max-cpus".into(), c.to_string()]);
