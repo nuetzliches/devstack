@@ -3,7 +3,7 @@
 //! folder dialog through the XDG portal (no GTK linked in), `xdg-open`,
 //! Docker Desktop's systemd user unit.
 
-use crate::{Local, LocalKind, Platform, on_path};
+use crate::{Local, LocalKind, Platform, on_path, webapp};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -192,8 +192,7 @@ pub fn start_browser(program: &str, url: &str) -> std::io::Result<bool> {
 /// The launcher of the installed web app `id` (ADR-0061): a `.desktop` file
 /// in the applications folder, then the desktop folder, whose `Exec` has
 /// `--app-id=<id>`.
-pub fn dashboard_app(id: &str) -> Option<crate::webapp::WebApp> {
-    use crate::webapp;
+pub fn dashboard_app(id: &str) -> Option<webapp::WebApp> {
     let home = home();
     let desktop = std::fs::read_to_string(config_dir().join("user-dirs.dirs"))
         .ok()
@@ -329,29 +328,110 @@ pub fn registered_schemes<'a>(schemes: &[&'a str]) -> Vec<&'a str> {
 }
 
 fn registered(scheme: &str) -> bool {
-    Command::new("xdg-mime")
+    handler(scheme).is_some()
+}
+
+/// The launcher (`code-url-handler.desktop`) of the program that opens links
+/// of `scheme`.
+fn handler(scheme: &str) -> Option<String> {
+    let out = Command::new("xdg-mime")
         .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+        .ok()
+        .filter(|o| o.status.success())?;
+    let name = String::from_utf8(out.stdout).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Where the launcher `name` is: the user's applications before the
+/// system's.
+fn launcher(name: &str) -> Option<PathBuf> {
+    let system = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::iter::once(data_dir())
+        .chain(std::env::split_paths(&system))
+        .map(|d| d.join("applications").join(name))
+        .find(|p| p.is_file())
 }
 
 pub fn orca() -> Option<PathBuf> {
     on_path("orca")
 }
 
-/// GitHub publishes no Linux build.
+/// GitHub publishes no Linux build; the community's are packaged under the
+/// program name `github-desktop`, or known only by the launcher that opens
+/// their links (an AppImage, a Flatpak, another program name). The program,
+/// or that `.desktop` file.
 pub fn github_desktop() -> Option<PathBuf> {
-    None
+    on_path("github-desktop").or_else(|| {
+        let file = launcher(&handler("x-github-client")?)?;
+        let text = std::fs::read_to_string(&file).ok()?;
+        // Forks with a name of their own take the same links.
+        let name = webapp::desktop_entry_value(&text, "Name")?;
+        let rest = name.strip_prefix("GitHub Desktop")?;
+        // AppImageLauncher adds the version: `GitHub Desktop (3.4.13)`.
+        (rest.is_empty() || rest.starts_with(" (")).then_some(())?;
+        launcher_command(&text).map(|_| file)
+    })
 }
 
-pub fn github_desktop_open(_exe: &Path, _path: &str) -> Result<(), String> {
-    Err("no GitHub Desktop on Linux".into())
+/// The program of a launcher and its arguments, without the places for a
+/// file or link (`%U`, and Flatpak's marks around it, `@@u %U @@`). `None`
+/// when the program is gone.
+fn launcher_command(text: &str) -> Option<Command> {
+    let words = webapp::exec_words(webapp::desktop_entry_value(text, "Exec")?);
+    let (program, args) = words.split_first()?;
+    // `join` on an absolute path is that path.
+    let program = on_path(program)?;
+    let mut cmd = Command::new(program);
+    cmd.args(args.iter().filter(|a| !a.starts_with("@@")));
+    Some(cmd)
 }
 
-pub fn github_desktop_start(_exe: &Path) -> Result<(), String> {
-    Err("no GitHub Desktop on Linux".into())
+/// What starts `found` (from [`github_desktop`]).
+fn github_desktop_command(found: &Path) -> Result<Command, String> {
+    if found.extension().is_none_or(|x| x != "desktop") {
+        return Ok(Command::new(found));
+    }
+    let text = std::fs::read_to_string(found).map_err(|e| format!("{}: {e}", found.display()))?;
+    launcher_command(&text).ok_or_else(|| format!("{}: its program is not there", found.display()))
+}
+
+/// Two forms of the folder, as no version takes both: builds of upstream's
+/// code know `--cli-open=<path>` only, the older port (3.4) only its link
+/// `openLocalRepo`. The former prefer any `x-github-client://` argument to
+/// the switch, but compare it by case; the port parses it as a URL, whose
+/// scheme has none. The empty query keeps the port from skipping a folder
+/// that ends in `github-desktop`, which it takes for its own program.
+pub fn github_desktop_open(found: &Path, path: &str) -> Result<(), String> {
+    let mut cmd = github_desktop_command(found)?;
+    cmd.arg(format!("--cli-open={path}"));
+    cmd.arg(format!(
+        "X-GITHUB-CLIENT://openLocalRepo/{}?",
+        url_encode(path)
+    ));
+    detach(cmd, "GitHub Desktop")
+}
+
+pub fn github_desktop_start(found: &Path) -> Result<(), String> {
+    detach(github_desktop_command(found)?, "GitHub Desktop")
+}
+
+/// Percent-encode all but the unreserved characters.
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// Start `cmd` and let it go; a thread waits for it, so it leaves no

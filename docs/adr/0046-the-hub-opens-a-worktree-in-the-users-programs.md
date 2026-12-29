@@ -1,6 +1,6 @@
 # ADR-0046: The hub opens a stack's worktree in the user's own programs, from a fixed list
 
-- **Status:** Accepted (2026-10-21), amended 2026-10-21 (the program opens in front on Windows; GitHub Desktop), amended 2026-10-22 (an agent started with a prompt the hub writes; the upgrade goes by `[stack] reviewed`), amended 2026-11-24 (a Git client started to clone a repository)
+- **Status:** Accepted (2026-10-21), amended 2026-10-21 (the program opens in front on Windows; GitHub Desktop), amended 2026-10-22 (an agent started with a prompt the hub writes; the upgrade goes by `[stack] reviewed`), amended 2026-11-24 (a Git client started to clone a repository), amended 2026-12-29 (GitHub Desktop on Linux)
 - **Date:** 2026-10-21
 - **Deciders:** project owner
 - **Related:** [ADR-0011](0011-platform-windows-native-first.md), [ADR-0019](0019-control-api-security.md), [ADR-0021](0021-a-hub-serves-the-dashboard.md), [ADR-0024](0024-a-lane-is-a-supervisor-in-the-main-trees-daemon.md), [ADR-0040](0040-a-shared-lane-can-be-watched-like-ones-own.md)
@@ -40,7 +40,7 @@ Windows Terminal is the `wt.exe` app alias on `PATH`.
    | `powershell` | PowerShell | always (Windows); `pwsh` before `powershell` | a new console in the folder |
    | `terminal` | Terminal (Linux) | `$TERMINAL`, `x-terminal-emulator`, then common ones | the terminal in the folder |
    | `vscode`, `vscode-insiders`, `cursor`, `windsurf`, `zed` | the editor | its scheme is registered | `<scheme>://file/<path>` |
-   | `github-desktop` | GitHub Desktop (Windows) | `%LOCALAPPDATA%\GitHubDesktop\GitHubDesktop.exe` | `GitHubDesktop.exe --cli-open=<path>` (added 2026-10-21, see below) |
+   | `github-desktop` | GitHub Desktop | `%LOCALAPPDATA%\GitHubDesktop\GitHubDesktop.exe`; a community build (Linux, amendment 2026-12-29) | `GitHubDesktop.exe --cli-open=<path>` (added 2026-10-21, see below) |
    | `claude` | Claude (desktop, Code) | `claude` is registered | `claude://code/new?folder=<path>` |
    | `claude-cli` | Claude Code (terminal) | `claude-cli` is registered | `claude-cli://open?cwd=<path>` |
    | `orca` | Orca | `orca` on `PATH` or in its install folder | `orca file open <stack file> --worktree path:<path> --focus` (the repository added to Orca first, if Orca does not know it) |
@@ -86,7 +86,8 @@ editors and the agents). It registers `x-github-client`, but that scheme's
 only action for a repository (`openRepo/<url>`) clones from a remote. A
 folder is opened by the program itself with `--cli-open=<path>`, as its own
 `github` command does, through the launcher in its install folder, which
-starts the version installed last. GitHub publishes no Linux build.
+starts the version installed last. GitHub publishes no Linux build; the
+community's are found since the amendment of 2026-12-29.
 
 ## Amendment 2026-10-22: an agent started with a prompt the hub writes
 
@@ -210,6 +211,38 @@ the list already knows one. Points approved by the owner on 2026-11-24:
    the client and pastes the folder afterwards; the hub does not watch for
    it.
 
+## Amendment 2026-12-29: GitHub Desktop on Linux
+
+GitHub publishes no Linux build, and the hub therefore offered none. The
+community does publish them (`shiftkey/desktop` and builds of upstream's own
+code, as deb, rpm, AppImage, Flatpak and in the AUR), and users have them.
+Points approved by the owner on 2026-12-29:
+
+1. **Linux offers `github-desktop`** (concept) when such a build is
+   installed.
+2. **Found by its program, then by its link** (trust): `github-desktop` on
+   `PATH`, else the program `xdg-mime` names for `x-github-client`, by its
+   `.desktop` file. `PATH` alone misses an AppImage, a Flatpak and a package
+   with another program name. The hub starts what the user's own launcher
+   starts, and nothing whose program is gone.
+3. **Only under its own name** (trust): the launcher counts when its `Name`
+   is "GitHub Desktop", with a version in brackets or without. Forks
+   (Desktop Plus) register the same link and would be offered under a name
+   that is not theirs.
+4. **One command line for every version** (concept). Builds of upstream's
+   code open a folder by `--cli-open=<path>` and do not know the link
+   `openLocalRepo`; the older port (3.4) knows only that link. Both are
+   passed, the link's scheme in capitals: upstream's code compares it by
+   case and then reads the switch, the port parses it as a URL. The
+   alternative, telling the versions apart by their installed files, depends
+   on where each package puts them. Read from the sources of 3.4.13-linux1
+   and 4.0.1.
+5. **The same id** (contract): `GET /hub/openers` lists `github-desktop` on
+   Linux too, so the choices kept in the browser hold.
+
+Cloning is unchanged: `x-github-client://openRepo/<url>` through `xdg-open`.
+The icon stays the kind's, as for every program on Linux.
+
 ## Consequences
 
 - The hub starts programs on request of the page. Narrowed by point 3: a
@@ -243,6 +276,9 @@ the list already knows one. Points approved by the owner on 2026-11-24:
   `/hub/agent`).
 - `crates/devstack-hub/src/prompts.rs` (the prompts), `ui/src/components/AgentPrompt.vue`
   (copy, show, start).
+- `crates/devstack-desktop/src/linux.rs` (`github_desktop`),
+  `crates/devstack-desktop/tests/github_desktop_linux.rs` (amendment
+  2026-12-29).
 - `open::clone` and `open::clone_url`, route `/hub/clone`;
   `ui/src/components/CloneWith.vue` in `AddStackDialog.vue`;
   `crates/devstack/tests/hub.rs` (`clone_starts_only_a_git_client_with_a_plain_address`).

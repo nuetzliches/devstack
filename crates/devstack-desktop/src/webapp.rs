@@ -111,21 +111,31 @@ pub(crate) fn exec_words(exec: &str) -> Vec<String> {
     out
 }
 
-/// The program, profile and app id of a launcher's `[Desktop Entry]`, if
-/// its `Exec` starts a web app (`--app-id=`).
+/// The value of `key` in a launcher's `[Desktop Entry]`, not in its other
+/// sections (`[Desktop Action …]`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn desktop_entry_app(text: &str) -> Option<WebApp> {
+pub(crate) fn desktop_entry_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let mut in_entry = false;
-    let mut exec = None;
+    let mut value = None;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
-        } else if in_entry && let Some(v) = line.strip_prefix("Exec=") {
-            exec = Some(v);
+        } else if in_entry
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim_end() == key
+        {
+            value = Some(v.trim_start());
         }
     }
-    let words = exec_words(exec?);
+    value
+}
+
+/// The program, profile and app id of a launcher's `[Desktop Entry]`, if
+/// its `Exec` starts a web app (`--app-id=`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn desktop_entry_app(text: &str) -> Option<WebApp> {
+    let words = exec_words(desktop_entry_value(text, "Exec")?);
     let (program, args) = words.split_first()?;
     let flag = |name: &str| {
         args.iter()
