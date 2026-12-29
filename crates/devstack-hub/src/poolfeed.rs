@@ -131,6 +131,16 @@ pub fn sync() {
     }
 }
 
+/// Connect to `pool`'s coordinator anew (its addresses changed); what came
+/// from it stays meanwhile.
+pub fn again(pool: &str) {
+    let Some(feed) = FEED.get() else { return };
+    if let Some((_, task)) = feed.followers.lock().unwrap().remove(pool) {
+        task.abort();
+    }
+    sync();
+}
+
 /// `pool` is followed no more: what came from it goes.
 fn left(feed: &Feed, pool: &str) {
     feed.tx.send_if_modified(|m| m.remove(pool).is_some());

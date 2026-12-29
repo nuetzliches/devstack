@@ -143,9 +143,20 @@ export class MockPool {
     return rest;
   }
 
+  /** Where this machine reaches the coordinator; the first answers, as in its network. */
+  addresses = ['https://10.0.0.14:4260', 'https://100.64.0.14:4260'];
+
+  /** `PUT /hub/pool/addresses`. */
+  setAddresses(list: string[]): R {
+    const bad = list.find((a) => !/^https:\/\/[A-Za-z0-9.:[\]-]+$/.test(a));
+    if (bad !== undefined) return { status: 400, body: { error: `\`${bad}\`: an address in the pool is https://<host>:<port>` } };
+    this.addresses = list;
+    return { status: 200, body: { addresses: list.map((address) => ({ address })) } };
+  }
+
   overview(): PoolOverview {
     if (!this.joined) return { joined: false };
-    const me = { id: this.me, name: 'dev-pc', state: 'approved' as const, role: this.myRole, coordinator: 'https://10.0.0.14:4260', no_provisioned: this.noProvisioned };
+    const me = { id: this.me, name: 'dev-pc', state: 'approved' as const, role: this.myRole, coordinator: this.addresses[0], in_use: this.addresses[0], no_provisioned: this.noProvisioned };
     const v: PoolOverview = {
       joined: true,
       me,

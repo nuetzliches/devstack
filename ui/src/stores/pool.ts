@@ -9,7 +9,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { api, paths, Unreachable } from '@/api';
-import type { NodePolicy, PoolEntry, PoolFeed, PoolMember, PoolNode, PoolOverview, PoolRole, SharedLane, SharePreflight, ShareStatus, ShareSwitch } from '@/api/types';
+import type { NodePolicy, PoolAddress, PoolEntry, PoolFeed, PoolMember, PoolNode, PoolOverview, PoolRole, SharedLane, SharePreflight, ShareStatus, ShareSwitch } from '@/api/types';
 import { act } from '@/lib/actions';
 import { asking } from '@/lib/asks';
 import { persist } from '@/lib/persist';
@@ -534,6 +534,29 @@ export const usePool = defineStore('pool', () => {
     return r.ok;
   }
 
+  /** Where this machine reaches the shown pool's coordinator: known here, also while it does not answer. */
+  const addresses = computed(() => {
+    const e = pools.value.find((p) => p.name === current.value);
+    return e?.addresses ?? (e?.coordinator ? [e.coordinator] : []);
+  });
+  const addressInUse = computed(() => overview.value?.me?.in_use ?? pools.value.find((p) => p.name === current.value)?.in_use ?? null);
+
+  /** Reach the coordinator at `list` from now on; `false` when the hub refused it. */
+  async function setAddresses(list: string[]) {
+    const r = await act({
+      label: "Change the coordinator's addresses",
+      method: 'PUT',
+      path: at(paths.poolAddresses),
+      body: { addresses: list },
+      success: "The coordinator's addresses are saved",
+    });
+    if (!r.ok) return false;
+    const set = (r.body as { addresses?: PoolAddress[] } | null)?.addresses ?? [];
+    for (const a of set) if (a.problem) useUi().toast('info', `${a.address} does not answer now; it is kept`);
+    await load();
+    return true;
+  }
+
   /** The nodes of every pool that can take a lane now, but this machine. */
   const targets = computed<LaneTarget[]>(() =>
     pools.value.flatMap((p) => {
@@ -613,6 +636,9 @@ export const usePool = defineStore('pool', () => {
     disconnectShared,
     telemetry,
     setTelemetry,
+    addresses,
+    addressInUse,
+    setAddresses,
     joinedAny,
     error,
     loading,

@@ -109,6 +109,7 @@ fn a_lane_is_leased_admitted_and_synced() {
         on_update: None,
         dir: nd.path().to_path_buf(),
         api: api.clone(),
+        also_at: Vec::new(),
         share: Settings {
             enabled: true,
             max_cpus: Some(4.0),
@@ -615,7 +616,10 @@ fn an_admin_pauses_a_node_and_ends_a_lease() {
             },
         )),
         dir: nd.path().to_path_buf(),
-        api,
+        // Nothing answers at the first: every request of this test finds
+        // the node at the second (ADR-0134).
+        api: "https://127.0.0.1:1".into(),
+        also_at: vec![api],
         share: Settings {
             enabled: true,
             max_cpus: Some(4.0),

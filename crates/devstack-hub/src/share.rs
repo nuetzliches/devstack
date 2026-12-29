@@ -250,6 +250,7 @@ fn round(
             cpus: 0.0,
             memory: 0,
             api: None,
+            also_at: Vec::new(),
             dedicated: false,
             devstack: Some(devstack_node::version::Release::this()),
             kept: None,
@@ -370,7 +371,12 @@ pub async fn check(
     };
     let found = tokio::task::spawn_blocking(move || {
         let mut p = crate::nodehost::preflight(&sw);
-        if p.ready && crate::nodehost::local_address(&member.coordinator).is_none() {
+        if p.ready
+            && !member
+                .addresses()
+                .iter()
+                .any(|a| crate::nodehost::local_address(a).is_some())
+        {
             p.ready = false;
             p.problem = Some(format!(
                 "No address of this machine reaches the coordinator at {}.",
@@ -476,6 +482,7 @@ mod tests {
             on_update: None,
             dir: md.path().to_path_buf(),
             api: api.clone(),
+            also_at: Vec::new(),
             share: Settings {
                 enabled: true,
                 max_cpus: Some(4.0),

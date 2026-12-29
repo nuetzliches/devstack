@@ -117,6 +117,7 @@ export const paths = {
   poolUpdate: (id: string) => `/hub/pool/nodes/${enc(id)}/update`,
   poolPrune: (id: string) => `/hub/pool/nodes/${enc(id)}/prune`,
   poolJoin: '/hub/pool/join',
+  poolAddresses: '/hub/pool/addresses',
   poolTags: (id: string) => `/hub/pool/members/${enc(id)}/tags`,
   poolNode: (id: string) => `/hub/pool/members/${enc(id)}/node`,
   poolPolicy: (id: string) => `/hub/pool/nodes/${enc(id)}/policy`,

@@ -9,6 +9,20 @@ and listed with their assets on the
 
 ## [Unreleased]
 
+### Added
+
+- A machine in a pool can change where it reaches the coordinator, and give
+  it several addresses, the office network's and a VPN's: `devstack pool
+  address [<url>…]`, or **Change** beside the coordinator in the pool area,
+  also while the coordinator does not answer. The first address that answers
+  is used. Membership and approval stay, and the coordinator's certificate
+  need not name the new address
+  ([ADR-0134](docs/adr/0134-a-member-reaches-its-coordinator-and-nodes-at-several-addresses.md)).
+- A node can be reached at several addresses too: `devstack node agent --api
+  … --api …`; the share switch gives one toward each address of the
+  coordinator. Update the coordinator and the nodes: an older one knows the
+  first address only.
+
 ### Changed
 
 - The Linux keychain is reached over zbus 6, so devstack no longer contains

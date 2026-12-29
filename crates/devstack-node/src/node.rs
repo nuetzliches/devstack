@@ -90,6 +90,8 @@ pub struct NodeConfig {
     pub dir: PathBuf,
     /// Where requesters reach the node API: `https://host:port`.
     pub api: String,
+    /// Where else they reach it, in the order to prefer them.
+    pub also_at: Vec<String>,
     /// What the node shares; `enabled: false` takes no new lanes and keeps
     /// the running ones (ADR-0113 point 5).
     pub share: Settings,
@@ -316,6 +318,7 @@ struct Inner {
     name: String,
     root: PathBuf,
     api: String,
+    also_at: Vec<String>,
     share: Settings,
     dedicated: bool,
     /// See [`NodeConfig::free`].
@@ -4279,6 +4282,7 @@ async fn background(s: Shared) {
             cpus: available.cpus,
             memory: available.memory,
             api: Some(s.api.clone()),
+            also_at: s.also_at.clone(),
             dedicated: s.dedicated,
             devstack: Some(crate::version::Release::this()),
             kept: *s.kept_use.lock().unwrap(),
@@ -4504,6 +4508,7 @@ pub async fn serve(
         name: m.name,
         root,
         api: config.api,
+        also_at: config.also_at,
         share: config.share,
         dedicated: config.dedicated,
         free: config.free,

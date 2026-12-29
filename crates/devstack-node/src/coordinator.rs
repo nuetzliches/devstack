@@ -144,6 +144,10 @@ pub struct Report {
     /// Where its node API listens (an address on the pool's network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
+    /// Where else it is reached (its VPN address, say), in the order to
+    /// prefer them; absent from an older one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_at: Vec<String>,
     /// A server its owner never reclaims (ADR-0026): it may hold long
     /// leases; a developer's machine that runs lanes is not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -825,10 +829,24 @@ pub struct NodeRef {
     pub name: String,
     /// `https://host:port`
     pub api: String,
+    /// Where else it is reached (its VPN address, say), in the order to
+    /// prefer them; absent from an older one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_at: Vec<String>,
     /// The devstack it runs, from its last report; absent when it does not
     /// say, or the coordinator does not pass it on (both older).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devstack: Option<Release>,
+}
+
+impl NodeRef {
+    /// Every address it is reached at, the preferred one first.
+    pub fn addresses(&self) -> Vec<String> {
+        std::iter::once(&self.api)
+            .chain(&self.also_at)
+            .cloned()
+            .collect()
+    }
 }
 
 /// The coordinator's answer to a `LeaseRequest`: the requester takes it to
@@ -883,7 +901,7 @@ pub struct Provisioning {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Leasing {
-    Offer(LeaseOffer),
+    Offer(Box<LeaseOffer>),
     Provisioning(Provisioning),
 }
 
@@ -1626,6 +1644,14 @@ async fn report(
             m.name, m.id, m.id
         ));
     }
+    // Passed on to every requester: only what an address looks like, and
+    // no more than a machine has.
+    if r.api.is_none() {
+        r.also_at.clear();
+    }
+    r.also_at
+        .retain(|a| a.len() <= 300 && crate::member::address(a).is_ok());
+    r.also_at.truncate(crate::member::MAX_ADDRESSES - 1);
     // What an admin ended and the node still holds: it is to stop them.
     // Only this node's leases are its to settle; others wait for theirs.
     let end: Vec<String> = {
@@ -2571,6 +2597,7 @@ fn offer(
             id: node.id,
             name: node.name,
             api,
+            also_at: rep.also_at.clone(),
             devstack: node_release,
         },
         coordinator: Some(Release::this()),
@@ -2877,7 +2904,7 @@ async fn lease_wait(
         ) {
             Ok(o) => {
                 s.waits.lock().unwrap().remove(&id);
-                return Ok(Json(Leasing::Offer(o)));
+                return Ok(Json(Leasing::Offer(Box::new(o))));
             }
             Err((_, why)) => p.why = why,
         }
@@ -3025,7 +3052,7 @@ fn settle_wait(
         ) {
             Ok(o) => {
                 s.waits.lock().unwrap().remove(id);
-                return Ok(Json(Leasing::Offer(o)));
+                return Ok(Json(Leasing::Offer(Box::new(o))));
             }
             Err((_, why)) => p.why = why,
         }
@@ -3172,6 +3199,7 @@ async fn shared_list(
                     id: l.node.clone(),
                     name: name(&l.node).unwrap_or_else(|| l.node.clone()),
                     api,
+                    also_at: rep.also_at.clone(),
                     devstack: rep.devstack.clone(),
                 },
                 services: sh.services.clone(),
@@ -3329,6 +3357,7 @@ async fn admin_node(
         && let Some((_, r)) = s.reports.lock().unwrap().get_mut(&m.id)
     {
         r.api = None;
+        r.also_at.clear();
     }
     Ok(Json(MemberView::for_admin(&m)))
 }

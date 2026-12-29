@@ -23,6 +23,12 @@ pub enum MemberError {
     /// The coordinator answered, with an error.
     #[error("{0}: {1}")]
     Status(u16, String),
+    /// None of the coordinator's addresses answered.
+    #[error("coordinator: {0}")]
+    Unreachable(String),
+    /// What the user asked for cannot be.
+    #[error("{0}")]
+    Invalid(String),
     #[error("{0}")]
     Other(String),
 }
@@ -32,14 +38,182 @@ pub type Result<T> = std::result::Result<T, MemberError>;
 /// `member.json`: which pool this machine belongs to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Membership {
-    /// The coordinator's base URL, `https://host:port`.
+    /// The coordinator's base URL, `https://host:port`: the first of its
+    /// addresses, and the only one a devstack before `also_at` uses.
     pub coordinator: String,
+    /// Where else it is reached (the same coordinator over a VPN, say), in
+    /// the order they are preferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_at: Vec<String>,
+    /// The name its certificate is checked for, whichever address is used:
+    /// the host this machine joined at. Absent: `coordinator`'s host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
     /// SHA-256 of the pool's CA certificate.
     pub ca_fingerprint: String,
     pub id: String,
     pub name: String,
     pub csr: String,
     pub state: State,
+}
+
+/// The most addresses a coordinator or a node has.
+pub const MAX_ADDRESSES: usize = 8;
+
+impl Membership {
+    /// Every address of the coordinator, the preferred one first.
+    pub fn addresses(&self) -> Vec<String> {
+        std::iter::once(&self.coordinator)
+            .chain(&self.also_at)
+            .cloned()
+            .collect()
+    }
+
+    /// The name the coordinator's certificate is checked for. Its CA signs
+    /// members' certificates too, so the CA alone would let any member
+    /// answer as the coordinator.
+    pub fn name_checked(&self) -> String {
+        self.server_name
+            .clone()
+            .unwrap_or_else(|| host(&self.coordinator))
+    }
+
+    /// The address that answered last; `None` when none was needed yet.
+    pub fn in_use(&self) -> Option<String> {
+        let all = self.addresses();
+        match all.as_slice() {
+            [one] => Some(one.clone()),
+            _ => crate::tls::answered(&self.name_checked(), &all),
+        }
+    }
+
+    /// The address another machine joins at: one the certificate names, if
+    /// this machine still has it (joining checks the address itself).
+    pub fn join_address(&self) -> String {
+        let name = self.name_checked();
+        self.addresses()
+            .into_iter()
+            .find(|a| host(a) == name)
+            .unwrap_or_else(|| self.coordinator.clone())
+    }
+}
+
+/// The host of `https://host:port`.
+fn host(url: &str) -> String {
+    crate::tls::authority_of(url).map_or_else(
+        |_| url.to_string(),
+        |a| crate::tls::host_of(&a).to_ascii_lowercase(),
+    )
+}
+
+/// A coordinator's or node's address as a user writes it: `https://host[:port]`
+/// and nothing more, no other scheme, path, query or user; without the
+/// slash at its end.
+pub fn address(text: &str) -> Result<String> {
+    let c = text.trim().trim_end_matches('/');
+    let what = || {
+        MemberError::Invalid(format!(
+            "`{c}`: an address in the pool is https://<host>:<port>"
+        ))
+    };
+    let rest = c
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &c[8..])
+        .ok_or_else(what)?;
+    let ok = !rest.is_empty()
+        && rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'));
+    if ok {
+        Ok(format!("https://{rest}"))
+    } else {
+        Err(what())
+    }
+}
+
+/// An address of the coordinator as [`Local::set_addresses`] found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Checked {
+    pub address: String,
+    /// Why it does not answer now; it is kept all the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Resolves every name to the one address chosen: the URL then carries the
+/// name the certificate is checked for.
+#[derive(Debug)]
+struct To(String);
+
+impl ureq::unversioned::resolver::Resolver for To {
+    fn resolve(
+        &self,
+        _: &ureq::http::Uri,
+        _: &ureq::config::Config,
+        _: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use std::net::ToSocketAddrs;
+        let mut out = self.empty();
+        for a in self.0.to_socket_addrs()?.take(16) {
+            out.push(a);
+        }
+        if out.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(out)
+    }
+}
+
+/// An agent for `m`'s coordinator at `at`, one of its addresses, and the
+/// base URL to ask it with.
+fn agent_at(tls: ureq::tls::TlsConfig, m: &Membership, at: &str) -> Result<(ureq::Agent, String)> {
+    let name = m.name_checked();
+    if m.also_at.is_empty() && host(at) == name {
+        return Ok((agent(tls), at.to_string()));
+    }
+    let to = crate::tls::authority_of(at).map_err(|e| MemberError::Invalid(e.to_string()))?;
+    let port = to.rsplit(':').next().unwrap_or("443").to_string();
+    let base = if name.contains(':') {
+        format!("https://[{name}]:{port}")
+    } else {
+        format!("https://{name}:{port}")
+    };
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        // A proxy would look the name up itself and go to the old address.
+        .proxy(None)
+        .http_status_as_error(false)
+        .build();
+    let a = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        To(to),
+    );
+    Ok((a, base))
+}
+
+/// Did the request fail before any of it was sent? Then it may go to
+/// another address, a write too.
+fn unsent(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind as K;
+    match e {
+        ureq::Error::Timeout(t) => {
+            matches!(t, ureq::Timeout::Connect | ureq::Timeout::Resolve)
+        }
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(e) => matches!(
+            e.kind(),
+            K::ConnectionRefused
+                | K::HostUnreachable
+                | K::NetworkUnreachable
+                | K::NetworkDown
+                | K::AddrNotAvailable
+        ),
+        _ => false,
+    }
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> MemberError + '_ {
@@ -301,7 +475,7 @@ impl Local {
         name: &str,
         enrol: Option<&str>,
     ) -> Result<Membership> {
-        let coordinator = coordinator.trim_end_matches('/').to_string();
+        let coordinator = address(coordinator)?;
         let fp = normalise_fingerprint(fingerprint);
         if fp.len() != 64 {
             return Err(MemberError::Other(
@@ -324,6 +498,20 @@ impl Local {
         let same_pool = self
             .membership()?
             .filter(|m| m.ca_fingerprint == fp && self.path("member.key").exists());
+        // Where a pool this machine is in already is reached: asking again
+        // loses none of its addresses.
+        let (also_at, server_name) = match &same_pool {
+            Some(m) if m.addresses().contains(&coordinator) => {
+                (m.also_at.clone(), Some(m.name_checked()))
+            }
+            Some(m) => (m.addresses(), None),
+            None => (Vec::new(), None),
+        };
+        let first = match &same_pool {
+            Some(m) if server_name.is_some() => m.coordinator.clone(),
+            _ => coordinator.clone(),
+        };
+        let member_already = same_pool.is_some();
         let (id, csr) = match same_pool {
             Some(m) => (m.id, m.csr),
             None => {
@@ -335,7 +523,21 @@ impl Local {
         };
         write_private(&self.path("ca.pem"), &ca)?;
 
-        let verified = agent(tls_builder().root_certs(roots(&ca)?).build());
+        let mut m = Membership {
+            coordinator: coordinator.clone(),
+            also_at: Vec::new(),
+            server_name,
+            ca_fingerprint: fp,
+            id,
+            name: name.into(),
+            csr: csr.clone(),
+            state: State::Pending,
+        };
+        let (verified, base) = agent_at(
+            tls_builder().root_certs(roots(&ca)?).build(),
+            &m,
+            &coordinator,
+        )?;
         let (path, request) = match enrol {
             None => (
                 "join",
@@ -355,24 +557,28 @@ impl Local {
         };
         let a: JoinAnswer = json(&body(
             verified
-                .post(&format!("{coordinator}/v1/{path}"))
+                .post(&format!("{base}/v1/{path}"))
                 .header("Content-Type", "application/json")
-                .send(request.expect("a request serialises"))?,
+                .send(request.expect("a request serialises"))
+                .map_err(|e| {
+                    if member_already && m.server_name.is_none() {
+                        MemberError::Other(format!(
+                            "coordinator: {e} (this machine is in the pool already; if its coordinator has a new address, set it with `devstack pool address {coordinator}`)"
+                        ))
+                    } else {
+                        e.into()
+                    }
+                })?,
         )?)?;
-        if a.id != id {
+        if a.id != m.id {
             return Err(MemberError::Other(format!(
-                "the coordinator answered for `{}`, not `{id}`",
-                a.id
+                "the coordinator answered for `{}`, not `{}`",
+                a.id, m.id
             )));
         }
-        let m = Membership {
-            coordinator,
-            ca_fingerprint: fp,
-            id,
-            name: name.into(),
-            csr,
-            state: a.state,
-        };
+        m.also_at = also_at;
+        m.also_at.truncate(MAX_ADDRESSES - 1);
+        m.coordinator = first;
         self.take(&m, a)
     }
 
@@ -390,13 +596,121 @@ impl Local {
     /// Ask the coordinator again whether this machine is admitted.
     pub fn refresh(&self) -> Result<Membership> {
         let m = self.need()?;
-        let ca = std::fs::read_to_string(self.path("ca.pem")).map_err(io(&self.path("ca.pem")))?;
-        let verified = agent(tls_builder().root_certs(roots(&ca)?).build());
-        let a: JoinAnswer = json(&body(fetch(
-            &verified,
-            &format!("{}/v1/join/{}", m.coordinator, m.id),
-        )?)?)?;
-        self.take(&m, a)
+        let ca = self.ca()?;
+        let tls = tls_builder().root_certs(roots(&ca)?).build();
+        let a: JoinAnswer = json(&body(self.through(&m, &tls, true, |a, base| {
+            fetch(a, &format!("{base}/v1/join/{}", m.id))
+        })?)?)?;
+        // Its addresses may have been changed while the coordinator was
+        // asked: only the answer is taken over.
+        let now = self.need()?;
+        self.take(if now.id == m.id { &now } else { &m }, a)
+    }
+
+    fn ca(&self) -> Result<String> {
+        let p = self.path("ca.pem");
+        std::fs::read_to_string(&p).map_err(|e| MemberError::Io(p, e))
+    }
+
+    /// Ask the coordinator at the address that answers. When that one is
+    /// gone (another network since), the others are looked at, and the
+    /// request goes out once more if that is safe: `again` (it changes
+    /// nothing), or none of it was sent.
+    fn through(
+        &self,
+        m: &Membership,
+        tls: &ureq::tls::TlsConfig,
+        again: bool,
+        ask: impl Fn(
+            &ureq::Agent,
+            &str,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let all = m.addresses();
+        if let [one] = all.as_slice() {
+            let (a, base) = agent_at(tls.clone(), m, one)?;
+            return Ok(ask(&a, &base)?);
+        }
+        let name = m.name_checked();
+        let mut second = false;
+        loop {
+            let at = crate::tls::find(&self.ca()?, &all, &name)
+                .map_err(|e| MemberError::Unreachable(e.to_string()))?;
+            let (a, base) = agent_at(tls.clone(), m, &at)?;
+            match ask(&a, &base) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    crate::tls::forget(&name, &all);
+                    let safe = unsent(&e) || (again && matches!(e, ureq::Error::Io(_)));
+                    if second || !safe {
+                        return Err(e.into());
+                    }
+                    second = true;
+                }
+            }
+        }
+    }
+
+    /// Reach the coordinator at `addresses` from now on, the preferred one
+    /// first (one in place of the old, or several: the office network's and
+    /// a VPN's). Membership, key and approval stay. A new address where
+    /// something else answers is refused; one that does not answer now is
+    /// kept and said, since it may belong to another network.
+    pub fn set_addresses(&self, addresses: &[String]) -> Result<Vec<Checked>> {
+        let m = self.need()?;
+        let mut list: Vec<String> = Vec::new();
+        for a in addresses {
+            let a = address(a)?;
+            if !list.contains(&a) {
+                list.push(a);
+            }
+        }
+        if list.is_empty() || list.len() > MAX_ADDRESSES {
+            return Err(MemberError::Invalid(format!(
+                "a coordinator has one to {MAX_ADDRESSES} addresses"
+            )));
+        }
+        let (ca, name, old) = (self.ca()?, m.name_checked(), m.addresses());
+        let found: Vec<_> = std::thread::scope(|s| {
+            let tries: Vec<_> = list
+                .iter()
+                .map(|a| s.spawn(|| crate::tls::find(&ca, std::slice::from_ref(a), &name)))
+                .collect();
+            tries.into_iter().map(|t| t.join()).collect()
+        });
+        let mut out = Vec::new();
+        for (a, r) in list.iter().zip(found) {
+            let problem = match r {
+                Ok(Ok(_)) => None,
+                Ok(Err(e @ crate::tls::TlsError::Unreachable(_))) => Some(e.to_string()),
+                // In another network the office's address may be somebody
+                // else's machine: no reason to refuse the rest.
+                Ok(Err(e)) if old.contains(a) => Some(e.to_string()),
+                Ok(Err(e)) => {
+                    return Err(MemberError::Invalid(format!(
+                        "{a} is not this pool's coordinator: {e}"
+                    )));
+                }
+                Err(_) => Some("could not be checked".into()),
+            };
+            out.push(Checked {
+                address: a.clone(),
+                problem,
+            });
+        }
+        let mut m = self.need()?;
+        m.coordinator = list.remove(0);
+        m.also_at = list;
+        m.server_name = Some(name);
+        self.save(&m)?;
+        Ok(out)
+    }
+
+    /// The address the coordinator answers at now.
+    pub fn reach(&self) -> Result<String> {
+        let m = self.need()?;
+        crate::tls::find(&self.ca()?, &m.addresses(), &m.name_checked())
+            .map_err(|e| MemberError::Unreachable(e.to_string()))
     }
 
     fn need(&self) -> Result<Membership> {
@@ -407,8 +721,15 @@ impl Local {
         })
     }
 
-    /// An agent that talks to the pool as this member.
+    /// An agent that talks to the pool as this member, at the
+    /// coordinator's first address.
     pub fn client(&self) -> Result<(Membership, ureq::Agent)> {
+        let (m, tls) = self.member_tls()?;
+        Ok((m, agent(tls)))
+    }
+
+    /// This machine's approved membership, and how it shows itself.
+    fn member_tls(&self) -> Result<(Membership, ureq::tls::TlsConfig)> {
         let m = self.need()?;
         let read = |f: &str| {
             let p = self.path(f);
@@ -427,13 +748,15 @@ impl Local {
             .root_certs(roots(&read("ca.pem")?)?)
             .client_cert(Some(ureq::tls::ClientCert::new_with_certs(&[cert], key)))
             .build();
-        Ok((m, agent(tls)))
+        Ok((m, tls))
     }
 
     /// `GET` a coordinator path as this member.
     pub fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let (m, a) = self.client()?;
-        json(&body(fetch(&a, &format!("{}{path}", m.coordinator))?)?)
+        let (m, a) = self.member_tls()?;
+        json(&body(self.through(&m, &a, true, |a, base| {
+            fetch(a, &format!("{base}{path}"))
+        })?)?)
     }
 
     /// `POST` JSON to a coordinator path as this member; an empty answer
@@ -443,12 +766,13 @@ impl Local {
         path: &str,
         payload: &impl Serialize,
     ) -> Result<T> {
-        let (m, a) = self.client()?;
-        let text = body(
-            a.post(&format!("{}{path}", m.coordinator))
+        let (m, a) = self.member_tls()?;
+        let payload = serde_json::to_string(payload).expect("a request serialises");
+        let text = body(self.through(&m, &a, false, |a, base| {
+            a.post(&format!("{base}{path}"))
                 .header("Content-Type", "application/json")
-                .send(serde_json::to_string(payload).expect("a request serialises"))?,
-        )?;
+                .send(&payload)
+        })?)?;
         json(if text.trim().is_empty() {
             "null"
         } else {
@@ -459,12 +783,13 @@ impl Local {
     /// `PUT` JSON to a coordinator path as this member; the answer is not
     /// read.
     pub fn put(&self, path: &str, payload: &impl Serialize) -> Result<()> {
-        let (m, a) = self.client()?;
-        body(
-            a.put(&format!("{}{path}", m.coordinator))
+        let (m, a) = self.member_tls()?;
+        let payload = serde_json::to_string(payload).expect("a request serialises");
+        body(self.through(&m, &a, false, |a, base| {
+            a.put(&format!("{base}{path}"))
                 .header("Content-Type", "application/json")
-                .send(serde_json::to_string(payload).expect("a request serialises"))?,
-        )?;
+                .send(&payload)
+        })?)?;
         Ok(())
     }
 
@@ -474,25 +799,28 @@ impl Local {
         path: &str,
         payload: &impl Serialize,
     ) -> Result<T> {
-        let (m, a) = self.client()?;
-        json(&body(
-            a.put(&format!("{}{path}", m.coordinator))
+        let (m, a) = self.member_tls()?;
+        let payload = serde_json::to_string(payload).expect("a request serialises");
+        json(&body(self.through(&m, &a, false, |a, base| {
+            a.put(&format!("{base}{path}"))
                 .header("Content-Type", "application/json")
-                .send(serde_json::to_string(payload).expect("a request serialises"))?,
-        )?)
+                .send(&payload)
+        })?)?)
     }
 
     /// `DELETE` a coordinator path as this member; the answer is not read.
     pub fn delete(&self, path: &str) -> Result<()> {
-        let (m, a) = self.client()?;
-        body(a.delete(&format!("{}{path}", m.coordinator)).call()?)?;
+        let (m, a) = self.member_tls()?;
+        body(self.through(&m, &a, false, |a, base| {
+            a.delete(&format!("{base}{path}")).call()
+        })?)?;
         Ok(())
     }
 
     /// The pool's CA, this member's certificate and key, PEM (for a client
     /// that talks to a node).
     pub fn pems(&self) -> Result<(String, String, String)> {
-        self.client()?;
+        self.member_tls()?;
         let read = |f: &str| {
             let p = self.path(f);
             std::fs::read_to_string(&p).map_err(|e| MemberError::Io(p, e))
@@ -743,11 +1071,10 @@ impl Local {
 
     /// A skill's archive (`.tar.gz`), at most [`crate::skills::MAX_ARCHIVE`].
     pub fn skill_archive(&self, set: &str, skill: &str) -> Result<Vec<u8>> {
-        let (m, a) = self.client()?;
-        let mut r = fetch(
-            &a,
-            &format!("{}/v1/skills/{set}/{skill}.tar.gz", m.coordinator),
-        )?;
+        let (m, a) = self.member_tls()?;
+        let mut r = self.through(&m, &a, true, |a, base| {
+            fetch(a, &format!("{base}/v1/skills/{set}/{skill}.tar.gz"))
+        })?;
         if !r.status().is_success() {
             return Err(MemberError::Status(
                 r.status().as_u16(),

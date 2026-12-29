@@ -2377,7 +2377,11 @@ impl Lanes {
             let local = crate::remote::local_member(&pool);
             let Ok(nodes) = local.nodes() else { continue };
             for n in nodes {
-                let Some(api) = n.report.as_ref().and_then(|r| r.api.clone()) else {
+                let Some((api, also_at)) = n
+                    .report
+                    .as_ref()
+                    .and_then(|r| Some((r.api.clone()?, r.also_at.clone())))
+                else {
                     continue;
                 };
                 if !n.online {
@@ -2387,6 +2391,7 @@ impl Lanes {
                     id: n.id.clone(),
                     name: n.name.clone(),
                     api,
+                    also_at,
                     devstack: None,
                 };
                 let Ok(slots) = crate::remote::slots_on(&self.rt, &pool, node.clone()) else {

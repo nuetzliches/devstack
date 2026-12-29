@@ -7,8 +7,9 @@ use axum::{Extension, Router};
 use http_body_util::BodyExt;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
@@ -16,6 +17,9 @@ pub enum TlsError {
     Rustls(#[from] rustls::Error),
     #[error("{0}")]
     Pki(#[from] pki::PkiError),
+    /// Nothing answered there.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Other(String),
 }
@@ -174,34 +178,196 @@ pub struct Answer {
     pub body: bytes::Bytes,
 }
 
-/// One request to the member `member` (a node) at `api` (`https://host:port`),
-/// over a connection that proves it is that member.
+/// A connection to a pool server, and the `host:port` it goes to.
+type Dialled = (
+    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    String,
+);
+
+/// How long the address that answered last is tried alone before the others
+/// are asked too.
+const LAST_ONE: Duration = Duration::from_secs(3);
+/// How long an address further up the list may still take once one below it
+/// answered: the list's order is the user's preference.
+const PREFER: Duration = Duration::from_millis(300);
+/// How long an address that is not the first is kept to before the ones
+/// above it are asked again (the machine is back in the office).
+const KEEP: Duration = Duration::from_secs(300);
+
+/// Which of a peer's addresses answered last, and when that was found, by
+/// the name checked there and its addresses.
+static ANSWERED: Mutex<BTreeMap<String, (String, Instant)>> = Mutex::new(BTreeMap::new());
+
+fn peer_key(name: &str, urls: &[String]) -> String {
+    format!("{name}\n{}", urls.join("\n"))
+}
+
+/// The address of `urls` that answered last for `name`, unless one above it
+/// is due to be asked again.
+pub fn answered(name: &str, urls: &[String]) -> Option<String> {
+    let (url, at) = ANSWERED
+        .lock()
+        .unwrap()
+        .get(&peer_key(name, urls))
+        .cloned()?;
+    (urls.first() == Some(&url) || at.elapsed() < KEEP).then_some(url)
+}
+
+/// The address that answered last no longer does (or may not): the next
+/// connection asks them all.
+pub fn forget(name: &str, urls: &[String]) {
+    ANSWERED.lock().unwrap().remove(&peer_key(name, urls));
+}
+
+/// `host:port` of `https://host[:port][/]`, 443 where it names no port.
+pub fn authority_of(url: &str) -> Result<String> {
+    let a = url
+        .strip_prefix("https://")
+        .ok_or_else(|| TlsError::Other(format!("`{url}` is no https:// address")))?
+        .trim_end_matches('/');
+    let port = a.rsplit(']').next().is_some_and(|r| r.contains(':'));
+    Ok(if port { a.into() } else { format!("{a}:443") })
+}
+
+/// Connect to `url`; the server there proves with its certificate that it
+/// is `name`, whatever the address.
+async fn dial_one(config: Arc<rustls::ClientConfig>, url: &str, name: &str) -> Result<Dialled> {
+    let authority = authority_of(url)?;
+    let server = ServerName::try_from(name.to_string())
+        .map_err(|e| TlsError::Other(format!("server name `{name}`: {e}")))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&authority),
+    )
+    .await
+    .map_err(|_| TlsError::Unreachable(format!("{authority}: no answer within 10 s")))?
+    .map_err(|e| TlsError::Unreachable(format!("{authority}: {e}")))?;
+    // Small writes go out at once, as on the server's side.
+    let _ = tcp.set_nodelay(true);
+    let tls = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_rustls::TlsConnector::from(config).connect(server, tcp),
+    )
+    .await
+    .map_err(|_| TlsError::Unreachable(format!("{authority}: TLS: no answer within 10 s")))?
+    .map_err(|e| TlsError::Other(format!("{authority}: TLS: {e}")))?;
+    Ok((tls, authority))
+}
+
+/// Connect to the peer `name` at the first of `urls` that answers and
+/// proves to be it. Nothing is sent before that, so trying another address
+/// never repeats a request.
+async fn dial(config: Arc<rustls::ClientConfig>, urls: &[String], name: &str) -> Result<Dialled> {
+    if let [url] = urls {
+        return dial_one(config, url, name).await;
+    }
+    if let Some(url) = answered(name, urls) {
+        if let Ok(Ok(d)) =
+            tokio::time::timeout(LAST_ONE, dial_one(config.clone(), &url, name)).await
+        {
+            return Ok(d);
+        }
+        forget(name, urls);
+    }
+    // All at once: away from a network, its address answers nothing for
+    // seconds, and the other one should not wait for that.
+    let mut tries = tokio::task::JoinSet::new();
+    for (i, url) in urls.iter().enumerate() {
+        let (config, url, name) = (config.clone(), url.clone(), name.to_string());
+        tries.spawn(async move { (i, dial_one(config, &url, &name).await) });
+    }
+    let mut errors: BTreeMap<usize, TlsError> = BTreeMap::new();
+    let mut best: Option<(usize, Dialled)> = None;
+    let mut until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while let Ok(Some(r)) = tokio::time::timeout_at(until, tries.join_next()).await {
+        match r {
+            Ok((i, Ok(d))) => {
+                if best.is_none() {
+                    until = tokio::time::Instant::now() + PREFER;
+                }
+                if best.as_ref().is_none_or(|(b, _)| i < *b) {
+                    best = Some((i, d));
+                }
+            }
+            Ok((i, Err(e))) => {
+                errors.insert(i, e);
+            }
+            Err(e) => return Err(TlsError::Other(format!("connecting: {e}"))),
+        }
+        // Everything above the best one said no: nothing to wait for.
+        if let Some((b, _)) = &best
+            && (0..*b).all(|i| errors.contains_key(&i))
+        {
+            break;
+        }
+    }
+    let Some((i, d)) = best else {
+        let nowhere = errors
+            .values()
+            .all(|e| matches!(e, TlsError::Unreachable(_)));
+        let why = errors
+            .values()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(if nowhere {
+            TlsError::Unreachable(why)
+        } else {
+            TlsError::Other(why)
+        });
+    };
+    ANSWERED
+        .lock()
+        .unwrap()
+        .insert(peer_key(name, urls), (urls[i].clone(), Instant::now()));
+    Ok(d)
+}
+
+/// [`dial`] from blocking code, for the address alone: which of `urls`
+/// answers as `name` with a certificate of the CA `ca_pem`. No certificate
+/// of this machine is shown.
+pub fn find(ca_pem: &str, urls: &[String], name: &str) -> Result<String> {
+    if let Some(url) = answered(name, urls) {
+        return Ok(url);
+    }
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots(ca_pem)?)
+            .with_no_client_auth(),
+    );
+    // A thread of its own: the caller may be on a runtime's thread, where
+    // another runtime cannot block.
+    let authority = std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| TlsError::Other(e.to_string()))?
+                .block_on(dial(config, urls, name))
+                .map(|(_, authority)| authority)
+        })
+        .join()
+        .unwrap_or_else(|_| Err(TlsError::Other("connecting failed".into())))
+    })?;
+    urls.iter()
+        .find(|u| authority_of(u).is_ok_and(|a| a == authority))
+        .cloned()
+        .ok_or_else(|| TlsError::Other(format!("{authority}: not one of the addresses")))
+}
+
+/// One request to the member `member` (a node) at one of `api`
+/// (`https://host:port` each), over a connection that proves it is that
+/// member.
 pub async fn request(
     config: Arc<rustls::ClientConfig>,
-    api: &str,
+    api: &[String],
     member: &str,
     method: &str,
     path: &str,
     body: Option<(&'static str, bytes::Bytes)>,
 ) -> Result<Answer> {
-    let authority = api
-        .strip_prefix("https://")
-        .ok_or_else(|| TlsError::Other(format!("`{api}` is no https:// address")))?
-        .trim_end_matches('/');
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(authority),
-    )
-    .await
-    .map_err(|_| TlsError::Other(format!("{authority}: no answer within 10 s")))?
-    .map_err(|e| TlsError::Other(format!("{authority}: {e}")))?;
-    let _ = tcp.set_nodelay(true);
-    let name = ServerName::try_from(pki::member_dns(member))
-        .map_err(|e| TlsError::Other(format!("server name: {e}")))?;
-    let tls = tokio_rustls::TlsConnector::from(config)
-        .connect(name, tcp)
-        .await
-        .map_err(|e| TlsError::Other(format!("{authority}: TLS: {e}")))?;
+    let (tls, authority) = dial(config, api, &pki::member_dns(member)).await?;
     let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
         .await
         .map_err(|e| TlsError::Other(format!("{authority}: {e}")))?;
@@ -212,7 +378,7 @@ pub async fn request(
     let mut req = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header(hyper::header::HOST, authority)
+        .header(hyper::header::HOST, &authority)
         .header("x-devstack-client", "auto");
     let payload = match body {
         Some((ty, b)) => {
@@ -238,12 +404,13 @@ pub async fn request(
     Ok(Answer { status, body })
 }
 
-/// Send `req` to the coordinator at `url` (`https://host:port`), checked
-/// by the name its certificate was made for (the host in `url`), and hand
+/// Send `req` to the coordinator at one of `urls` (`https://host:port`
+/// each), checked by `host`, a name its certificate was made for, and hand
 /// back the answer as it arrives: a stream stays a stream (ADR-0073).
 pub async fn send_to<B>(
     config: Arc<rustls::ClientConfig>,
-    url: &str,
+    urls: &[String],
+    host: &str,
     mut req: hyper::Request<B>,
 ) -> Result<hyper::Response<hyper::body::Incoming>>
 where
@@ -251,29 +418,7 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let authority = url
-        .strip_prefix("https://")
-        .ok_or_else(|| TlsError::Other(format!("`{url}` is no https:// address")))?
-        .trim_end_matches('/')
-        .to_string();
-    let host = host_of(&authority);
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(&authority),
-    )
-    .await
-    .map_err(|_| TlsError::Other(format!("{authority}: no answer within 10 s")))?
-    .map_err(|e| TlsError::Other(format!("{authority}: {e}")))?;
-    let _ = tcp.set_nodelay(true);
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|e| TlsError::Other(format!("server name `{host}`: {e}")))?;
-    let tls = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_rustls::TlsConnector::from(config).connect(name, tcp),
-    )
-    .await
-    .map_err(|_| TlsError::Other(format!("{authority}: TLS: no answer within 10 s")))?
-    .map_err(|e| TlsError::Other(format!("{authority}: TLS: {e}")))?;
+    let (tls, authority) = dial(config, urls, host).await?;
     let (mut s, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
         .await
         .map_err(|e| TlsError::Other(format!("{authority}: {e}")))?;
@@ -290,7 +435,7 @@ where
 }
 
 /// The host of `host:port`, `[v6]:port` without its brackets.
-fn host_of(authority: &str) -> &str {
+pub fn host_of(authority: &str) -> &str {
     if let Some(rest) = authority.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest);
     }
@@ -302,11 +447,12 @@ pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |x, (p, q)| x | (p ^ q)) == 0
 }
 
-/// Send `req` (path and query in its URI) to the member `member` at `api` and
+/// Send `req` (path and query in its URI) to the member `member` at one of
+/// `api` and
 /// hand back the answer as it arrives: streams stay streams.
 pub async fn send<B>(
     config: Arc<rustls::ClientConfig>,
-    api: &str,
+    api: &[String],
     member: &str,
     mut req: hyper::Request<B>,
 ) -> Result<hyper::Response<hyper::body::Incoming>>
@@ -315,25 +461,7 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let authority = api
-        .strip_prefix("https://")
-        .ok_or_else(|| TlsError::Other(format!("`{api}` is no https:// address")))?
-        .trim_end_matches('/')
-        .to_string();
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(&authority),
-    )
-    .await
-    .map_err(|_| TlsError::Other(format!("{authority}: no answer within 10 s")))?
-    .map_err(|e| TlsError::Other(format!("{authority}: {e}")))?;
-    let _ = tcp.set_nodelay(true);
-    let name = ServerName::try_from(pki::member_dns(member))
-        .map_err(|e| TlsError::Other(format!("server name: {e}")))?;
-    let tls = tokio_rustls::TlsConnector::from(config)
-        .connect(name, tcp)
-        .await
-        .map_err(|e| TlsError::Other(format!("{authority}: TLS: {e}")))?;
+    let (tls, authority) = dial(config, api, &pki::member_dns(member)).await?;
     let (mut s, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
         .await
         .map_err(|e| TlsError::Other(format!("{authority}: {e}")))?;

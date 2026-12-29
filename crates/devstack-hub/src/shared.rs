@@ -901,6 +901,7 @@ mod tests {
                 id: "n".into(),
                 name: "build-box".into(),
                 api: "https://x:1".into(),
+                also_at: Vec::new(),
                 devstack: node,
             },
             services: Vec::new(),

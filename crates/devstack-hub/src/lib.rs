@@ -781,6 +781,7 @@ fn router(state: AppState) -> axum::Router {
             delete(deploys::target_remove),
         )
         .route("/hub/pool/join", post(pool::join))
+        .route("/hub/pool/addresses", put(pool::set_addresses))
         .route(
             "/hub/pool/public-links",
             get(pool::public_links).post(pool::public_links_set),

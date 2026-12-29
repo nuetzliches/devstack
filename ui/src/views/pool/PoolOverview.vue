@@ -11,6 +11,7 @@ import { useUi } from '@/stores/ui';
 import Icon from '@/components/icons/Icon.vue';
 import PoolCapacityChart from '@/components/PoolCapacityChart.vue';
 import NodeLoad from '@/components/NodeLoad.vue';
+import PoolAddresses from '@/components/PoolAddresses.vue';
 import PoolPublicLinks from '@/components/PoolPublicLinks.vue';
 
 const pool = usePool();
@@ -102,7 +103,7 @@ const onProvisioned = computed(() => !(me.value?.no_provisioned ?? myMember.valu
           <dl class="facts">
             <dt>Coordinator</dt>
             <dd>
-              <code>{{ me.coordinator }}</code>
+              <PoolAddresses />
               <span
                 v-if="pool.share?.reported_at"
                 class="pill sm"
