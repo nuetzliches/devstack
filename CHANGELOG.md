@@ -19,6 +19,9 @@ and listed with their assets on the
 
 ### Fixed
 
+- A command whose reader closes the pipe early (`devstack status | head -1`)
+  ends quietly instead of panicking with "failed printing to stdout". Its
+  exit code is then 141, as a shell reports it for other tools cut short.
 - The token count a tool hook gets names the hour's part of the cache writes
   per model too (`tokens-cache-write-1h@<model>:<n>`), as the session review
   does. 0.62.0 left it out, so a reader that prices tokens took those writes
