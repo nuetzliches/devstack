@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 sha2.workspace = true
-tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 devstack-proc.workspace = true
@@ -26,6 +25,7 @@ windows-sys.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd.workspace = true
 serde.workspace = true
+tokio.workspace = true
 tokio-stream.workspace = true
 zbus.workspace = true
 
